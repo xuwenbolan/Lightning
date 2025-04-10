@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
+	"go.uber.org/zap"
+	"lightning/logger"
 	"lightning/types"
 	"sync"
 )
@@ -14,14 +16,14 @@ var Connections = sync.Map{} // to store active connections
 // SetupDataChannelListeners sets up the event listeners for the data channel
 func SetupDataChannelListeners(connection *types.Connection) {
 	if connection.DataChannel == nil {
-		//logger.Log.Warn("Data channel is nil")
+		logger.Log.Warn("Data channel is nil")
 		return
 	}
 
 	// Data channel opened event
 	connection.DataChannel.OnOpen(func() {
-		//logger.Log.Info("Data channel opened",
-		//	zap.String("target", connection.Target))
+		logger.Log.Debug("Data channel opened",
+			zap.String("target", connection.Target))
 
 		// Send ReadyForOffer message if the instance is a receiver
 		payload := WebRtcMessage{
@@ -30,31 +32,31 @@ func SetupDataChannelListeners(connection *types.Connection) {
 		}
 		msgData, err := json.Marshal(payload)
 		if err != nil {
-			//logger.Log.Error("Failed to marshal payload", zap.Error(err))
+			logger.Log.Error("Failed to marshal payload", zap.Error(err))
 			return
 		}
 		err = connection.DataChannel.SendText(string(msgData))
 		if err != nil {
-			//logger.Log.Error("Failed to send ReadyForOffer message", zap.Error(err))
+			logger.Log.Error("Failed to send ReadyForOffer message", zap.Error(err))
 			return
 		}
 	})
 
 	// Data channel closed event
 	connection.DataChannel.OnClose(func() {
-		//logger.Log.Info("Data channel closed",
-		//	zap.String("target", connection.Target))
+		logger.Log.Debug("Data channel closed",
+			zap.String("target", connection.Target))
 	})
 
 	// Data channel message event
 	connection.DataChannel.OnMessage(func(event webrtc.DataChannelMessage) {
-		//logger.Log.Info("Data channel message received",
-		//	zap.String("message", string(event.Data)))
+		logger.Log.Debug("Data channel message received",
+			zap.String("message", string(event.Data)))
 
 		// Process text-based messages
 		var data WebRtcMessage
 		if err := json.Unmarshal(event.Data, &data); err != nil {
-			//logger.Log.Error("Failed to unmarshal data", zap.Error(err))
+			logger.Log.Error("Failed to unmarshal data", zap.Error(err))
 			return
 		}
 		var fileoffer = types.FileOffer{
@@ -65,9 +67,9 @@ func SetupDataChannelListeners(connection *types.Connection) {
 		case "ACCEPT_OFFER":
 			SendFile(fileoffer, connection)
 		case "DenyOffer":
-			//logger.Log.Info("The offer was denied")
+			logger.Log.Debug("The offer was denied")
 		case "RequestNextFile":
-			//logger.Log.Info("Requesting next file")
+			logger.Log.Debug("Requesting next file")
 			SendFile(fileoffer, connection)
 		case "READY_FOR_OFFER":
 			CreateFilesOffer(data["userId"].(string))
@@ -97,13 +99,13 @@ func SetupPeerConnectionListeners(connection *types.Connection, socket *websocke
 
 	// 设置 ICE 连接状态变化监听
 	connection.PeerConnection.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
-		//logger.Log.Info("ICE Connection State Change", zap.String("state", state.String()))
+		logger.Log.Debug("ICE Connection State Change", zap.String("state", state.String()))
 
 		if state == webrtc.ICEConnectionStateDisconnected {
-			//logger.Log.Warn("ICE connection disconnected")
+			logger.Log.Warn("ICE connection disconnected")
 			// 这里可以添加处理断开连接的逻辑
 		} else if state == webrtc.ICEConnectionStateFailed {
-			//logger.Log.Error("ICE connection failed")
+			logger.Log.Error("ICE connection failed")
 			// 这里可以添加处理失败的逻辑
 		}
 	})
@@ -118,8 +120,8 @@ func SetupPeerConnectionListeners(connection *types.Connection, socket *websocke
 // 创建 WebRTC Offer
 func CreateRtcOffer(socket *websocket.Conn, target string) {
 	if _, exists := Connections.Load(target); exists {
-		//logger.Log.Info("Connection already exists",
-		//	zap.String("target", target))
+		logger.Log.Debug("Connection already exists",
+			zap.String("target", target))
 		return
 	}
 
@@ -140,9 +142,9 @@ func CreateRtcOffer(socket *websocket.Conn, target string) {
 	// 创建 WebRTC peer connection
 	peerConnection, err := webrtc.NewPeerConnection(config)
 	if err != nil {
-		//logger.Log.Error("Failed to create peer connection",
-		//	zap.Error(err),
-		//	zap.String("target", target))
+		logger.Log.Error("Failed to create peer connection",
+			zap.Error(err),
+			zap.String("target", target))
 		return
 	}
 
@@ -158,7 +160,7 @@ func CreateRtcOffer(socket *websocket.Conn, target string) {
 	// 创建 DataChannel
 	dataChannel, err := peerConnection.CreateDataChannel("files", nil)
 	if err != nil {
-		//logger.Log.Error("Error creating data channel", zap.Error(err))
+		logger.Log.Error("Error creating data channel", zap.Error(err))
 		return
 	}
 	connection.DataChannel = dataChannel
@@ -170,14 +172,14 @@ func CreateRtcOffer(socket *websocket.Conn, target string) {
 	// 创建 Offer
 	offer, err := peerConnection.CreateOffer(nil)
 	if err != nil {
-		//logger.Log.Error("Error creating offer", zap.Error(err))
+		logger.Log.Error("Error creating offer", zap.Error(err))
 		return
 	}
 
 	// 设置本地描述
 	err = peerConnection.SetLocalDescription(offer)
 	if err != nil {
-		//logger.Log.Error("Error setting local description", zap.Error(err))
+		logger.Log.Error("Error setting local description", zap.Error(err))
 		return
 	}
 
@@ -195,7 +197,7 @@ func CreateRtcOffer(socket *websocket.Conn, target string) {
 
 // HandleRtcOffer handles incoming WebRTC offers
 func HandleRtcOffer(socket *websocket.Conn, data map[string]interface{}) error {
-	//logger.Log.Info("Handling offer", zap.Any("data", data))
+	logger.Log.Debug("Handling offer", zap.Any("data", data))
 
 	// Create a new PeerConnection
 	peerConnection, err := webrtc.NewPeerConnection(webrtc.Configuration{
@@ -274,7 +276,7 @@ func HandleRtcAnswer(data map[string]interface{}) error {
 		return fmt.Errorf("connection not found")
 	}
 	connection := value.(*types.Connection)
-	//logger.Log.Info("Received Answer", zap.String("sdp", answer["sdp"].(string)))
+	logger.Log.Debug("Received Answer", zap.String("sdp", answer["sdp"].(string)))
 	// Create a webrtc.SessionDescription
 	sdp := webrtc.SessionDescription{
 		SDP:  answer["sdp"].(string),
@@ -340,7 +342,7 @@ func HandleIceCandidate(data map[string]interface{}) error {
 		SDPMLineIndex: sdpMLineIndex,
 	}
 
-	//logger.Log.Info("Received ICE candidate", zap.Any("candidateData", candidateData))
+	logger.Log.Debug("Received ICE candidate", zap.Any("candidateData", candidateData))
 
 	// 添加 ICE 候选者到 PeerConnection
 	if err := connection.PeerConnection.AddICECandidate(candidate); err != nil {
@@ -360,7 +362,7 @@ func CloseWebRtcConnection(target string) error {
 	connection.PeerConnection.Close()
 	connection.DataChannel.Close()
 	Connections.Delete(target)
-	//logger.Log.Info("WebRTC connection closed", zap.String("target", target))
+	logger.Log.Info("WebRTC connection closed", zap.String("target", target))
 	return nil
 }
 
@@ -371,7 +373,7 @@ func CloseAllWebRtcConnections() {
 		connection.PeerConnection.Close()
 		connection.DataChannel.Close()
 		Connections.Delete(key)
-		//logger.Log.Info("Closed WebRTC connection", zap.Any("key", key))
+		logger.Log.Debug("Closed WebRTC connection", zap.Any("key", key))
 		return true
 	})
 }
