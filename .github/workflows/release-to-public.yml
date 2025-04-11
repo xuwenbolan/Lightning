@@ -3,7 +3,7 @@ name: Build and Publish to Public Releases Repo
 on:
   push:
     tags:
-      - 'v*'  # 例如 v1.0.0，v1.0.1 等触发构建
+      - 'v*'  # e.g., v1.0.0
 
 jobs:
   build-and-release:
@@ -17,6 +17,9 @@ jobs:
         uses: actions/setup-go@v4
         with:
           go-version: '1.23.2'
+
+      - name: Download dependencies
+        run: go mod tidy
 
       - name: Build executable
         run: |
