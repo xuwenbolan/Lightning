@@ -13,7 +13,7 @@ import (
 )
 
 // var sourcePath = "C:/Users/George/Downloads/Game Design.pdf"
-var version = "dev" // Default value for development builds
+const version = "0.0.2" // Default value for development builds
 
 func doSelfUpdate() {
 	v := semver.MustParse(version)
@@ -26,12 +26,11 @@ func doSelfUpdate() {
 		// latest version is the same as current version. It means current binary is up to date.
 		logger.Log.Debug("Current binary is the latest version", zap.String("version", version))
 	} else {
-		logger.Log.Debug("Successfully updated to version", zap.String("latest version", latest.Version.String()))
+		logger.Log.Info("Successfully updated to version", zap.String("latest version", latest.Version.String()))
 	}
 }
 
 func main() {
-	doSelfUpdate()
 
 	// 初始化日志
 	logger.Init()
@@ -42,6 +41,8 @@ func main() {
 		log.Println("Usage: Lighting.exe <file or directory path>")
 		return
 	}
+
+	doSelfUpdate()
 
 	//获取文件或文件夹路径
 	var sourcePath = os.Args[1]

@@ -46,3 +46,11 @@ Lighting is a peer-to-peer file sharing service that can enable user to share fi
 
 - 支持自动更新
 - 完善的log记录
+
+## TODO
+
+- [ ] 完成对文件夹的压缩传输
+- [ ] 添加自动复制到粘贴板或自动打开浏览器
+- [ ] 优化更新逻辑
+- [ ] 加密传输
+- [ ] 继续优化

@@ -23,10 +23,10 @@ jobs:
 
       - name: Build executable
         run: |
-          go build -ldflags "-X main.version=${{ github.ref_name }}" -o Lightning.exe ./cmd
+          go build -ldflags "-X main.version=${{ github.ref_name }}" -o Lightning ./cmd
 
       - name: Upload release to public repo
         env:
           GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
         run: |
-          gh release create ${{ github.ref_name }} ./Lightning.exe --repo xuwenbolan/Lightning-Releases --title "Release ${{ github.ref_name }}" --notes "Auto release from private repo."
+          gh release create ${{ github.ref_name }} ./Lightning --repo xuwenbolan/Lightning-Releases --title "Release ${{ github.ref_name }}" --notes "Auto release from private repo."
