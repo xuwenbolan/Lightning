@@ -119,7 +119,7 @@ func (wm *WebsocketManager) handleRoomCreated(data WebRtcMessage) {
 	wm.roomID = &Room.ID
 	wm.isConnected = true
 	wm.users = []types.User{}
-	logger.Log.Info("Room created", zap.String("roomID", Room.ID), zap.String("URL", "https://sendfa.st/r/"+Room.ID))
+	logger.Log.Info("Room created", zap.String("URL", "https://sendfa.st/r/"+Room.ID))
 }
 
 func (wm *WebsocketManager) handleRoomExists(data WebRtcMessage) {

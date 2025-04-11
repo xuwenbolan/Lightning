@@ -3,7 +3,9 @@ package logger
 
 import (
 	"fmt"
+	"log"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -11,14 +13,28 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+func getLogFilePath() string {
+	// 获取程序自身的绝对路径
+	exePath, err := os.Executable()
+	if err != nil {
+		log.Fatalf("无法获取可执行文件路径: %v", err)
+	}
+
+	// 获取程序所在目录
+	exeDir := filepath.Dir(exePath)
+
+	// 拼接日志文件路径
+	return filepath.Join(exeDir, "Lightning.log")
+}
+
 // Debug < Info < Warn < Error < DPanic < Panic < Fatal
 
 // Log 是全局可访问的、已初始化的 Zap Logger 实例。
 // 在调用 Init() 之前，它是一个不执行任何操作的 Nop Logger。
 var Log *zap.Logger = zap.NewNop()
 
-var once sync.Once                // 用于确保初始化只执行一次
-var logFilePath = "Lightning.log" // 日志文件路径
+var once sync.Once // 用于确保初始化只执行一次
+var logFilePath = getLogFilePath()
 
 // Init 初始化全局 Logger。
 // 配置为同时输出到控制台（Info级别及以上，带颜色）和文件（Debug级别及以上，JSON格式）。
@@ -31,7 +47,7 @@ func Init() error {
 		// --- 配置 Encoder ---
 
 		// --- 自定义时间格式 (仅用于控制台) ---
-		customTimeFormat := "2006-01-02 15:04:05.000"
+		customTimeFormat := "2006-01-02 15:04:05"
 		customTimeEncoder := func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
 			enc.AppendString(t.Format(customTimeFormat))
 		}
@@ -45,7 +61,7 @@ func Init() error {
 
 		// 文件输出使用 JSON 格式，方便机器解析
 		fileEncoderCfg := zap.NewProductionEncoderConfig()
-		fileEncoderCfg.EncodeTime = zapcore.ISO8601TimeEncoder // 标准时间格式
+		fileEncoderCfg.EncodeTime = customTimeEncoder // 自定义时间格式
 		fileEncoder := zapcore.NewJSONEncoder(fileEncoderCfg)
 
 		// --- 配置 WriteSyncer (输出目标) ---

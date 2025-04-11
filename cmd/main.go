@@ -13,7 +13,7 @@ import (
 )
 
 // var sourcePath = "C:/Users/George/Downloads/Game Design.pdf"
-const version = "0.0.1" // Default value for development builds
+const version = "0.0.2" // Default value for development builds
 
 func doSelfUpdate() {
 	v := semver.MustParse(version)
