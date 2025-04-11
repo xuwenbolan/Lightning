@@ -131,11 +131,6 @@ func CreateRtcOffer(socket *websocket.Conn, target string) {
 			{
 				URLs: []string{"stun:stun.l.google.com:19302"},
 			},
-			{
-				URLs:       []string{"turn:2.liif.cc:3478"}, // TURN 服务器地址
-				Username:   "admin",                         // TURN 服务器的用户名
-				Credential: "ABCabc159835.",                 // TURN 服务器的密码
-			},
 		},
 	}
 
@@ -203,11 +198,6 @@ func HandleRtcOffer(socket *websocket.Conn, data map[string]interface{}) error {
 	peerConnection, err := webrtc.NewPeerConnection(webrtc.Configuration{
 		ICEServers: []webrtc.ICEServer{
 			{URLs: []string{"stun:stun.l.google.com:19302"}},
-			{
-				URLs:       []string{"turn:2.liif.cc:3478"}, // TURN 服务器地址
-				Username:   "admin",                         // TURN 服务器的用户名
-				Credential: "ABCabc159835.",                 // TURN 服务器的密码
-			},
 		},
 	})
 	if err != nil {

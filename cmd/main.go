@@ -1,6 +1,8 @@
 package main
 
 import (
+	"github.com/blang/semver"
+	"github.com/rhysd/go-github-selfupdate/selfupdate"
 	"go.uber.org/zap"
 	"lightning/logger"
 	"lightning/web"
@@ -10,9 +12,27 @@ import (
 	"syscall"
 )
 
-//var sourcePath = "C:/Users/George/Downloads/Game Design.pdf"
+// var sourcePath = "C:/Users/George/Downloads/Game Design.pdf"
+var version = "dev" // Default value for development builds
+
+func doSelfUpdate() {
+	v := semver.MustParse(version)
+	latest, err := selfupdate.UpdateSelf(v, "xuwenbolan/Lightning-Releases")
+	if err != nil {
+		logger.Log.Error("Binary update failed:", zap.Error(err))
+		return
+	}
+	if latest.Version.Equals(v) {
+		// latest version is the same as current version. It means current binary is up to date.
+		logger.Log.Debug("Current binary is the latest version", zap.String("version", version))
+	} else {
+		logger.Log.Debug("Successfully updated to version", zap.String("latest version", latest.Version.String()))
+	}
+}
 
 func main() {
+	doSelfUpdate()
+
 	// 初始化日志
 	logger.Init()
 	defer logger.Sync()
