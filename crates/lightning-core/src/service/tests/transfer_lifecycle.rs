@@ -126,7 +126,9 @@ async fn progress_reaches_the_frontend_throttled() {
         .iter()
         .filter(|e| e.state == TransferState::Transferring)
         .count();
-    assert!(updates > 100, "the work reported {updates} times");
+    // Far more often than Activity hears about it. Not "> 100": a 1 ms sleep lasts a timer
+    // tick on Windows (up to 15.6 ms), so the work reports about 64 to 100 times there.
+    assert!(updates > 40, "the work reported {updates} times");
     assert!(
         (3..=8).contains(&moving),
         "{moving} progress events in a second"
