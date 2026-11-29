@@ -104,13 +104,25 @@ updater and the Homebrew tap only follow stable releases.
 5. Tag the merged commit and push the tag: `git tag v<version> && git push origin v<version>`.
 
 The workflow then checks the tag against every version source and the updater key, runs CI
-and the advisory check for the tagged commit, builds Windows x64 and macOS Apple silicon,
+(skipped when CI already passed for exactly that commit on a push to `main`) and the advisory
+check (always) for the tagged commit, builds Windows x64 and macOS Apple silicon,
 verifies every update package against the key the app ships with, writes one `latest.json`,
 `SHA256SUMS.txt` and the release notes, uploads all of it to a **draft** release, checks that
 GitHub holds every file unchanged, and only then publishes. If any step fails nothing is
 public. Fix the cause and push the tag again (delete it first: `git push --delete origin
 v<version>`); a draft left by the failed run is replaced. A release that was published is
 never replaced: fix forward with a new version.
+
+### Building on your own Mac and Windows PC
+
+Most of a release's time is spent queued for GitHub's macOS runners. While you release, your
+own Apple-silicon Mac and Windows 11 PC can take the two build legs instead: run
+`packaging/runner/release-runner.sh` on the Mac and `packaging/runner/release-runner.ps1` on
+Windows, wait for "runner 已上线", then push the tag. Each registers an ephemeral runner for one
+job, routes only the release build to it (the `MACOS_RUNNER` / `WINDOWS_RUNNER` repository
+variables), and on exit removes the runner, the variable and its temporary directory. CI never
+uses these machines. Prerequisites, what stays behind and the security notes are in
+[docs/release-signing-and-homebrew.md](docs/release-signing-and-homebrew.md) (section 5).
 
 ### Rehearsal
 

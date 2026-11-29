@@ -10,9 +10,9 @@ use crate::seed::SeededContent;
 use crate::DataAccessAuthorizer;
 use iroh::{
     address_lookup::MemoryLookup,
-    endpoint::{presets, Connection},
+    endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, Router},
-    Endpoint, RelayMode, SecretKey,
+    Endpoint, SecretKey,
 };
 use iroh_blobs::{
     format::collection::Collection, store::fs::FsStore, ticket::BlobTicket, BlobFormat, Hash,
@@ -1112,11 +1112,8 @@ impl ProtocolHandler for Silent {
 }
 
 async fn endpoint(lookup: &MemoryLookup) -> Endpoint {
-    Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::generate())
-        .relay_mode(RelayMode::Disabled)
-        .address_lookup(lookup.clone())
-        .bind()
+    // On loopback like the nodes it talks to (see `bind_loopback`).
+    crate::node::bind_loopback(SecretKey::generate(), lookup.clone())
         .await
         .unwrap()
 }
@@ -1130,9 +1127,11 @@ fn ticket_for(router: &Router) -> String {
     .to_string()
 }
 
+/// Short, but the answer to the authorisation gets time for a slow CI machine: a late one
+/// would end the test as `Timeout(Authorize)`, not the stall it is about.
 const QUICK: DownloadTimeouts = DownloadTimeouts {
     connect: Duration::from_secs(10),
-    reply: Duration::from_millis(400),
+    reply: Duration::from_secs(2),
     stall: Duration::from_millis(400),
 };
 

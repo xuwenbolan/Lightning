@@ -919,8 +919,11 @@ async fn a_queued_send_goes_out_when_the_device_comes_online() {
         None,
     )
     .await;
+    // The PC gets to know the Mac only when it comes back: a PC that has the Mac as a
+    // device pings it (its presence round runs at start, whenever the runtime gets to it),
+    // and the Mac's node then knows where the PC is from that connection. It would not be
+    // offline at all.
     let pc_on_mac = insert_desktop(&mac, "PC", &pc.node_id());
-    insert_desktop(&pc, "Mac", &mac.node_id());
 
     let file = write_file(dm.path(), "later.txt", b"when you are back");
     let queued = mac.send_to_device(pc_on_mac.id, vec![file]).await.unwrap();
@@ -948,6 +951,7 @@ async fn a_queued_send_goes_out_when_the_device_comes_online() {
     );
 
     // Back online (its address is known again), and the presence round notices.
+    insert_desktop(&pc, "Mac", &mac.node_id());
     lookup.add_endpoint_info(pc.p2p().endpoint_addr());
     let presence = mac.refresh_presence().await;
     let online = mac.online_device_nodes(&presence);
@@ -1038,17 +1042,21 @@ async fn queued_sends_and_requests_survive_a_restart() {
         }
     };
     let mac = boot(dm.path(), "Mac", &mac_db, &mac_key, true).await;
+    let mac_node = mac.node_id();
     let pc = boot(dp.path(), "PC", &pc_db, &pc_key, false).await;
     let pc_on_mac = insert_desktop(&mac, "PC", &pc.node_id());
-    let mac_on_pc = insert_desktop(&pc, "Mac", &mac.node_id());
-    pc.update_device_options(mac_on_pc.id, false, false)
-        .unwrap();
 
     let file = write_file(dm.path(), "kept.txt", b"still here");
     let queued = mac.send_to_device(pc_on_mac.id, vec![file]).await.unwrap();
     assert_eq!(queued.state, OutgoingState::Queued);
     mac.shutdown().await;
     drop(mac);
+    // Only now does the PC know the Mac: one that had it as a device all along would ping
+    // it, and the Mac would know where the PC is from that connection (see
+    // `a_queued_send_goes_out_when_the_device_comes_online`).
+    let mac_on_pc = insert_desktop(&pc, "Mac", &mac_node);
+    pc.update_device_options(mac_on_pc.id, false, false)
+        .unwrap();
 
     // The PC is back first; the Mac offers at its start, whatever the schedule says.
     lookup.add_endpoint_info(pc.p2p().endpoint_addr());

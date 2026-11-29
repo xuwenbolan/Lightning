@@ -163,7 +163,10 @@ pub(crate) async fn download_item(
         return Err(ApiError::SOURCE_GONE);
     }
     let len = meta.len();
-    let validators = Validators::of(len, meta.modified().ok());
+    let fingerprint = fingerprint(&mut file, &meta)
+        .await
+        .map_err(|_| ApiError::SOURCE_GONE)?;
+    let validators = Validators::of(len, meta.modified().ok(), &fingerprint);
 
     if let Some(if_match) = header_str(&headers, header::IF_MATCH) {
         if !validators.matches_etag_list(if_match) {
@@ -215,11 +218,10 @@ pub(crate) async fn download_item(
         return response.body(Body::empty()).map_err(|_| ApiError::INTERNAL);
     }
 
-    if start > 0 {
-        file.seek(SeekFrom::Start(start))
-            .await
-            .map_err(|_| ApiError::SOURCE_GONE)?;
-    }
+    // Always: taking the fingerprint moved the position.
+    file.seek(SeekFrom::Start(start))
+        .await
+        .map_err(|_| ApiError::SOURCE_GONE)?;
 
     let begin = || state.delegate.begin_outbox_download(&authed.device, &item);
     let (delivery, cancel) = match link {
@@ -307,8 +309,98 @@ fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// What identifies one version of a file to a client that resumes: a strong ETag from size
-/// and modification time, and the modification time as an HTTP date.
+/// Bytes read from each end of a file for its fingerprint.
+const FINGERPRINT_SAMPLE_BYTES: u64 = 64 * 1024;
+
+/// What tells one version of a file from another beyond its size and modification time,
+/// which alone do not: NTFS stamps the time from a clock that moves in ticks of about
+/// 15.6 ms (exFAT 10 ms, FAT 2 s, HFS+ 1 s), so a same-size rewrite within one tick keeps
+/// it, and copy tools carry a file's time over to its replacement. So it covers
+/// - the file's identity: device and inode on Unix, volume and file index (and creation
+///   time) on Windows. They change when the file is replaced (written elsewhere and renamed
+///   over it, deleted and copied again); a creation time alone would not, as Windows hands
+///   a deleted file's creation time on to a new one of that name for 15 s ("tunnelling");
+/// - on Unix the status-change time, which every write moves and nothing can set back;
+/// - its first and last 64 KiB, which catches a rewrite within one clock tick that changed
+///   how the file starts or ends (headers, appended data, re-encoded media) without reading
+///   the whole file on every request.
+async fn fingerprint(
+    file: &mut tokio::fs::File,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(32 + 2 * FINGERPRINT_SAMPLE_BYTES as usize);
+    for part in file_identity(file, meta) {
+        out.extend_from_slice(&part.to_le_bytes());
+    }
+    let len = meta.len();
+    let head = len.min(FINGERPRINT_SAMPLE_BYTES);
+    file.seek(SeekFrom::Start(0)).await?;
+    read_exactly(file, head, &mut out).await?;
+    let tail_start = len.saturating_sub(FINGERPRINT_SAMPLE_BYTES).max(head);
+    if tail_start < len {
+        file.seek(SeekFrom::Start(tail_start)).await?;
+        read_exactly(file, len - tail_start, &mut out).await?;
+    }
+    Ok(out)
+}
+
+/// Appends `n` bytes from the file's position, or fails if it ends before that.
+async fn read_exactly(
+    file: &mut tokio::fs::File,
+    n: u64,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let read = file.take(n).read_to_end(out).await?;
+    if (read as u64) < n {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_identity(_file: &tokio::fs::File, meta: &std::fs::Metadata) -> [i64; 4] {
+    use std::os::unix::fs::MetadataExt;
+    #[allow(clippy::cast_possible_wrap)]
+    [
+        meta.dev() as i64,
+        meta.ino() as i64,
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ]
+}
+
+#[cfg(windows)]
+fn file_identity(file: &tokio::fs::File, meta: &std::fs::Metadata) -> [i64; 4] {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid, and the handle is the open
+    // file's, alive for the call.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+    let (volume, index) = if ok {
+        (
+            i64::from(info.dwVolumeSerialNumber),
+            (i64::from(info.nFileIndexHigh) << 32) | i64::from(info.nFileIndexLow),
+        )
+    } else {
+        (0, 0)
+    };
+    #[allow(clippy::cast_possible_wrap)]
+    [volume, index, meta.creation_time() as i64, 0]
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_file: &tokio::fs::File, _meta: &std::fs::Metadata) -> [i64; 4] {
+    [0; 4]
+}
+
+/// What identifies one version of a file to a client that resumes: a strong ETag from its
+/// size, modification time and [`fingerprint`], and the modification time as an HTTP date.
+/// (A date in `If-Range` is only as fine as HTTP dates, one second; browsers resume with
+/// the ETag.)
 struct Validators {
     etag: String,
     last_modified: Option<String>,
@@ -316,12 +408,22 @@ struct Validators {
 }
 
 impl Validators {
-    fn of(len: u64, modified: Option<SystemTime>) -> Self {
+    fn of(len: u64, modified: Option<SystemTime>, fingerprint: &[u8]) -> Self {
         let since_epoch = modified.and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok());
-        let etag = match since_epoch {
-            Some(d) => format!("\"{len:x}-{:x}-{:x}\"", d.as_secs(), d.subsec_nanos()),
-            None => format!("\"{len:x}\""),
-        };
+        let mut hasher = blake3::Hasher::new();
+        match since_epoch {
+            Some(d) => {
+                hasher.update(&[1]);
+                hasher.update(&d.as_secs().to_le_bytes());
+                hasher.update(&d.subsec_nanos().to_le_bytes());
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        hasher.update(fingerprint);
+        let version = hasher.finalize();
+        let etag = format!("\"{len:x}-{}\"", hex::encode(&version.as_bytes()[..12]));
         let modified_secs = since_epoch.and_then(|d| i64::try_from(d.as_secs()).ok());
         let last_modified = modified_secs
             .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
@@ -848,7 +950,7 @@ mod tests {
     #[test]
     fn validators_identify_one_version_of_a_file() {
         let modified = SystemTime::UNIX_EPOCH + Duration::new(784_111_777, 5);
-        let v = Validators::of(1000, Some(modified));
+        let v = Validators::of(1000, Some(modified), b"f");
         assert_eq!(
             v.last_modified.as_deref(),
             Some("Sun, 06 Nov 1994 08:49:37 GMT")
@@ -866,10 +968,74 @@ mod tests {
         assert!(v.matches_etag_list(&format!("\"x\", {}", v.etag)));
         assert!(!v.matches_etag_list("\"x\", \"y\""));
 
-        // Same size, written a moment later: a different version.
-        let later = Validators::of(1000, Some(modified + Duration::from_nanos(1)));
+        // Same size, written a moment later: a different version. A microsecond, because
+        // Windows keeps times in 100 ns steps; a nanosecond would be rounded away.
+        let later = Validators::of(1000, Some(modified + Duration::from_micros(1)), b"f");
         assert_ne!(v.etag, later.etag);
-        assert_ne!(v.etag, Validators::of(1001, Some(modified)).etag);
+        assert_ne!(v.etag, Validators::of(1001, Some(modified), b"f").etag);
+        // Same size and time, other content or another file: a different version too.
+        assert_ne!(v.etag, Validators::of(1000, Some(modified), b"g").etag);
+        assert_eq!(v.etag, Validators::of(1000, Some(modified), b"f").etag);
+    }
+
+    async fn etag_of(path: &std::path::Path) -> String {
+        let mut file = tokio::fs::File::open(path).await.unwrap();
+        let meta = file.metadata().await.unwrap();
+        let fingerprint = fingerprint(&mut file, &meta).await.unwrap();
+        Validators::of(meta.len(), meta.modified().ok(), &fingerprint).etag
+    }
+
+    /// Rewrites `path` with `content` and gives it back the modification time `at`: what a
+    /// same-size rewrite within one tick of a coarse file system clock looks like.
+    fn rewrite_keeping_time(path: &std::path::Path, content: &[u8], at: SystemTime) {
+        std::fs::write(path, content).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_that_keeps_the_size_and_the_time_is_another_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let size = 3 * FINGERPRINT_SAMPLE_BYTES as usize;
+        let mut content = vec![7u8; size];
+        rewrite_keeping_time(&path, &content, at);
+        let first = etag_of(&path).await;
+        assert_eq!(first, etag_of(&path).await, "nothing changed");
+
+        // Changed in place at its start, then at its end.
+        content[0] = 8;
+        rewrite_keeping_time(&path, &content, at);
+        let second = etag_of(&path).await;
+        assert_ne!(first, second);
+        content[size - 1] = 8;
+        rewrite_keeping_time(&path, &content, at);
+        let third = etag_of(&path).await;
+        assert_ne!(second, third);
+
+        // Replaced by another file that differs only in the middle, with the same size and
+        // time (a copy that keeps times, or a save through a temporary file): the fingerprint
+        // samples are equal, but it is another file, so another version.
+        content[size / 2] = 8;
+        let other = dir.path().join("photo.tmp");
+        rewrite_keeping_time(&other, &content, at);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert_ne!(third, etag_of(&path).await);
+
+        // Small files too, where the two ends overlap.
+        let small = dir.path().join("note.txt");
+        rewrite_keeping_time(&small, b"hello", at);
+        let before = etag_of(&small).await;
+        rewrite_keeping_time(&small, b"jello", at);
+        assert_ne!(before, etag_of(&small).await);
+        rewrite_keeping_time(&small, b"", at);
+        assert!(etag_of(&small).await.starts_with("\"0-"));
     }
 
     #[test]

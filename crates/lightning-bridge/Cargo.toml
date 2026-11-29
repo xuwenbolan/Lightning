@@ -33,6 +33,10 @@ base64.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 
+# The file index, part of what tells one version of a queued file from another.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 reqwest.workspace = true

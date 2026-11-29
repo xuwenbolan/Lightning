@@ -13,13 +13,19 @@ name: Release
 #   preflight   The tag must be the version in every manifest, the updater key must be real,
 #               and the version must not have been released before. Seconds, before any build.
 #   checks,     The same CI and advisory checks as on main, for the tagged commit: a tag can
-#   advisories  point at any commit, including one CI never saw.
+#   advisories  point at any commit, including one CI never saw. CI is not run a second time
+#               when ci.yml already passed for exactly this commit on a push to main (preflight
+#               asks); a commit CI never passed gets the full run. Advisories always run: new
+#               advisories appear every day.
 #   build       One job per platform. The compile step has no secret in its environment;
 #               the signing secrets are only given to the step that bundles and signs. That
 #               narrows what reaches a secret, it is not a sandbox: build scripts run on the
 #               same runner before the signing step, which is why every dependency comes from
 #               a lock file and every action is pinned. The job has no write access to the
-#               repository and uses no cache.
+#               repository and uses no cache. It runs on GitHub's runners unless the owner
+#               is running packaging/runner/release-runner.* on their own Mac or Windows PC,
+#               which sets MACOS_RUNNER / WINDOWS_RUNNER to that machine's label for as long
+#               as it runs (docs/release-signing-and-homebrew.md). Only this job reads them.
 #   assemble    Verifies every update package against the key the app ships with and writes
 #               latest.json once, for all platforms. Has no secrets and no write access.
 #   publish     Creates a draft release, checks that GitHub holds every file unchanged, and
@@ -69,8 +75,13 @@ jobs:
     name: Preflight
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # actions: read is for asking whether CI already passed on this commit.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
+      ci_passed: ${{ steps.ci.outputs.passed }}
       signing: ${{ steps.plan.outputs.signing }}
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.versions.outputs.version }}
@@ -152,11 +163,37 @@ jobs:
             exit 1
           fi
 
+      # Running CI again for a commit it already passed only waits for runners. Counted: a
+      # successful run of ci.yml on a push to main, for exactly this commit (a pull request
+      # run tested a merge commit, not this one). Anything else, including an error asking,
+      # means the full checks run.
+      - name: Did CI already pass on this commit?
+        id: ci
+        if: steps.plan.outputs.mode != 'secrets'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          count="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&status=success&event=push&branch=main" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$SHA\" and .conclusion == \"success\" and .path == \".github/workflows/ci.yml\")] | length" \
+            2>/dev/null || echo 0)"
+          if [ "${count:-0}" -gt 0 ] 2>/dev/null; then
+            passed=true
+            echo "CI already passed on $SHA (push to main): the checks are not run again." >> "$GITHUB_STEP_SUMMARY"
+          else
+            passed=false
+            echo "No successful CI run on a push to main for $SHA: the full checks run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+
   # Both wait for preflight so that a wrong tag fails in seconds instead of after a full CI run.
+  # Checks are skipped only when preflight found a successful ci.yml run for this very commit;
+  # publish accepts that skip and no other.
   checks:
     name: Checks
     needs: preflight
-    if: needs.preflight.outputs.mode != 'secrets'
+    if: needs.preflight.outputs.mode != 'secrets' && needs.preflight.outputs.ci_passed != 'true'
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
@@ -177,11 +214,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Self-hosted only while the owner runs packaging/runner/release-runner.*; the
+          # variables are unset otherwise. No other job may read them (test_repo_policy.py).
           - name: Windows x64
-            os: windows-latest
+            os: ${{ vars.WINDOWS_RUNNER || 'windows-latest' }}
             target: x86_64-pc-windows-msvc
           - name: macOS Apple silicon
-            os: macos-latest
+            os: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -307,9 +346,11 @@ jobs:
           fi
           npm run tauri -- "${args[@]}"
 
+      # On the owner's Mac this also undoes what the import changed outside the job: the
+      # keychain search list and, if the import had to add it, the user-domain trust.
       - name: Delete the signing keychain
         if: always() && runner.os == 'macOS' && steps.plan.outputs.macos_signing == 'certificate'
-        run: security delete-keychain "$RUNNER_TEMP/lightning-signing.keychain-db" || true
+        run: bash packaging/scripts/macos_signing_keychain_cleanup.sh "$RUNNER_TEMP/lightning-signing.keychain-db"
 
       # The bundler does not fail when a signature it was asked for is missing or broken.
       - name: Check the macOS signature
@@ -454,7 +495,7 @@ jobs:
           if [ -z "$MACOS_CERT_P12" ]; then echo "::notice::No macOS certificate configured; builds would be ad-hoc signed."; exit 0; fi
           keychain="$RUNNER_TEMP/probe-signing.keychain-db"
           certificate="$RUNNER_TEMP/probe-signing.p12"
-          trap 'rm -f "$certificate"; security delete-keychain "$keychain" 2>/dev/null || true' EXIT
+          trap 'rm -f "$certificate"; bash packaging/scripts/macos_signing_keychain_cleanup.sh "$keychain"' EXIT
           printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$certificate"
           hash="$(bash packaging/scripts/macos_signing_keychain.sh \
             "$keychain" "$(openssl rand -hex 24)" "$certificate" "$MACOS_CERT_PASSWORD" "$SIGNING_IDENTITY")"
@@ -546,9 +587,19 @@ jobs:
   publish:
     name: Publish
     # Every platform built, the files verified, CI and the advisory check green on this
-    # commit: only then does anything become public.
+    # commit: only then does anything become public. `checks` may instead have been skipped,
+    # but only because preflight found CI already green on this commit. The `!cancelled()`
+    # is what lets this run after a skipped job at all; every result is then checked by name,
+    # so a failure or cancellation anywhere above still stops it.
     needs: [preflight, assemble, checks, advisories]
-    if: needs.preflight.outputs.mode == 'publish'
+    if: >-
+      !cancelled()
+      && needs.preflight.result == 'success'
+      && needs.preflight.outputs.mode == 'publish'
+      && needs.assemble.result == 'success'
+      && needs.advisories.result == 'success'
+      && (needs.checks.result == 'success'
+          || (needs.checks.result == 'skipped' && needs.preflight.outputs.ci_passed == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -623,8 +674,12 @@ jobs:
     # After publication: the cask is checked against the public download. Only for the
     # latest stable release, which is the one `brew install` should get.
     needs: [preflight, assemble, publish]
+    # Explicit results: a skipped `checks` further up must not hide this job.
     if: >-
-      needs.preflight.outputs.mode == 'publish'
+      !cancelled()
+      && needs.publish.result == 'success'
+      && needs.assemble.result == 'success'
+      && needs.preflight.outputs.mode == 'publish'
       && needs.preflight.outputs.prerelease != 'true'
       && needs.publish.outputs.is_latest == 'true'
     runs-on: ubuntu-latest

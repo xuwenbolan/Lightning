@@ -29,6 +29,18 @@ def code_lines():
             yield where, line
 
 
+def strip_comments(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def jobs_of(relative: str) -> dict[str, str]:
+    """The text of each job in a workflow, keyed by job id (two-space indented keys of jobs:)."""
+    text = (repo.ROOT / relative).read_text(encoding="utf-8")
+    body = text[text.index("\njobs:\n") + len("\njobs:\n") :]
+    parts = re.split(r"(?m)^  ([\w-]+):\n", body)
+    return {parts[index]: parts[index + 1] for index in range(1, len(parts) - 1, 2)}
+
+
 class WorkflowPolicyTest(unittest.TestCase):
     def test_there_are_workflows_to_check(self) -> None:
         self.assertEqual({path.name for path in WORKFLOWS}, {"ci.yml", "advisories.yml", "release.yml"})
@@ -130,6 +142,76 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("needs: [preflight, build]", release)
         # The tap is updated from the published release, never before it.
         self.assertIn("needs: [preflight, assemble, publish]", release)
+
+    def test_self_hosted_runners_only_build_releases(self) -> None:
+        # The owner's own machines take release builds while packaging/runner/release-runner.*
+        # runs. ci.yml also runs for pull requests from forks: it must never be able to reach
+        # them, and neither may any release job other than the build.
+        runner_refs = re.compile(r"\b(MACOS|WINDOWS)_RUNNER\b|self-hosted|lightning-release-(mac|win)")
+        for name in ("ci.yml", "advisories.yml"):
+            text = (repo.ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            self.assertNotRegex(text, runner_refs, f"{name} must only run on GitHub's runners")
+        release_jobs = jobs_of(".github/workflows/release.yml")
+        self.assertIn("build", release_jobs)
+        users = {job for job, body in release_jobs.items() if re.search(r"vars\.\w*RUNNER", strip_comments(body))}
+        self.assertEqual(users, {"build"})
+        build = strip_comments(release_jobs["build"])
+        self.assertIn("os: ${{ vars.WINDOWS_RUNNER || 'windows-latest' }}", build)
+        self.assertIn("os: ${{ vars.MACOS_RUNNER || 'macos-latest' }}", build)
+        self.assertIn("runs-on: ${{ matrix.os }}", build)
+        for job, body in release_jobs.items():
+            self.assertNotIn("self-hosted", strip_comments(body), job)
+        # The scripts set exactly the variables and labels the workflow reads.
+        for script, variable, label in (
+            ("release-runner.sh", "MACOS_RUNNER", "lightning-release-mac"),
+            ("release-runner.ps1", "WINDOWS_RUNNER", "lightning-release-win"),
+        ):
+            text = (repo.ROOT / "packaging/runner" / script).read_text(encoding="utf-8-sig")
+            self.assertRegex(text, rf"(?mi)^\$?variable ?= ?'?{variable}'?$", script)
+            self.assertRegex(text, rf"(?mi)^\$?label ?= ?'?{label}'?$", script)
+            for flag in ("--ephemeral", "--unattended", "--disableupdate", "--no-default-labels"):
+                self.assertIn(flag, text, script)
+        # Windows PowerShell 5.1 reads a file without a BOM as ANSI and garbles the messages.
+        self.assertTrue((repo.ROOT / "packaging/runner/release-runner.ps1").read_bytes().startswith(b"\xef\xbb\xbf"))
+
+    def test_the_owners_mac_keeps_no_signing_state(self) -> None:
+        build = jobs_of(".github/workflows/release.yml")["build"]
+        cleanup = build[build.index("- name: Delete the signing keychain") :].split("\n      - ")[0]
+        self.assertIn("always()", cleanup)
+        self.assertIn("macos_signing_keychain_cleanup.sh", cleanup)
+        script = (repo.ROOT / "packaging/scripts/macos_signing_keychain.sh").read_text(encoding="utf-8")
+        # The admin domain (System.keychain) is only ever touched on GitHub's own runners.
+        self.assertIn('[ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]', script)
+        self.assertLess(script.index('elif [ "$self_hosted" = true ]'), script.index("/Library/Keychains/System.keychain"))
+
+    def test_ci_is_skipped_only_when_it_passed_and_publish_still_requires_it(self) -> None:
+        jobs = jobs_of(".github/workflows/release.yml")
+        preflight = jobs["preflight"]
+        self.assertIn("actions: read", preflight)
+        self.assertIn("workflows/ci.yml/runs?head_sha=$SHA&status=success&event=push&branch=main", preflight)
+        self.assertIn("ci_passed: ${{ steps.ci.outputs.passed }}", preflight)
+        for job, body in jobs.items():
+            if job != "preflight":
+                self.assertNotIn("actions: read", body, job)
+        self.assertIn("&& needs.preflight.outputs.ci_passed != 'true'", jobs["checks"])
+        # New advisories appear every day: they are never skipped.
+        self.assertNotIn("ci_passed", jobs["advisories"])
+        publish = jobs["publish"]
+        condition = publish[publish.index("    if: >-") : publish.index("    runs-on:")]
+        for required in (
+            "!cancelled()",
+            "needs.preflight.result == 'success'",
+            "needs.preflight.outputs.mode == 'publish'",
+            "needs.assemble.result == 'success'",
+            "needs.advisories.result == 'success'",
+            "(needs.checks.result == 'success'",
+            "|| (needs.checks.result == 'skipped' && needs.preflight.outputs.ci_passed == 'true'))",
+        ):
+            self.assertIn(required, condition)
+        self.assertNotIn("always()", condition)
+        # The skip is the only alternative: no other `||` in the condition.
+        self.assertEqual(condition.count("||"), 1)
+        self.assertIn("needs.publish.result == 'success'", jobs["tap"])
 
     def test_ci_builds_the_desktop_shell_on_every_platform(self) -> None:
         ci = (repo.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

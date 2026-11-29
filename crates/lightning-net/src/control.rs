@@ -827,9 +827,7 @@ pub async fn send_control_request_on_lan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh::{
-        address_lookup::MemoryLookup, endpoint::presets, protocol::Router, RelayMode, SecretKey,
-    };
+    use iroh::{address_lookup::MemoryLookup, protocol::Router, SecretKey};
     use lightning_proto::{ClipboardItem, ClipboardKind};
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -888,14 +886,7 @@ mod tests {
 
     /// On loopback only, so that the path two of them take is the same on every machine.
     async fn endpoint(lookup: &MemoryLookup) -> Endpoint {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::generate())
-            .relay_mode(RelayMode::Disabled)
-            .address_lookup(lookup.clone())
-            .clear_ip_transports()
-            .bind_addr("127.0.0.1:0")
-            .unwrap()
-            .bind()
+        let endpoint = crate::node::bind_loopback(SecretKey::generate(), lookup.clone())
             .await
             .unwrap();
         lookup.add_endpoint_info(endpoint.addr());

@@ -95,6 +95,33 @@ pub struct P2pNode {
     lan: Option<LanDiscovery>,
 }
 
+/// The endpoint of a [`DiscoveryConfig::LocalLoopback`] node: no relay, addresses only from
+/// `lookup`, and bound to 127.0.0.1 alone. Bound to every interface, two nodes on one
+/// machine may pick a path through whatever the machine has (a VPN's 100.64.0.0/10
+/// address, say), and what depends on the path (the clipboard, which needs the LAN) would
+/// depend on the machine the tests run on.
+///
+/// Tests that build an endpoint of their own to talk to such a node must use this too. An
+/// endpoint bound to every interface advertises the machine's interface addresses, and a
+/// socket bound to 127.0.0.1 can reach those on Linux (they are delivered over `lo`) but
+/// not on macOS, where sending to them from a loopback-bound socket fails
+/// (`EADDRNOTAVAIL`): the connection comes up and then its packets stop going anywhere.
+pub(crate) async fn bind_loopback(
+    secret_key: SecretKey,
+    lookup: MemoryLookup,
+) -> Result<Endpoint, NetError> {
+    Endpoint::builder(presets::Minimal)
+        .secret_key(secret_key)
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(lookup)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .map_err(|e| NetError::Iroh(e.to_string()))?
+        .bind()
+        .await
+        .map_err(|e| NetError::Iroh(e.to_string()))
+}
+
 /// Direct addresses [`P2pNode::known_address`] reports at most for one peer.
 pub const MAX_REMEMBERED_ADDRS: usize = 8;
 
@@ -172,20 +199,7 @@ impl P2pNode {
                     .await
                     .map_err(|e| NetError::Iroh(e.to_string()))?
             }
-            // Loopback only: bound to every interface, two nodes on one machine may pick a
-            // path through whatever the machine has (a VPN's 100.64.0.0/10 address, say),
-            // and what depends on the path (the clipboard, which needs the LAN) would
-            // depend on the machine the tests run on.
-            DiscoveryConfig::LocalLoopback(lookup) => Endpoint::builder(presets::Minimal)
-                .secret_key(secret_key)
-                .relay_mode(RelayMode::Disabled)
-                .address_lookup(lookup)
-                .clear_ip_transports()
-                .bind_addr("127.0.0.1:0")
-                .map_err(|e| NetError::Iroh(e.to_string()))?
-                .bind()
-                .await
-                .map_err(|e| NetError::Iroh(e.to_string()))?,
+            DiscoveryConfig::LocalLoopback(lookup) => bind_loopback(secret_key, lookup).await?,
         };
 
         let lan = lan_hints.and_then(|lan_hints| LanDiscovery::start(&endpoint, lan_hints));

@@ -8,10 +8,7 @@ use crate::node::{DiscoveryConfig, P2pNode, StoreConfig};
 use crate::progress::{ProgressSink, ProgressStage, TransferProgress};
 use crate::seed::SeedStream;
 use crate::DataAccessAuthorizer;
-use iroh::{
-    address_lookup::MemoryLookup, endpoint::presets, protocol::Router, Endpoint, RelayMode,
-    SecretKey,
-};
+use iroh::{address_lookup::MemoryLookup, protocol::Router, SecretKey};
 use iroh_blobs::{
     api::{proto::ExportProgressItem, Store, TempTag},
     format::collection::Collection,
@@ -65,6 +62,10 @@ fn payload(seed: u8, len: usize) -> Vec<u8> {
 }
 
 /// Every entry below `dir`, relative, folders with a trailing `/`.
+///
+/// Also called while a cancelled download's staging folder is being removed on another
+/// thread: an entry that vanishes between being listed and being looked at is one that is
+/// gone, not an error (unwrapping it made the cancel tests fail now and then).
 fn names(dir: &Path) -> Vec<String> {
     if !dir.exists() {
         return Vec::new();
@@ -73,8 +74,17 @@ fn names(dir: &Path) -> Vec<String> {
         .min_depth(1)
         .sort_by_file_name()
         .into_iter()
+        .filter_map(|e| match e {
+            Ok(e) => Some(e),
+            Err(err)
+                if err.io_error().map(std::io::Error::kind)
+                    == Some(std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(err) => panic!("listing {}: {err}", dir.display()),
+        })
         .map(|e| {
-            let e = e.unwrap();
             let rel = e
                 .path()
                 .strip_prefix(dir)
@@ -253,11 +263,8 @@ async fn faulty_sender(
         }
     });
 
-    let endpoint = Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::generate())
-        .relay_mode(RelayMode::Disabled)
-        .address_lookup(lookup.clone())
-        .bind()
+    // On loopback like the nodes it talks to (see `bind_loopback`).
+    let endpoint = crate::node::bind_loopback(SecretKey::generate(), lookup.clone())
         .await
         .unwrap();
     let delegate = Arc::new(delegate);
