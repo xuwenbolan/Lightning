@@ -14,6 +14,8 @@ pub mod service;
 mod state;
 pub mod telemetry;
 mod util;
+#[cfg(windows)]
+mod windows_acl;
 
 pub use clipboard::*;
 pub use config::*;

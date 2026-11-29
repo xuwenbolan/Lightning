@@ -2,7 +2,7 @@
 //! a send being prepared, links pasted with text around them, and remembered addresses.
 
 use super::*;
-use crate::error::ErrorCode;
+use crate::error::{AppError, ErrorCode};
 use crate::service::transfers::ActiveTransfer;
 use lightning_net::{ProgressSink, ProgressStage, SeedStream};
 use lightning_proto::{
@@ -441,4 +441,57 @@ async fn addresses_of_trusted_devices_are_remembered_across_restarts() {
     for svc in [mac, pc, restarted] {
         svc.shutdown().await;
     }
+}
+
+/// A record leaves Activity only once its transfer has ended, and the file it received stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn ended_transfers_can_be_removed_from_activity_running_ones_cannot() {
+    let lookup = MemoryLookup::new();
+    let dir = tempdir().unwrap();
+    let svc = start_desktop(&lookup, dir.path(), "Desk").await;
+    let received = dir.path().join("kept.bin");
+    std::fs::write(&received, b"still here").unwrap();
+
+    let running = ActiveTransfer::begin(&svc.state, TransferDirection::Receive, "running.bin");
+    let running_id = running.task_id();
+    let done = ActiveTransfer::begin(&svc.state, TransferDirection::Receive, "kept.bin");
+    let done_id = done.task_id();
+    done.complete(
+        10,
+        lightning_proto::ChannelKind::LanDirect,
+        None,
+        Some(received.clone()),
+    );
+    let failed = ActiveTransfer::begin(&svc.state, TransferDirection::Send, "failed.bin");
+    let failed_id = failed.task_id();
+    failed.fail(&AppError::new(ErrorCode::Timeout, "timed out").into());
+
+    let err = svc.delete_transfer(running_id).unwrap_err();
+    assert_eq!(ErrorCode::of(&err), ErrorCode::TransferRunning);
+    assert!(svc.delete_transfer(done_id).unwrap());
+    assert!(!svc.delete_transfer(done_id).unwrap());
+    assert!(!svc.delete_transfer(Uuid::new_v4()).unwrap());
+    assert!(
+        received.exists(),
+        "removing the record must not touch the file"
+    );
+
+    assert_eq!(svc.clear_finished_transfers().unwrap(), 1);
+    let left: Vec<Uuid> = svc
+        .list_transfers(10)
+        .unwrap()
+        .iter()
+        .map(|t| t.task_id)
+        .collect();
+    assert_eq!(left, [running_id]);
+    assert!(!left.contains(&failed_id));
+
+    // The running transfer ends later: its row comes back as ended, once, and can then go.
+    drop(running);
+    let rows = svc.list_transfers(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].state.is_terminal());
+    assert_eq!(svc.clear_finished_transfers().unwrap(), 1);
+    assert!(svc.list_transfers(10).unwrap().is_empty());
+    svc.shutdown().await;
 }

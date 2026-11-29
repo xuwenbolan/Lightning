@@ -2268,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "lightning-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "lightning-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "lightning-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2362,13 +2362,14 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "walkdir",
+ "windows-sys 0.61.2",
  "x11rb",
  "zip",
 ]
 
 [[package]]
 name = "lightning-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2385,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "lightning-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2411,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "lightning-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2423,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "lightning-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",

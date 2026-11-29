@@ -7,12 +7,61 @@
 //! home directory is traversable, and by anything that copies the directory around.
 //!
 //! On Unix the directory and everything secret in it are made owner-only (0700 / 0600),
-//! also on existing installs, every time the app starts. On Windows the data directory is
-//! under `%APPDATA%`, which inherits the user profile's ACL (the user, SYSTEM and
-//! Administrators); nothing is changed there. macOS keeps it under `~/Library`, which is
-//! 0700 already, and gets the same treatment as Linux anyway.
+//! also on existing installs, every time the app starts. macOS keeps it under `~/Library`,
+//! which is 0700 already, and gets the same treatment as Linux anyway. On Windows the
+//! directory gets a protected DACL for the user and SYSTEM that everything in it inherits,
+//! instead of the profile's ACL (see `windows_acl.rs`); the same walk as on Unix then puts
+//! anything that still grants access to others back to inheriting it.
+//!
+//! None of this stops the app: a failure is logged and shown in the diagnostics bundle
+//! ([`protection`]).
 
 use std::path::Path;
+use std::sync::Mutex;
+
+/// How well the data directory is protected, as of the last start in this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+// Each platform constructs only its own outcomes.
+#[allow(dead_code)]
+pub(crate) enum Protection {
+    /// No service has started yet.
+    NotChecked,
+    /// Unix: file modes, best effort (a failure is logged).
+    UnixModes,
+    /// Windows: the owner-only DACL was already in place.
+    OwnerOnly,
+    /// Windows: it was put in place, or something in the directory was repaired, this start.
+    Repaired,
+    /// Windows: setting it failed (a file system without ACLs, access denied).
+    Failed,
+}
+
+static PROTECTION: Mutex<Protection> = Mutex::new(Protection::NotChecked);
+
+/// For the diagnostics bundle.
+pub(crate) fn protection() -> Protection {
+    *PROTECTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keep the worst outcome of this start: failed over repaired over owner-only.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn record(outcome: Protection) {
+    let mut current = PROTECTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rank = |p: Protection| match p {
+        Protection::NotChecked | Protection::UnixModes => 0,
+        Protection::OwnerOnly => 1,
+        Protection::Repaired => 2,
+        Protection::Failed => 3,
+    };
+    if rank(outcome) > rank(*current) {
+        *current = outcome;
+    }
+}
 
 /// Files in the data directory that hold secrets or personal data.
 const PRIVATE_FILES: &[&str] = &[
@@ -28,7 +77,17 @@ const PRIVATE_DIRS: &[&str] = &["tls", "logs", "tmp", "outbox", "blobs"];
 /// Create the data directory owner-only, and make what is already in it owner-only.
 pub(crate) fn secure_data_dir(data_dir: &Path) -> std::io::Result<()> {
     create_private_dir(data_dir)?;
-    restrict_dir(data_dir);
+    // Windows: the directory's own DACL is set here; checking it again as a child would only
+    // try to undo a failure by resetting it to the profile's ACL.
+    #[cfg(windows)]
+    secure_root_acl(data_dir);
+    #[cfg(not(windows))]
+    {
+        *PROTECTION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Protection::UnixModes;
+        restrict_dir(data_dir);
+    }
     for name in PRIVATE_FILES {
         restrict_file(&data_dir.join(name));
     }
@@ -115,7 +174,54 @@ fn restrict(path: &Path, mode: u32) {
     }
 }
 
-#[cfg(not(unix))]
+/// The owner-only DACL on the data directory itself; what is in it inherits it.
+#[cfg(windows)]
+fn secure_root_acl(data_dir: &Path) {
+    // A fresh outcome for this start.
+    *PROTECTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Protection::NotChecked;
+    match crate::windows_acl::secure_dir(data_dir) {
+        Ok(false) => record(Protection::OwnerOnly),
+        Ok(true) => {
+            tracing::info!("made the data directory private to this user (Windows ACL)");
+            record(Protection::Repaired);
+        }
+        Err(err) => {
+            // The error is the system's message, without the path (it names the user).
+            tracing::warn!(%err, "could not make the data directory private to this user");
+            record(Protection::Failed);
+        }
+    }
+}
+
+/// Windows: something in the data directory that grants access to anyone but the user and
+/// SYSTEM goes back to inheriting the directory's DACL. The mode is a Unix notion.
+#[cfg(windows)]
+fn restrict(path: &Path, _mode: u32) {
+    // Where the directory itself could not be made private (a file system without ACLs),
+    // its contents cannot be either; one warning is enough.
+    if protection() == Protection::Failed {
+        return;
+    }
+    // Not through a link, as on Unix.
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    match crate::windows_acl::repair_child(path) {
+        Ok(false) => {}
+        Ok(true) => record(Protection::Repaired),
+        Err(err) => {
+            tracing::warn!(%err, "could not make a file in the data directory private");
+            record(Protection::Failed);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn restrict(_path: &Path, _mode: u32) {}
 
 #[cfg(all(test, unix))]
@@ -176,5 +282,70 @@ mod tests {
         let data = root.path().join("a/b/lightning");
         secure_data_dir(&data).unwrap();
         assert_eq!(mode(&data), 0o700);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::windows_acl::{grant_everyone_read, read_dacl_of};
+
+    /// Only the user and SYSTEM can get in, whether by inheritance or not.
+    fn assert_private(path: &Path) {
+        let dacl = read_dacl_of(path).unwrap();
+        assert!(dacl.only_user_and_system(), "{}: {dacl:?}", path.display());
+    }
+
+    /// A data directory as 0.1.0 left it (the inherited ACL), plus a file a tool opened up.
+    #[test]
+    fn an_existing_data_dir_is_made_owner_only() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("lightning");
+        for dir in ["", "tls", "logs", "blobs", "tmp"] {
+            std::fs::create_dir_all(data.join(dir)).unwrap();
+        }
+        let files = [
+            "config.toml",
+            "config.toml.bad-20261129-101500",
+            "lightning.db",
+            "lightning.db-wal",
+            "node.key",
+            "tls/bridge_key.der",
+            "logs/lightning.log.2026-11-29",
+            "tmp/x.zip",
+            "blobs/data.bin",
+        ];
+        for file in files {
+            std::fs::write(data.join(file), b"secret").unwrap();
+        }
+        grant_everyone_read(&data.join("node.key")).unwrap();
+        grant_everyone_read(&data.join("tls")).unwrap();
+
+        secure_data_dir(&data).unwrap();
+
+        let dacl = read_dacl_of(&data).unwrap();
+        assert!(dacl.protected, "{dacl:?}");
+        for dir in ["", "tls", "logs", "blobs", "tmp"] {
+            assert_private(&data.join(dir));
+        }
+        for file in files {
+            assert_private(&data.join(file));
+        }
+        assert_ne!(protection(), Protection::Failed);
+        // A second start finds nothing to do.
+        secure_data_dir(&data).unwrap();
+        assert_private(&data.join("node.key"));
+    }
+
+    #[test]
+    fn a_new_data_dir_is_created_owner_only() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("a/b/lightning");
+        secure_data_dir(&data).unwrap();
+        assert!(read_dacl_of(&data).unwrap().protected);
+        std::fs::write(data.join("lightning.db"), b"x").unwrap();
+        assert_private(&data.join("lightning.db"));
+        // The folders above it are the user's and are left alone.
+        assert!(!read_dacl_of(&root.path().join("a")).unwrap().protected);
     }
 }

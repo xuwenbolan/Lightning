@@ -88,6 +88,8 @@ error_codes! {
     Cancelled => "cancelled",
     /// The app quit, crashed or dropped the work while it was running.
     Interrupted => "interrupted",
+    /// The transfer is still running: cancel it before removing its record.
+    TransferRunning => "transfer_running",
 
     // --- Trusted devices ---
     DeviceNotFound => "device_not_found",

@@ -73,6 +73,22 @@ export function upsertTransfer(
   return list.map((row, i) => (i === index ? transfer : row));
 }
 
+/** The transfer states that are over (`TransferState::is_terminal`). */
+const ENDED: readonly TransferProgressEvent["state"][] = ["completed", "failed", "cancelled"];
+
+/**
+ * Activity after its ended records were cleared (`clear_finished_transfers`), or only the
+ * ones in `taskIds` were removed (`delete_transfer`). Running transfers always stay.
+ */
+export function withoutEndedTransfers(
+  list: TransferProgressEvent[],
+  taskIds?: readonly string[],
+): TransferProgressEvent[] {
+  return list.filter(
+    (row) => !ENDED.includes(row.state) || (taskIds !== undefined && !taskIds.includes(row.task_id)),
+  );
+}
+
 /** The channel a transfer ended up on (`channel_advice`), written onto its row. */
 export function patchTransferChannel(
   list: TransferProgressEvent[],

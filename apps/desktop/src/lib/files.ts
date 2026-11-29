@@ -1,20 +1,37 @@
 // Files and folders on their way into a transfer: picked in the system dialog, dropped on the
 // window, pasted as paths or handed over by Explorer.
+import { downloadDir, homeDir, desktopDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
-import { isTauri } from "./tauri.ts";
+import { currentWindowLabel, isTauri } from "./tauri.ts";
 import { baseName } from "./paths.ts";
+import { lastFolderKey, rememberPick, startFolder } from "./pick-folder.ts";
 
 export interface PickedItem {
   path: string;
   folder: boolean;
 }
 
-/** The system's Open dialog: several files, or one folder. Empty when cancelled. */
+function storage(): Storage | undefined {
+  try {
+    return window.localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The system's Open dialog: several files, or one folder. Empty when cancelled. It starts
+ * where this window's last pick was made, else in Downloads.
+ */
 export async function pickPaths(folder: boolean): Promise<PickedItem[]> {
   if (!isTauri()) return [];
-  const selected = await open({ multiple: !folder, directory: folder });
+  const memory = storage();
+  const key = lastFolderKey(currentWindowLabel());
+  const defaultPath = await startFolder(memory, key, [downloadDir, homeDir, desktopDir]);
+  const selected = await open({ multiple: !folder, directory: folder, defaultPath });
   if (!selected) return [];
   const list = Array.isArray(selected) ? selected : [selected];
+  rememberPick(memory, key, list);
   return list.map((path) => ({ path, folder }));
 }
 

@@ -93,6 +93,8 @@ pub fn run() {
             commands::revoke_share,
             commands::list_shares,
             commands::list_transfers,
+            commands::delete_transfer,
+            commands::clear_finished_transfers,
             commands::cancel_transfer,
             commands::list_clipboard,
             commands::push_local_clipboard,
@@ -165,8 +167,28 @@ pub fn run() {
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => window::reopen(app),
+        // Files and folders dropped onto the Dock icon (or opened with Lightning), also the
+        // ones that started it.
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => on_opened(app, &urls),
         _ => {}
     });
+}
+
+/// The system handed files to Lightning (macOS: dropped onto the Dock icon). They go where
+/// Explorer's "Send with Lightning" sends them on Windows.
+#[cfg(target_os = "macos")]
+fn on_opened(app: &AppHandle, urls: &[url::Url]) {
+    let paths = startup::opened_paths(urls);
+    if paths.is_empty() {
+        return;
+    }
+    let state = app.state::<DesktopState>();
+    if state.service_if_ready().is_none() {
+        // Most likely the drop that started the app: it opens Quick Send, not the main window.
+        state.quick_send.opened_while_starting();
+    }
+    quick_send::deliver(app, paths);
 }
 
 /// Another instance was started while this one is running.
@@ -184,6 +206,13 @@ fn on_second_launch(app: &AppHandle, argv: &[String]) {
 /// keeps running while the core starts; an error is shown to the user instead of becoming
 /// Tauri's "Failed to setup app" panic.
 fn start(app: &AppHandle) {
+    // Relative paths and dialogs without a starting folder must not land in the install
+    // folder, which is the working directory of a process Windows starts from a shortcut.
+    if let Ok(home) = app.path().home_dir() {
+        if let Err(err) = std::env::set_current_dir(&home) {
+            warn!(%err, "could not change to the home folder");
+        }
+    }
     if let Err(err) = window::create_all(app).and_then(|()| tray::install(app)) {
         fail(app, format!("{err:#}"));
         return;
@@ -239,6 +268,11 @@ async fn finish_startup(app: &AppHandle, service: Arc<LightningService>, launch:
         }
         // Theme, material, shortcuts and native labels, before any window is shown.
         state.apply_config(app, &cfg);
+        let strings = i18n::strings(i18n::Lang::resolve(&cfg.locale));
+        win_context_menu::register_on_start(
+            strings.context_menu_send,
+            state.prefs.get().explorer_menu_removed,
+        );
     }
 
     // Bridge Rust core events to the React frontend. Subscribed before the recorded files are
@@ -277,11 +311,19 @@ async fn finish_startup(app: &AppHandle, service: Arc<LightningService>, launch:
 /// Start showing windows: whatever was asked for while starting up (a later launch that
 /// arrived meanwhile, a tray click), then the ones this launch is for unless they are up.
 fn open_windows(app: &AppHandle, launch: &Launch, onboarding_completed: bool) {
+    let launch = Launch {
+        opened_files: launch.opened_files
+            || app
+                .state::<DesktopState>()
+                .quick_send
+                .was_opened_while_starting(),
+        ..launch.clone()
+    };
     window::start_showing(app);
     for label in launch.windows(onboarding_completed) {
         window::reveal(app, label);
     }
-    if !launch.paths.is_empty() {
+    if launch.sends_files() {
         // The Quick Send webview normally collected the paths when it loaded; this covers a
         // listener that was registered but has not asked yet.
         quick_send::notify(app);

@@ -14,7 +14,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # The minor of the toolchain pinned in rust-toolchain.toml: the only compiler CI builds with,
 # so the only one this can honestly promise. (1.91 was never built; the locked dependencies

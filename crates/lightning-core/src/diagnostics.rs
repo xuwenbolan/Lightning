@@ -109,8 +109,8 @@ This bundle contains:
 - environment.json: the app version, the operating system and the processor type;
 - settings.json: which settings are on or off, ports and limits. Names, folders, server
   addresses and credentials are not included, only whether they are set;
-- state.json: counts of shares, transfers, devices and clipboard entries, and the error
-  codes of recent failed transfers;
+- state.json: counts of shares, transfers, devices and clipboard entries, the error
+  codes of recent failed transfers, and whether the data folder is private to you;
 - logs/: the app's log files of the last days.
 
 In the logs, device and file names, user names, folders and paths, network addresses,
@@ -354,6 +354,8 @@ fn state_summary(facts: &DiagnosticFacts) -> serde_json::Value {
         },
         "clipboard_entries": facts.clipboard.len(),
         "outbox_items": facts.outbox.len(),
+        // Whether the data directory is private to the user (the Windows ACL, SD-08).
+        "data_dir_protection": crate::private_files::protection(),
     })
 }
 

@@ -33,6 +33,10 @@ impl Default for NotificationPrefs {
 #[serde(default)]
 pub struct DesktopPrefs {
     pub notifications: NotificationPrefs,
+    /// The user removed "Send with Lightning" from Explorer's menu (Windows). The entry is
+    /// added at every start otherwise; absent in files written before 0.1.1, so an upgrade
+    /// gets it too. Not part of the config the frontend sees.
+    pub explorer_menu_removed: bool,
 }
 
 pub struct PrefsStore {
@@ -124,6 +128,31 @@ mod tests {
         // A file from a version that did not know a key yet.
         std::fs::write(dir.join(FILE_NAME), b"{\"notifications\":{}}").unwrap();
         assert_eq!(PrefsStore::load(&dir).get(), DesktopPrefs::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removing_the_explorer_menu_is_remembered_and_older_files_keep_it_on() {
+        let dir = scratch_dir();
+        // What 0.1.0 wrote.
+        std::fs::write(
+            dir.join(FILE_NAME),
+            b"{\"notifications\":{\"transfer_received\":false}}",
+        )
+        .unwrap();
+        let store = PrefsStore::load(&dir);
+        assert!(!store.get().explorer_menu_removed);
+        assert!(!store.get().notifications.transfer_received);
+
+        store
+            .set(DesktopPrefs {
+                explorer_menu_removed: true,
+                ..store.get()
+            })
+            .unwrap();
+        let reopened = PrefsStore::load(&dir).get();
+        assert!(reopened.explorer_menu_removed);
+        assert!(!reopened.notifications.transfer_received);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

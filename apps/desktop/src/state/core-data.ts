@@ -13,6 +13,7 @@ import {
   upsertClipboard,
   upsertShare,
   upsertTransfer,
+  withoutEndedTransfers,
 } from "@/lib/sync";
 import {
   api,
@@ -76,6 +77,8 @@ export interface CoreData {
   clipboardPinned: (id: string, pinned: boolean) => void;
   clipboardRemoved: (id: string) => void;
   refreshClipboard: () => Promise<void>;
+  /** Ended transfers' records were removed: those in `taskIds`, or all of them. */
+  transfersRemoved: (taskIds?: string[]) => void;
   deviceChanged: (device: TrustedDevice) => void;
   deviceRemoved: (id: string) => void;
   refreshDevices: () => Promise<void>;
@@ -287,6 +290,10 @@ export function useCoreData(): CoreData {
       [feeds],
     ),
     refreshClipboard: useCallback(() => refresh("clipboard"), [refresh]),
+    transfersRemoved: useCallback(
+      (taskIds) => feeds.transfers.apply((list) => withoutEndedTransfers(list, taskIds)),
+      [feeds],
+    ),
     deviceChanged: useCallback(
       (device) =>
         feeds.devices.apply((list) =>

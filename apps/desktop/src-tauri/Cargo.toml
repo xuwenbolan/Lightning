@@ -2,7 +2,7 @@
 
 [package]
 name = "lightning-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "Lightning v2 — Cross-ecosystem P2P & OpenList transfer desktop app"
 authors = ["Lightning Contributors"]
 edition = "2021"

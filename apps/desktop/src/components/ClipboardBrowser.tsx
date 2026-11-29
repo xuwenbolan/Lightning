@@ -231,9 +231,8 @@ export function ClipboardBrowser({
       void togglePin(selected);
     } else if (isMod(e) && e.key === "Backspace") {
       // In a field with text this chord edits the text (delete to the start of the line): it
-      // deletes an entry only when there is nothing to edit, and never in the popup, which
-      // has no Delete action.
-      if (compact || query !== "") return;
+      // deletes an entry only when there is nothing to edit.
+      if (query !== "") return;
       e.preventDefault();
       remove(selected);
     } else if (isMod(e) && e.key.toLowerCase() === "z" && trashed && query === "") {
@@ -393,21 +392,20 @@ export function ClipboardBrowser({
                   onClick={shareTyped}
                 />
               )}
+              {/* The popup is narrow: there Pin and Delete show no key hints (the keys work). */}
               <Action
                 label={selected?.pinned ? t.clipboardUnpin : t.clipboardPin}
-                keys={shortcut("P")}
+                keys={compact ? undefined : shortcut("P")}
                 disabled={!selected}
                 onClick={() => togglePin(selected)}
               />
-              {!compact && (
-                <Action
-                  label={t.clipboardDelete}
-                  // With text in the field the chord edits the text; the button still deletes.
-                  keys={query === "" ? shortcut("Backspace") : undefined}
-                  disabled={!selected}
-                  onClick={() => remove(selected)}
-                />
-              )}
+              <Action
+                label={t.clipboardDelete}
+                // With text in the field the chord edits the text; the button still deletes.
+                keys={compact || query !== "" ? undefined : shortcut("Backspace")}
+                disabled={!selected}
+                onClick={() => remove(selected)}
+              />
               <Action
                 label={t.clipboardCopy}
                 keys={keyLabel("Enter")}

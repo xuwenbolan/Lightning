@@ -17,6 +17,8 @@ const COMMANDS: &[&str] = &[
     "revoke_share",
     "list_shares",
     "list_transfers",
+    "delete_transfer",
+    "clear_finished_transfers",
     "cancel_transfer",
     "list_clipboard",
     "push_local_clipboard",

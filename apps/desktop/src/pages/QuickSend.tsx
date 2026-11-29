@@ -15,7 +15,7 @@ import {
 import { copyText } from "@/lib/copy";
 import { toProblem, type Problem } from "@/lib/errors";
 import { describePaths, mergeItems, pickPaths, type PickedItem } from "@/lib/files";
-import { useAction, useCopy, useFileDrop, useLatest, useTauriEvent } from "@/lib/hooks";
+import { useCopy, useFileDrop, useLatest, useTauriEvent } from "@/lib/hooks";
 import { dictionaries, fmt, type SupportedLocale } from "@/lib/i18n";
 import { pathsFromText } from "@/lib/links";
 import { baseName } from "@/lib/paths";
@@ -228,8 +228,6 @@ export function QuickSend({
   }, [keys]);
 
   const copyLink = useCopy({ copied: t.copied, failed: t.copyFailed });
-  const explorerMenu = useAction(() => api.registerWin11ContextMenu(true));
-  const [menuAdded, setMenuAdded] = useState(false);
 
   const ready = (d: TrustedDevice) => canReceiveNow(d, presence[d.id]);
   const targets = [...devices].sort(
@@ -274,26 +272,6 @@ export function QuickSend({
                 {t.pickFolder}
               </PushButton>
             </div>
-            {state.platform === "windows" && (
-              // The Explorer entry does not exist until the user adds it; offer it where the
-              // text mentions it.
-              <div className="lt-drop-actions">
-                {menuAdded ? (
-                  <StatusText tone="ok">{t.winMenuAdded}</StatusText>
-                ) : explorerMenu.problem ? (
-                  <ErrorText t={t} problem={explorerMenu.problem} />
-                ) : (
-                  <button
-                    type="button"
-                    className="lt-link"
-                    disabled={explorerMenu.pending}
-                    onClick={async () => setMenuAdded(await explorerMenu.run())}
-                  >
-                    {t.quickAddExplorerMenu}
-                  </button>
-                )}
-              </div>
-            )}
           </div>
         ) : (
           <>

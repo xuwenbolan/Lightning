@@ -5,10 +5,31 @@ Notable changes to Lightning, newest first. The format follows
 [Semantic Versioning](https://semver.org/). The section of a release is its release text on
 GitHub and what the in-app updater shows, so write it for the people who use the app.
 
-When releasing, rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and add a new
-empty `## [Unreleased]` above it (see CONTRIBUTING.md, Releasing).
+When releasing, rename `## [Unreleased]
 
-## [Unreleased]
+## [0.1.1]
+
+### 新增
+
+- macOS：可以把文件和文件夹（一次多个也行）拖到 Dock 上的 Lightning 图标上发送，Lightning
+  没在运行时也可以，会打开快速发送窗口。Lightning 不会因此成为任何文件的默认打开方式。
+- 托盘的剪贴板弹窗里也能删除剪贴板记录了。
+- 「活动」页的传输记录可以手动删除：每条记录都有删除按钮（也可以按 Delete 或 ⌘⌫ / Ctrl+Backspace），
+  「清除已完成」一次清掉所有已结束的记录。只删除记录，收到的文件不会被删除；还在进行的传输要先停止。
+
+### 变更
+
+- Windows：资源管理器右键菜单的「用 Lightning 发送」现在默认开启，从 0.1.0 升级也会自动加上；
+  在设置里移除后会被记住，不会再自动加回来。卸载 Lightning 时会一并移除这个菜单项。
+- Windows：一次选中超过 15 个文件或文件夹时，右键菜单里也会显示「用 Lightning 发送」，选多少个都行。
+- 选择文件的对话框会从你上次选择文件的文件夹打开，第一次从「下载」文件夹打开，不再打开
+  Lightning 的安装目录。
+
+### 安全
+
+- Windows：Lightning 的数据文件夹（密钥、设置、状态数据库、日志和传输缓存）现在只有你自己和系统
+  能访问，不再继承用户目录的权限（那样管理员也能读取）。已有的安装会在下次启动时修正；下载文件夹里
+  收到的文件不受影响。
 
 ## [0.1.0] - 2026-11-29
 

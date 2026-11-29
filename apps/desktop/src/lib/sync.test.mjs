@@ -10,6 +10,7 @@ import {
   upsertClipboard,
   upsertShare,
   upsertTransfer,
+  withoutEndedTransfers,
 } from "./sync.ts";
 
 /** A promise resolved from outside, to hold a fetch in flight. */
@@ -223,4 +224,25 @@ test("a finished receive is found by the files it saved, also inside a received 
   assert.equal(receivedTransferId(transfers, ["C:\\dl\\Album 2\\a.jpg"]), null);
   assert.equal(receivedTransferId(transfers, ["/dl/report.pdf"]), null);
   assert.equal(receivedTransferId(transfers, []), null);
+});
+
+test("removing records takes ended transfers only", () => {
+  const row = (task_id, state) => ({ task_id, state, updated_at: "2026-01-01T00:00:00Z" });
+  const list = [
+    row("run", "transferring"),
+    row("wait", "queued"),
+    row("ok", "completed"),
+    row("bad", "failed"),
+    row("stop", "cancelled"),
+  ];
+  // "Clear finished": every ended row goes, running ones stay.
+  assert.deepEqual(
+    withoutEndedTransfers(list).map((r) => r.task_id),
+    ["run", "wait"],
+  );
+  // One row: only that one, and never a running one even when named.
+  assert.deepEqual(
+    withoutEndedTransfers(list, ["ok", "run"]).map((r) => r.task_id),
+    ["run", "wait", "bad", "stop"],
+  );
 });

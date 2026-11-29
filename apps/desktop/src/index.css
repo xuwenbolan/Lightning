@@ -1348,6 +1348,20 @@
   .lt-caption:first-child {
     padding-top: 0;
   }
+  /* A caption with an action at its end (Activity's "Clear Finished"). */
+  .lt-caption-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 4px;
+  }
+  .lt-caption-row > span {
+    font-weight: 400;
+  }
+  .lt-caption-row > span:first-child {
+    font-weight: inherit;
+  }
 
   /* Status dot: online / idle / offline / problem. */
   .lt-dot {

@@ -675,8 +675,17 @@ jobs:
             gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
               -F draft=false -F prerelease=false -f make_latest=legacy > /dev/null
           fi
-          latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
-          if [ "$latest" = "$TAG" ]; then is_latest=true; else is_latest=false; fi
+          # GitHub takes a moment to move "latest" to a release just published (v0.1.0 read
+          # as not latest straight after the PATCH, so the tap was skipped). Asked again for
+          # up to a minute; a prerelease, or a patch for an older line, never becomes it.
+          is_latest=false
+          if [ "$PRERELEASE" != true ]; then
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+              if [ "$latest" = "$TAG" ]; then is_latest=true; break; fi
+              sleep 5
+            done
+          fi
           echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
           echo "Published https://github.com/$GH_REPO/releases/tag/$TAG (latest: $is_latest)" >> "$GITHUB_STEP_SUMMARY"
 

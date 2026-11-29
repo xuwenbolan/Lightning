@@ -649,7 +649,7 @@ export function currentWindowLabel(): WindowLabel {
 const mockState: AppBootstrapState = {
   node_id: "demo-node-ed25519-preview",
   bridge_port: 53318,
-  app_version: "0.1.0",
+  app_version: "0.1.1",
   platform: "windows",
   pending_update_version: null,
   update: {
@@ -950,6 +950,14 @@ export const api = {
   /** Stop a running transfer; false when none runs under that id any more. */
   cancelTransfer(taskId: string): Promise<boolean> {
     return call<boolean>("cancel_transfer", { taskId });
+  },
+  /** Remove an ended transfer's record (the file stays). Refused while it runs. */
+  deleteTransfer(taskId: string): Promise<boolean> {
+    return call<boolean>("delete_transfer", { taskId });
+  },
+  /** Remove every ended transfer's record (files stay); answers how many. */
+  clearFinishedTransfers(): Promise<number> {
+    return call<number>("clear_finished_transfers");
   },
 
   // Invites: adding a device (or, later, a person).

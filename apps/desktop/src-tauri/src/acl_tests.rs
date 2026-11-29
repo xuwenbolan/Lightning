@@ -121,6 +121,8 @@ fn the_quick_windows_cannot_change_settings_pair_or_open_files() {
         "create_shortcut_credentials",
         "accept_offer",
         "cancel_transfer",
+        "delete_transfer",
+        "clear_finished_transfers",
         "get_startup_notices",
         "remove_device",
         "update_device_options",
@@ -155,9 +157,8 @@ fn the_quick_windows_cannot_change_settings_pair_or_open_files() {
     assert!(send.contains("send_to_device") && send.contains("take_quick_send_paths"));
     assert!(send.contains("send_to_contact"));
     assert!(!send.contains("delete_clipboard"));
-    // Quick Send's empty state offers the Explorer entry that feeds it; the popup has no use
-    // for it.
-    assert!(send.contains("register_win11_context_menu"));
+    // The Explorer entry is on by default and managed in Settings only.
+    assert!(!send.contains("register_win11_context_menu"));
     assert!(!popup.contains("register_win11_context_menu"));
 }
 
@@ -186,6 +187,11 @@ fn no_window_is_granted_a_plugin_it_does_not_use() {
     assert!(!QUICK_POPUP.contains("dialog:"));
     assert!(QUICK_SEND.contains("\"dialog:allow-open\""));
     assert!(!QUICK_SEND.contains("dialog:allow-save"));
+    // The Open dialog starts in Downloads, which only the windows with the dialog look up.
+    for capability in [MAIN, QUICK_SEND] {
+        assert!(capability.contains("\"core:path:allow-resolve-directory\""));
+    }
+    assert!(!QUICK_POPUP.contains("core:path:"));
 }
 
 #[test]

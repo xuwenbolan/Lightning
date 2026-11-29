@@ -349,6 +349,7 @@ export function MainWindow({
             outgoing={data.outgoing}
             slowRelay={data.slowRelay}
             onShareStopped={data.refreshShares}
+            onTransfersRemoved={data.transfersRemoved}
           />
         )}
         {nav === "clipboard" && <ClipboardPage locale={locale} data={data} />}

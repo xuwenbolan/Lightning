@@ -68,7 +68,8 @@ impl Index {
 
     /// A fresh read of the tables, plus what was known before it. Merged rather than
     /// replaced: an event observed while the tables were being read may be newer than what
-    /// the read saw. Records are never deleted, so nothing known before has to be forgotten.
+    /// the read saw. A record that was deleted meanwhile (pruned, or removed from Activity by
+    /// the user) stays known until the next start: its file may then still be previewed.
     fn merged_with(mut self, previous: Index) -> Index {
         self.paths.extend(previous.paths);
         for (id, path) in previous.transfers {

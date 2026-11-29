@@ -8,6 +8,7 @@ import {
   History,
   Link2,
   Radio,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -52,7 +53,7 @@ import {
   relativeTime,
   revealLabel,
 } from "@/lib/present";
-import { formatBytes } from "@/lib/utils";
+import { formatBytes, isMod } from "@/lib/utils";
 
 const PANEL_ID = "activity-panel";
 
@@ -115,6 +116,7 @@ export function ActivityPage({
   outgoing,
   slowRelay,
   onShareStopped,
+  onTransfersRemoved,
 }: {
   locale: SupportedLocale;
   platform: string;
@@ -126,8 +128,11 @@ export function ActivityPage({
   /** Transfers the core found to be on a slow relay, by task id. */
   slowRelay: ReadonlySet<string>;
   onShareStopped: () => void;
+  /** Ended transfers' records were removed: those in `taskIds`, or all of them. */
+  onTransfersRemoved: (taskIds?: string[]) => void;
 }) {
   const t = dictionaries[locale];
+  const [clearProblem, setClearProblem] = useState<Problem | null>(null);
   const [tab, setTab] = useState<"transfers" | "shares">("transfers");
   const [scrolled, setScrolled] = useState(false);
 
@@ -213,7 +218,29 @@ export function ActivityPage({
                 )}
                 {finished.length > 0 && (
                   <>
-                    <div className="lt-caption">{t.activityRecent}</div>
+                    <div className="lt-caption lt-caption-row">
+                      <span>{t.activityRecent}</span>
+                      {isTauri() && (
+                        <span title={t.activityClearHint}>
+                          <ConfirmButton
+                            label={t.activityClearFinished}
+                            cancelLabel={t.activityClearKeep}
+                            confirmLabel={t.activityConfirmClear}
+                            onConfirm={async () => {
+                              setClearProblem(null);
+                              try {
+                                const n = await api.clearFinishedTransfers();
+                                onTransfersRemoved();
+                                announce(fmt(t.activityCleared, { n }));
+                              } catch (error) {
+                                setClearProblem(toProblem(error));
+                              }
+                            }}
+                          />
+                        </span>
+                      )}
+                    </div>
+                    {clearProblem && <ErrorText t={t} problem={clearProblem} />}
                     <Group>
                       {finished.map((tr) => (
                         <FinishedRow
@@ -223,6 +250,7 @@ export function ActivityPage({
                           tr={tr}
                           slowRelay={slowRelay.has(tr.task_id)}
                           revealLabel={revealLabel(t, platform)}
+                          onRemoved={() => onTransfersRemoved([tr.task_id])}
                         />
                       ))}
                     </Group>
@@ -485,6 +513,7 @@ function FinishedRow({
   tr: row,
   slowRelay,
   revealLabel,
+  onRemoved,
 }: {
   t: Dictionary;
   locale: SupportedLocale;
@@ -492,6 +521,8 @@ function FinishedRow({
   slowRelay: boolean;
   /** Name of the "show in file manager" action. */
   revealLabel: string;
+  /** The record was removed from Activity (the file stays). */
+  onRemoved: () => void;
 }) {
   const tr = withName(t, row);
   const ok = tr.state === "completed";
@@ -514,7 +545,13 @@ function FinishedRow({
       throw fileGoneError(error);
     }
   });
-  const problem = reveal.problem ?? open.problem;
+  // Only the record goes; a received file stays where it was saved.
+  const remove = useAction(async () => {
+    await api.deleteTransfer(tr.task_id);
+    onRemoved();
+  });
+  const removeLabel = fmt(t.activityDeleteRecord, { name: tr.name });
+  const problem = reveal.problem ?? open.problem ?? remove.problem;
   const meta = [
     ok ? null : transferStateLabel(t, tr.state),
     tr.total_bytes > 0 ? formatBytes(tr.total_bytes) : null,
@@ -561,6 +598,17 @@ function FinishedRow({
         </>
       }
       onDoubleClick={hasFile ? () => void open.run() : undefined}
+      // Delete, or ⌘⌫ / Ctrl+Backspace, on the row that has the keyboard focus.
+      onKeyDown={
+        isTauri()
+          ? (e) => {
+              if (e.key === "Delete" || (isMod(e) && e.key === "Backspace")) {
+                e.preventDefault();
+                void remove.run();
+              }
+            }
+          : undefined
+      }
     >
       {hasFile && (
         <IconButton
@@ -573,6 +621,16 @@ function FinishedRow({
           }}
         >
           <FolderSearch className="h-3.5 w-3.5" />
+        </IconButton>
+      )}
+      {isTauri() && (
+        <IconButton
+          aria-label={removeLabel}
+          title={removeLabel}
+          disabled={remove.pending}
+          onClick={() => void remove.run()}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
         </IconButton>
       )}
       {ok ? (

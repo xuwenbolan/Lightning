@@ -3,15 +3,24 @@
 //! Explorer's "Send with Lightning" starts one process per selected file, and the first of them
 //! may be the one that starts Lightning. Paths therefore arrive one at a time, possibly before
 //! the Quick Send webview has loaded and can hear an event. They wait here until the webview
-//! collects them with `take_quick_send_paths`; the event is only the signal to do so.
+//! collects them with `take_quick_send_paths`; the event is only the signal to do so. Files
+//! dropped onto the Dock icon on macOS (`RunEvent::Opened`) take the same way.
+//!
+//! There is no cap and no debounce: with Explorer's "Player" model a selection of hundreds of
+//! items is hundreds of launches, each adding its path to whatever is waiting.
 
 use crate::{commands::DesktopState, events, window};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Default)]
 pub struct Inbox {
     waiting: Mutex<Vec<String>>,
+    /// Files were handed over by the system while the core was still starting (macOS).
+    opened_while_starting: AtomicBool,
 }
 
 impl Inbox {
@@ -34,6 +43,17 @@ impl Inbox {
     /// Forget an abandoned batch (the window was closed without collecting it).
     pub fn clear(&self) {
         self.waiting.lock().unwrap().clear();
+    }
+
+    /// The launch that is starting the app was a drop onto the Dock icon: it opens Quick Send
+    /// instead of the main window.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn opened_while_starting(&self) {
+        self.opened_while_starting.store(true, Ordering::Relaxed);
+    }
+
+    pub fn was_opened_while_starting(&self) -> bool {
+        self.opened_while_starting.load(Ordering::Relaxed)
     }
 
     fn snapshot(&self) -> Vec<String> {
@@ -72,6 +92,17 @@ mod tests {
             inbox.push(["/a/one.txt".to_string(), "/a/three.txt".to_string()]),
             ["/a/one.txt", "/a/two.txt", "/a/three.txt"]
         );
+    }
+
+    #[test]
+    fn hundreds_of_launches_in_a_row_all_arrive() {
+        // Explorer's "Player" model: one launch per item, however many are selected.
+        let inbox = Inbox::default();
+        let paths: Vec<String> = (0..500).map(|i| format!("C:\\pics\\{i}.jpg")).collect();
+        for path in &paths {
+            inbox.push([path.clone()]);
+        }
+        assert_eq!(inbox.take(), paths);
     }
 
     #[test]

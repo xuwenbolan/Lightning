@@ -25,6 +25,7 @@ use lightning_proto::{
     ChannelKind, LightningTicket, ShareMode, SizeBucket, TelemetryEvent, TransferDirection,
     TransferFailure, TransferPeer, TransferPhase, TransferProgressEvent, TransferState,
 };
+use lightning_storage::TransferRemoval;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -593,6 +594,27 @@ impl LightningService {
 
     pub fn list_transfers(&self, limit: usize) -> anyhow::Result<Vec<TransferProgressEvent>> {
         Ok(self.state.db.list_transfers(limit)?)
+    }
+
+    /// Remove an ended transfer from Activity. Only the record goes: a received file stays
+    /// where it was saved. Returns whether there was such a record. A transfer that is still
+    /// running is refused with `transfer_running`: it has to be cancelled first.
+    pub fn delete_transfer(&self, task_id: Uuid) -> anyhow::Result<bool> {
+        match self.state.db.remove_finished_transfer(task_id)? {
+            TransferRemoval::Removed => Ok(true),
+            TransferRemoval::NotFound => Ok(false),
+            TransferRemoval::NotFinished => Err(AppError::new(
+                ErrorCode::TransferRunning,
+                "the transfer is still running; cancel it first",
+            )
+            .into()),
+        }
+    }
+
+    /// Remove every ended transfer from Activity (files stay). Running ones are kept.
+    /// Returns how many records were removed.
+    pub fn clear_finished_transfers(&self) -> anyhow::Result<usize> {
+        Ok(self.state.db.remove_finished_transfers()?)
     }
 }
 

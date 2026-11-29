@@ -82,6 +82,9 @@ pub struct Launch {
     pub autostart: bool,
     /// Files handed over by Explorer's "Send with Lightning".
     pub paths: Vec<String>,
+    /// Files dropped onto the Dock icon started the app (macOS). They arrive as
+    /// `RunEvent::Opened` after the command line was read, straight into the Quick Send inbox.
+    pub opened_files: bool,
 }
 
 impl Launch {
@@ -89,13 +92,18 @@ impl Launch {
     pub fn windows(&self, onboarding_completed: bool) -> Vec<&'static str> {
         let mut labels = Vec::new();
         // First-run setup cannot be skipped, however the app was started.
-        if !onboarding_completed || (!self.autostart && self.paths.is_empty()) {
+        if !onboarding_completed || (!self.autostart && !self.sends_files()) {
             labels.push(window::MAIN);
         }
-        if !self.paths.is_empty() {
+        if self.sends_files() {
             labels.push(window::QUICK_SEND);
         }
         labels
+    }
+
+    /// The launch brought files to send.
+    pub fn sends_files(&self) -> bool {
+        !self.paths.is_empty() || self.opened_files
     }
 
     pub fn detect(args: impl IntoIterator<Item = OsString>, data_dir: &Path) -> Self {
@@ -109,6 +117,7 @@ impl Launch {
         Self {
             autostart: is_autostart(&args),
             paths: send_paths(&args),
+            opened_files: false,
         }
     }
 }
@@ -141,6 +150,19 @@ pub fn send_paths(args: &[String]) -> Vec<String> {
             path.is_absolute() && path.exists()
         })
         .cloned()
+        .collect()
+}
+
+/// The local paths among the URLs the system asked the app to open (`RunEvent::Opened`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn opened_paths(urls: &[url::Url]) -> Vec<String> {
+    urls.iter()
+        .filter(|url| url.scheme() == "file")
+        .filter_map(|url| url.to_file_path().ok())
+        .filter(|path| path.is_absolute())
+        // A folder's URL ends in a slash; the path is written without it, like any other.
+        .map(|path| path.components().collect::<std::path::PathBuf>())
+        .filter_map(|path| path.into_os_string().into_string().ok())
         .collect()
 }
 
@@ -321,22 +343,48 @@ mod tests {
         let normal = Launch::default();
         let login = Launch {
             autostart: true,
-            paths: vec![],
+            ..Launch::default()
         };
         let explorer = Launch {
-            autostart: false,
             paths: vec!["/a/file.txt".into()],
+            ..Launch::default()
+        };
+        let dock = Launch {
+            opened_files: true,
+            ..Launch::default()
         };
         assert_eq!(normal.windows(true), [window::MAIN]);
         // A launch at login stays in the tray: no window flashes up.
         assert!(login.windows(true).is_empty());
         // "Send with Lightning" opens Quick Send only, not the main window behind it.
         assert_eq!(explorer.windows(true), [window::QUICK_SEND]);
+        // So does a drop onto the Dock icon that starts the app.
+        assert_eq!(dock.windows(true), [window::QUICK_SEND]);
+        assert_eq!(dock.windows(false), [window::MAIN, window::QUICK_SEND]);
 
         // Until onboarding is done the main window always opens.
         assert_eq!(normal.windows(false), [window::MAIN]);
         assert_eq!(login.windows(false), [window::MAIN]);
         assert_eq!(explorer.windows(false), [window::MAIN, window::QUICK_SEND]);
+    }
+
+    #[test]
+    fn files_opened_by_the_system_become_paths() {
+        let dir = scratch_dir("opened");
+        let file = dir.join("photo one.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let urls = [
+            url::Url::from_file_path(&file).unwrap(),
+            url::Url::from_directory_path(&dir).unwrap(),
+            url::Url::parse("https://example.com/a.txt").unwrap(),
+            url::Url::parse("lightning://v3/abc").unwrap(),
+        ];
+        let paths = opened_paths(&urls);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], file.to_string_lossy());
+        // Without the slash a folder's URL ends in.
+        assert_eq!(paths[1], dir.to_string_lossy());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

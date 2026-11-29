@@ -314,7 +314,10 @@ pub async fn update_config(
     if let Some(notifications) = notifications {
         state
             .prefs
-            .set(DesktopPrefs { notifications })
+            .set(DesktopPrefs {
+                notifications,
+                ..previous_prefs
+            })
             .map_err(error::core)?;
     }
     if let Err(err) = service.update_config(config.clone()) {
@@ -496,6 +499,27 @@ pub async fn list_transfers(
         .service()
         .await?
         .list_transfers(100)
+        .map_err(error::core)
+}
+
+/// Remove an ended transfer from Activity. The file it received or sent is not touched. A
+/// transfer that is still running is refused (`transfer_running`).
+#[tauri::command]
+pub async fn delete_transfer(state: State<'_, DesktopState>, task_id: Uuid) -> CmdResult<bool> {
+    state
+        .service()
+        .await?
+        .delete_transfer(task_id)
+        .map_err(error::core)
+}
+
+/// Remove every ended transfer from Activity (files stay). Answers how many were removed.
+#[tauri::command]
+pub async fn clear_finished_transfers(state: State<'_, DesktopState>) -> CmdResult<usize> {
+    state
+        .service()
+        .await?
+        .clear_finished_transfers()
         .map_err(error::core)
 }
 
@@ -745,14 +769,25 @@ pub async fn register_win11_context_menu(
     state: State<'_, DesktopState>,
     enable: bool,
 ) -> CmdResult<()> {
+    let service = state.service().await?;
+    // The same lock as `update_config`, which also writes desktop.json.
+    let _serial = state.lock_config().await;
     if enable {
-        let locale = state.service().await?.config().locale;
-        let lang = crate::i18n::Lang::resolve(&locale);
+        let lang = crate::i18n::Lang::resolve(&service.config().locale);
         win_context_menu::register_context_menu(crate::i18n::strings(lang).context_menu_send)
-            .map_err(internal)
+            .map_err(internal)?;
     } else {
-        win_context_menu::unregister_context_menu().map_err(internal)
+        win_context_menu::unregister_context_menu().map_err(internal)?;
     }
+    // Remembered so that the start-up registration never brings a removed entry back.
+    let prefs = state.prefs.get();
+    state
+        .prefs
+        .set(DesktopPrefs {
+            explorer_menu_removed: !enable,
+            ..prefs
+        })
+        .map_err(error::core)
 }
 
 /// The updater's state. Answers at once, also while the core is still starting.

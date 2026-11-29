@@ -21,6 +21,7 @@ mod transfers;
 pub use contacts::ContactUpsert;
 pub use peer_addresses::PeerAddress;
 pub use shares::ShareGrant;
+pub use transfers::TransferRemoval;
 
 use crate::StorageError;
 pub use recover::OpenedDb;

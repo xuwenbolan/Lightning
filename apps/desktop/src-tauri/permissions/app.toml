@@ -48,12 +48,12 @@ permissions = ["allow-take-quick-send-paths"]
 
 [[set]]
 identifier = "app-explorer-menu"
-description = "Adding or removing \"Send with Lightning\" in Explorer's context menu (Windows). Offered by Settings and by the empty Quick Send window; it only ever names this app."
+description = "Adding or removing \"Send with Lightning\" in Explorer's context menu (Windows). Settings only; the entry is on by default. It only ever names this app."
 permissions = ["allow-register-win11-context-menu"]
 
 [[set]]
 identifier = "app-manage"
-description = "Everything else: settings, invites and People, requests, pairing phones, receiving, revoking, cancelling, updates, diagnostics, opening received files. Main window only."
+description = "Everything else: settings, invites and People, requests, pairing phones, receiving, revoking, cancelling, clearing Activity, updates, diagnostics, opening received files. Main window only."
 permissions = [
   "allow-update-config",
   "allow-complete-onboarding",
@@ -63,6 +63,8 @@ permissions = [
   "allow-describe-link",
   "allow-revoke-share",
   "allow-cancel-transfer",
+  "allow-delete-transfer",
+  "allow-clear-finished-transfers",
   "allow-remove-outbox-item",
   "allow-clear-downloaded-outbox",
   "allow-remove-device",
