@@ -48,6 +48,9 @@ fn apply_native_vibrancy(window: &tauri::WebviewWindow) {
             let _ = apply_acrylic(window, Some((18, 18, 18, 180)));
         }
     }
+    // No native window material on other platforms (e.g. Linux dev builds).
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window;
 }
 
 pub fn run() {
