@@ -548,12 +548,20 @@ impl P2pNode {
             .map_err(NetError::Other)
     }
 
-    pub async fn shutdown(self) -> Result<(), NetError> {
-        self._auth_task.abort();
-        self.router
+    /// Gracefully close the iroh endpoint and all protocol handlers. The iroh-blobs handler
+    /// also shuts down the blob store, so the next start sees a clean shutdown.
+    /// Idempotent: calling it again after shutdown is a no-op.
+    pub async fn shutdown(&self) -> Result<(), NetError> {
+        if self.router.is_shutdown() {
+            return Ok(());
+        }
+        let res = self
+            .router
             .shutdown()
             .await
-            .map_err(|e| NetError::Iroh(e.to_string()))
+            .map_err(|e| NetError::Iroh(e.to_string()));
+        self._auth_task.abort();
+        res
     }
 }
 
@@ -587,7 +595,16 @@ pub fn classify_connection(conn: &Connection) -> (ChannelKind, Option<u32>) {
 
 fn is_local_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                // 100.64.0.0/10 (RFC 6598 shared/CGNAT space): Tailscale / ZeroTier overlays
+                // and carrier-internal networks, never the public internet. Tailscale's IPv6
+                // (fd7a::/48) already counts as local via the ULA check below.
+                || (a == 100 && (b & 0xc0) == 64)
+        }
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
@@ -649,6 +666,34 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use tempfile::tempdir;
     use uuid::Uuid;
+
+    #[test]
+    fn local_ip_classification() {
+        let local = |s: &str| is_local_ip(s.parse().unwrap());
+        for ip in [
+            "127.0.0.1",
+            "192.168.0.60",
+            "10.1.2.3",
+            "172.17.0.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.109.120.90", // Tailscale
+            "100.127.255.254",
+            "::1",
+            "fe80::1",
+            "fd7a:115c:a1e0::1", // Tailscale IPv6 (ULA)
+        ] {
+            assert!(local(ip), "{ip} should be local");
+        }
+        for ip in [
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "2001:4860::8888",
+        ] {
+            assert!(!local(ip), "{ip} should be public");
+        }
+    }
 
     #[derive(Debug)]
     struct PolicyTestDelegate {

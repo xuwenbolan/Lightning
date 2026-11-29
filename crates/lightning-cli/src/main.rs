@@ -74,8 +74,13 @@ async fn main() -> Result<()> {
     let _log_guard = init_logging(&data_dir.join("logs"))?;
 
     let svc = LightningService::start(data_dir).await?;
+    let result = run(&svc, cli.command).await;
+    svc.shutdown().await;
+    result
+}
 
-    match cli.command {
+async fn run(svc: &LightningService, command: Commands) -> Result<()> {
+    match command {
         Commands::Send {
             paths,
             password,

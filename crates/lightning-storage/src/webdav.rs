@@ -21,7 +21,9 @@ pub struct OpenListConfig {
     pub password: String,
     /// Subdirectory under WebDAV root used for Lightning drops, e.g. `lightning-drop`
     pub base_dir: String,
-    /// Optional public OpenList direct/share base URL (e.g. `https://alist.example.com/d`).
+    /// Optional OpenList site URL used for API calls and `/d/` direct links
+    /// (e.g. `https://alist.example.com`). Defaults to `endpoint_url` with the trailing
+    /// `/dav` removed. A trailing `/d` (old meaning of this field) is tolerated.
     pub public_base_url: Option<String>,
     /// Optional HTTP/HTTPS/SOCKS5 proxy URL.
     pub proxy_url: Option<String>,
@@ -40,7 +42,33 @@ pub struct OpenListWebDavBackend {
     username: String,
     password: String,
     base_dir: String,
-    public_base_url: Option<String>,
+    /// OpenList site root (no trailing slash), e.g. `https://alist.example.com`.
+    site_url: String,
+}
+
+#[derive(Deserialize)]
+struct ApiResp<T> {
+    code: u16,
+    #[serde(default)]
+    message: String,
+    data: Option<T>,
+}
+
+#[derive(Deserialize)]
+struct LoginData {
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct MeData {
+    #[serde(default)]
+    base_path: String,
+}
+
+#[derive(Deserialize)]
+struct FsGetData {
+    #[serde(default)]
+    sign: String,
 }
 
 impl OpenListWebDavBackend {
@@ -61,12 +89,22 @@ impl OpenListWebDavBackend {
         let client = builder.build()?;
 
         let base_dir = cfg.base_dir.trim().trim_matches('/').to_string();
-        let public_base_url = cfg
+        let site_url = match cfg
             .public_base_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.trim_end_matches('/').to_string());
+        {
+            Some(s) => {
+                let s = s.trim_end_matches('/');
+                s.strip_suffix("/d").unwrap_or(s).to_string()
+            }
+            None => endpoint
+                .strip_suffix("/dav")
+                .unwrap_or(&endpoint)
+                .to_string(),
+        };
+        url::Url::parse(&site_url).map_err(|e| StorageError::InvalidUrl(e.to_string()))?;
 
         Ok(Self {
             client,
@@ -74,29 +112,120 @@ impl OpenListWebDavBackend {
             username: cfg.username.clone(),
             password: cfg.password.clone(),
             base_dir,
-            public_base_url,
+            site_url,
         })
     }
 
+    /// Path segments of `remote_path` relative to the WebDAV root (base_dir included).
+    fn dav_segments<'a>(&'a self, remote_path: &'a str) -> impl Iterator<Item = &'a str> {
+        self.base_dir
+            .split('/')
+            .chain(remote_path.split('/'))
+            .filter(|s| !s.is_empty())
+    }
+
+    /// `base` with `segments` appended as percent-encoded path segments, so file names
+    /// containing `#`, `?`, `%` or spaces stay intact.
+    fn join_url<'a>(base: &str, segments: impl IntoIterator<Item = &'a str>) -> String {
+        let mut url = url::Url::parse(base).expect("validated in OpenListWebDavBackend::new");
+        url.path_segments_mut()
+            .expect("http(s) URL")
+            .pop_if_empty()
+            .extend(segments);
+        url.to_string()
+    }
+
     pub fn build_remote_url(&self, remote_path: &str) -> String {
-        let rel = remote_path.trim_start_matches('/');
-        if self.base_dir.is_empty() {
-            format!("{}/{rel}", self.endpoint)
-        } else if rel.is_empty() {
-            format!("{}/{}", self.endpoint, self.base_dir)
-        } else {
-            format!("{}/{}/{rel}", self.endpoint, self.base_dir)
+        Self::join_url(&self.endpoint, self.dav_segments(remote_path))
+    }
+
+    async fn api_call<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+        what: &str,
+    ) -> Result<T, StorageError> {
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(StorageError::HttpStatus {
+                status: status.as_u16(),
+                message: format!("OpenList {what}: {}", resp.text().await.unwrap_or_default()),
+            });
+        }
+        // OpenList reports API errors in the JSON body (`code`), usually with HTTP 200.
+        let body: ApiResp<T> = resp.json().await?;
+        match (body.code, body.data) {
+            (200, Some(data)) => Ok(data),
+            (401 | 403, _) => Err(StorageError::Unauthorized),
+            (code, _) => Err(StorageError::HttpStatus {
+                status: code,
+                message: format!("OpenList {what}: {}", body.message),
+            }),
         }
     }
 
-    pub fn build_public_url(&self, remote_path: &str) -> Option<String> {
-        let base = self.public_base_url.as_ref()?;
-        let rel = remote_path.trim_start_matches('/');
-        if self.base_dir.is_empty() {
-            Some(format!("{base}/{rel}"))
+    /// Build a browser-usable OpenList direct link (`/d/...?sign=...`) for an uploaded file.
+    ///
+    /// The `/d/` signature is an HMAC keyed with the OpenList *admin* token, so it must never
+    /// be computed client-side. Instead we log in with the (scoped) WebDAV account and ask
+    /// `/api/fs/get` for the server-computed `sign`. `/d/` paths are global, so the account's
+    /// `base_path` (from `/api/me`) is prepended. The sign's lifetime follows the server's
+    /// `link_expiration` setting (`0` = never expires; Lightning TTL cleanup deletes the file).
+    pub async fn direct_link(&self, remote_path: &str) -> Result<String, StorageError> {
+        let api = |p: &str| format!("{}/api/{p}", self.site_url);
+
+        let token = if self.username.is_empty() {
+            None // anonymous / guest access
         } else {
-            Some(format!("{base}/{}/{rel}", self.base_dir))
+            let login: LoginData = self
+                .api_call(
+                    self.client
+                        .post(api("auth/login"))
+                        .json(&serde_json::json!({
+                            "username": self.username,
+                            "password": self.password,
+                        })),
+                    "login",
+                )
+                .await?;
+            Some(login.token)
+        };
+        let with_auth = |req: reqwest::RequestBuilder| match &token {
+            Some(t) => req.header(reqwest::header::AUTHORIZATION, t),
+            None => req,
+        };
+
+        let base_path = if token.is_some() {
+            let me: MeData = self
+                .api_call(with_auth(self.client.get(api("me"))), "me")
+                .await?;
+            me.base_path
+        } else {
+            String::new()
+        };
+
+        let user_path = format!(
+            "/{}",
+            self.dav_segments(remote_path).collect::<Vec<_>>().join("/")
+        );
+        let obj: FsGetData = self
+            .api_call(
+                with_auth(self.client.post(api("fs/get")))
+                    .json(&serde_json::json!({ "path": user_path })),
+                "fs/get",
+            )
+            .await?;
+
+        let segments = std::iter::once("d")
+            .chain(base_path.split('/'))
+            .chain(self.dav_segments(remote_path))
+            .filter(|s| !s.is_empty());
+        let mut url = url::Url::parse(&Self::join_url(&self.site_url, segments))
+            .map_err(|e| StorageError::InvalidUrl(e.to_string()))?;
+        if !obj.sign.is_empty() {
+            url.query_pairs_mut().append_pair("sign", &obj.sign);
         }
+        Ok(url.to_string())
     }
 
     fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -159,46 +288,57 @@ impl OpenListWebDavBackend {
         let plain_size = tokio::fs::metadata(&payload_path).await?.len();
         self.ensure_dir("").await?;
 
-        let result = match encryption {
-            ArchiveEncryption::E2ee => {
-                let key = generate_key();
-                let enc_path = temp_dir.join(format!("{share_id}.lenc"));
-                let src_file = tokio::fs::File::open(&payload_path).await?;
-                let dst_file = tokio::fs::File::create(&enc_path).await?;
-                encrypt_stream(src_file, dst_file, &key, DEFAULT_CHUNK_SIZE).await?;
+        // Run inside an async block so `?` / early returns still reach the temp-zip cleanup.
+        let result: Result<_, StorageError> = async {
+            match encryption {
+                ArchiveEncryption::E2ee => {
+                    let key = generate_key();
+                    let enc_path = temp_dir.join(format!("{share_id}.lenc"));
+                    let src_file = tokio::fs::File::open(&payload_path).await?;
+                    let dst_file = tokio::fs::File::create(&enc_path).await?;
+                    encrypt_stream(src_file, dst_file, &key, DEFAULT_CHUNK_SIZE).await?;
 
-                let remote_path = format!("{share_id}.lenc");
-                let receipt = self.upload_file(&remote_path, &enc_path).await;
-                let _ = tokio::fs::remove_file(&enc_path).await;
-                let receipt = receipt?;
+                    let remote_path = format!("{share_id}.lenc");
+                    let receipt = self.upload_file(&remote_path, &enc_path).await;
+                    let _ = tokio::fs::remove_file(&enc_path).await;
+                    let receipt = receipt?;
 
-                let ticket = LightningTicket::OpenListE2ee {
-                    share_id,
-                    remote_path: receipt.remote_path.clone(),
-                    key_b64: encode_key(&key),
-                    file_name,
-                    is_zip,
-                    total_bytes: plain_size,
-                };
-                Ok((ticket, receipt))
+                    let ticket = LightningTicket::OpenListE2ee {
+                        share_id,
+                        remote_path: receipt.remote_path.clone(),
+                        key_b64: encode_key(&key),
+                        file_name,
+                        is_zip,
+                        total_bytes: plain_size,
+                    };
+                    Ok((ticket, receipt))
+                }
+                ArchiveEncryption::PlainDirect => {
+                    let remote_path = format!("{share_id}/{file_name}");
+                    self.ensure_dir(&share_id.to_string()).await?;
+                    let mut receipt = self.upload_file(&remote_path, &payload_path).await?;
+                    let download_url = match self.direct_link(&remote_path).await {
+                        Ok(url) => url,
+                        Err(err) => {
+                            // A raw WebDAV URL needs credentials, so it is useless to the
+                            // recipient. Remove the orphan upload and surface the error.
+                            let _ = self.delete(&remote_path).await;
+                            let _ = self.delete(&share_id.to_string()).await;
+                            return Err(err);
+                        }
+                    };
+                    receipt.public_url = Some(download_url.clone());
+                    let ticket = LightningTicket::OpenListDirect {
+                        share_id,
+                        download_url,
+                        file_name,
+                        total_bytes: plain_size,
+                    };
+                    Ok((ticket, receipt))
+                }
             }
-            ArchiveEncryption::PlainDirect => {
-                let remote_path = format!("{share_id}/{file_name}");
-                self.ensure_dir(&share_id.to_string()).await?;
-                let receipt = self.upload_file(&remote_path, &payload_path).await?;
-                let download_url = receipt
-                    .public_url
-                    .clone()
-                    .unwrap_or_else(|| self.build_remote_url(&remote_path));
-                let ticket = LightningTicket::OpenListDirect {
-                    share_id,
-                    download_url,
-                    file_name,
-                    total_bytes: plain_size,
-                };
-                Ok((ticket, receipt))
-            }
-        };
+        }
+        .await;
 
         if let Some(zip_tmp) = cleanup_zip {
             let _ = tokio::fs::remove_file(zip_tmp).await;
@@ -330,10 +470,8 @@ impl StorageBackend for OpenListWebDavBackend {
         }
         segments.extend(remote_dir.split('/').filter(|s| !s.is_empty()));
 
-        let mut acc = self.endpoint.clone();
-        for seg in segments {
-            acc.push('/');
-            acc.push_str(seg);
+        for i in 1..=segments.len() {
+            let acc = Self::join_url(&self.endpoint, segments[..i].iter().copied());
             let resp = self
                 .apply_auth(self.client.request(mkcol.clone(), &acc))
                 .send()
@@ -375,7 +513,7 @@ impl StorageBackend for OpenListWebDavBackend {
         check_write_status(resp).await?;
         Ok(UploadReceipt {
             remote_path: remote_path.to_string(),
-            public_url: self.build_public_url(remote_path),
+            public_url: None,
             bytes_uploaded: len,
         })
     }
@@ -405,7 +543,7 @@ impl StorageBackend for OpenListWebDavBackend {
 
         Ok(UploadReceipt {
             remote_path: remote_path.to_string(),
-            public_url: self.build_public_url(remote_path),
+            public_url: None,
             bytes_uploaded: len,
         })
     }
@@ -521,6 +659,7 @@ mod tests {
         Router,
     };
     use std::collections::HashMap;
+    use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
@@ -666,6 +805,176 @@ mod tests {
         // TTL cleanup deletion
         backend.delete(&remote_path).await.unwrap();
         assert!(!store.files.lock().unwrap().contains_key(&stored_key));
+    }
+
+    /// Minimal OpenList API mock: `/api/auth/login`, `/api/me`, `/api/fs/get`.
+    #[derive(Default)]
+    struct MockApi {
+        fs_get_paths: Mutex<Vec<String>>,
+    }
+
+    const MOCK_JWT: &str = "jwt-for-lightning";
+    const MOCK_SIGN: &str = "AbC-_x=:0";
+
+    async fn mock_login(axum::Json(body): axum::Json<serde_json::Value>) -> impl IntoResponse {
+        if body["username"] == "lightning" && body["password"] == "pw" {
+            axum::Json(
+                serde_json::json!({"code":200,"message":"success","data":{"token":MOCK_JWT}}),
+            )
+        } else {
+            axum::Json(
+                serde_json::json!({"code":400,"message":"password is incorrect","data":null}),
+            )
+        }
+    }
+
+    fn authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some(MOCK_JWT)
+    }
+
+    async fn mock_me(headers: HeaderMap) -> impl IntoResponse {
+        if !authorized(&headers) {
+            return axum::Json(
+                serde_json::json!({"code":401,"message":"unauthorized","data":null}),
+            );
+        }
+        axum::Json(
+            serde_json::json!({"code":200,"message":"success","data":{"base_path":"/gdrive-c/lightning"}}),
+        )
+    }
+
+    async fn mock_fs_get(
+        State(api): State<Arc<MockApi>>,
+        headers: HeaderMap,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        if !authorized(&headers) {
+            return axum::Json(
+                serde_json::json!({"code":401,"message":"unauthorized","data":null}),
+            );
+        }
+        let path = body["path"].as_str().unwrap_or_default().to_string();
+        api.fs_get_paths.lock().unwrap().push(path);
+        axum::Json(
+            serde_json::json!({"code":200,"message":"success","data":{"name":"x","sign":MOCK_SIGN}}),
+        )
+    }
+
+    async fn spawn_mock_openlist() -> (SocketAddr, Arc<MockDavStore>, Arc<MockApi>) {
+        let store = Arc::new(MockDavStore::default());
+        let api = Arc::new(MockApi::default());
+        let api_routes = Router::new()
+            .route("/api/auth/login", axum::routing::post(mock_login))
+            .route("/api/me", axum::routing::get(mock_me))
+            .route("/api/fs/get", axum::routing::post(mock_fs_get))
+            .with_state(api.clone());
+        let app = Router::new()
+            .route("/dav/{*path}", any(mock_dav_handler))
+            .with_state(store.clone())
+            .merge(api_routes);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, store, api)
+    }
+
+    fn plain_cfg(addr: SocketAddr, password: &str) -> OpenListConfig {
+        OpenListConfig {
+            endpoint_url: format!("http://{addr}/dav"),
+            username: "lightning".into(),
+            password: password.into(),
+            base_dir: "lightning-drop".into(),
+            public_base_url: None,
+            proxy_url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_direct_uses_server_sign_and_global_path() {
+        let (addr, store, api) = spawn_mock_openlist().await;
+        let backend = OpenListWebDavBackend::new(&plain_cfg(addr, "pw")).unwrap();
+
+        let src = tempdir().unwrap();
+        let file = src.path().join("a b#中%.txt");
+        std::fs::write(&file, b"direct payload").unwrap();
+        let tmp = tempdir().unwrap();
+        let share_id = Uuid::new_v4();
+        let (ticket, receipt) = backend
+            .archive_paths(
+                share_id,
+                &[file],
+                ArchiveEncryption::PlainDirect,
+                tmp.path(),
+            )
+            .await
+            .unwrap();
+
+        // File name with `#` / `%` / space survives the WebDAV PUT unchanged.
+        let stored_key = format!("lightning-drop/{share_id}/a b#中%.txt");
+        assert_eq!(
+            store.files.lock().unwrap().get(&stored_key).unwrap(),
+            b"direct payload"
+        );
+        // fs/get is asked with the path relative to the user's base_path.
+        assert_eq!(
+            *api.fs_get_paths.lock().unwrap(),
+            vec![format!("/lightning-drop/{share_id}/a b#中%.txt")]
+        );
+
+        let LightningTicket::OpenListDirect { download_url, .. } = ticket else {
+            panic!("unexpected ticket: {ticket:?}");
+        };
+        let expected = format!(
+            "http://{addr}/d/gdrive-c/lightning/lightning-drop/{share_id}/a%20b%23%E4%B8%AD%25.txt?sign=AbC-_x%3D%3A0"
+        );
+        assert_eq!(download_url, expected);
+        assert_eq!(receipt.public_url.as_deref(), Some(expected.as_str()));
+        // The query decodes back to the exact server-issued sign.
+        let parsed = url::Url::parse(&download_url).unwrap();
+        let sign = parsed.query_pairs().find(|(k, _)| k == "sign").unwrap().1;
+        assert_eq!(sign, MOCK_SIGN);
+    }
+
+    #[tokio::test]
+    async fn plain_direct_login_failure_removes_orphan_upload() {
+        let (addr, store, _api) = spawn_mock_openlist().await;
+        let backend = OpenListWebDavBackend::new(&plain_cfg(addr, "wrong")).unwrap();
+
+        let src = tempdir().unwrap();
+        let file = src.path().join("f.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let tmp = tempdir().unwrap();
+        let err = backend
+            .archive_paths(
+                Uuid::new_v4(),
+                &[file],
+                ArchiveEncryption::PlainDirect,
+                tmp.path(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("password is incorrect"), "{err}");
+        assert!(store.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn site_url_derivation() {
+        let mut cfg = OpenListConfig {
+            endpoint_url: "https://ol.example.com/dav/".into(),
+            ..Default::default()
+        };
+        let b = OpenListWebDavBackend::new(&cfg).unwrap();
+        assert_eq!(b.site_url, "https://ol.example.com");
+
+        // Legacy `/d` suffix in public_base_url is tolerated.
+        cfg.public_base_url = Some("https://cdn.example.com/alist/d/".into());
+        let b = OpenListWebDavBackend::new(&cfg).unwrap();
+        assert_eq!(b.site_url, "https://cdn.example.com/alist");
     }
 
     #[tokio::test]

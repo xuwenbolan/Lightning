@@ -3,7 +3,9 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{
+    filter::filter_fn, fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -20,11 +22,20 @@ pub fn init_logging(log_dir: &Path) -> anyhow::Result<WorkerGuard> {
 
     let _ = tracing_subscriber::registry()
         .with(filter)
+        .with(filter_fn(|meta| !is_benign_shutdown_noise(meta)))
         .with(fmt::layer().with_target(false))
         .with(fmt::layer().json().with_writer(non_blocking))
         .try_init();
 
     Ok(guard)
+}
+
+/// iroh 1.5 logs `ERROR relay_recv_channel closed` from this exact module when the endpoint
+/// closes and the relay actor exits before the QUIC socket's final poll. It is a benign
+/// shutdown race inside iroh. This is the only `error!` in that module; its `warn!`s and
+/// submodules (e.g. `relay::actor`) stay visible.
+fn is_benign_shutdown_noise(meta: &tracing::Metadata<'_>) -> bool {
+    *meta.level() == tracing::Level::ERROR && meta.target() == "iroh::socket::transports::relay"
 }
 
 /// Export a redacted diagnostic bundle (.zip) containing sanitized config, environment summary,

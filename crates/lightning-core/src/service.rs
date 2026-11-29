@@ -508,6 +508,18 @@ impl LightningService {
         self.active_transfers.load(Ordering::SeqCst) > 0
     }
 
+    /// Gracefully stop the LAN bridge (incl. mDNS) and close the iroh endpoint and blob store.
+    /// Call before process exit; dropping the service without this aborts QUIC connections
+    /// ungracefully. Idempotent.
+    pub async fn shutdown(&self) {
+        if let Some(bridge) = self.bridge.lock().await.take() {
+            bridge.shutdown();
+        }
+        if let Err(err) = self.p2p.shutdown().await {
+            warn!(%err, "P2P node did not shut down cleanly");
+        }
+    }
+
     pub async fn bridge_port(&self) -> Option<u16> {
         self.bridge
             .lock()
@@ -1161,7 +1173,11 @@ mod tests {
             .await
             .unwrap();
         let original_node_id = svc1.node_id();
-        drop(svc1); // Simulate app restart / update restart
+        // Simulate app exit / update restart. The real app calls `shutdown()` on exit, which
+        // closes the FsStore and releases its redb lock; a bare `drop` leaves the store actor
+        // running and the in-process restart below races for that lock.
+        svc1.shutdown().await;
+        drop(svc1);
 
         // Boot 2: restart from SAME data_dir (same node.key, same SQLite, same FsStore)
         let key2 = load_or_create_secret_key(&key_path).unwrap();
