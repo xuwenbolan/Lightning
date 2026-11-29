@@ -72,6 +72,10 @@ pub fn apply_pending_update_if_idle(
     let taken = pending.downloaded_bytes.lock().unwrap().take();
     if let Some((update, bytes)) = taken {
         update.install(bytes).map_err(|e| e.to_string())?;
+        // `restart()` does not emit `RunEvent::Exit`, so close the endpoint here.
+        // Sync Tauri commands run on the main thread, outside the async runtime.
+        let svc = svc.clone();
+        tauri::async_runtime::block_on(async move { svc.shutdown().await });
         app.restart();
     }
     Ok(false)

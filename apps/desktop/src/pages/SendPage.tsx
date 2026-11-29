@@ -1,17 +1,19 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { ArrowUpFromLine, Check, File, Folder, X } from "lucide-react";
 import {
-  CloudUpload,
-  Copy,
-  Download,
-  FolderOpen,
-  FilePlus2,
-  Flame,
-  Lock,
-  Radio,
-  Check,
-} from "lucide-react";
-import { Badge, Button, Card, Input, Switch } from "@/components/ui/primitives";
+  Field,
+  Group,
+  IconButton,
+  PushButton,
+  RadioDot,
+  Row,
+  Section,
+  Segmented,
+  Select,
+  Toggle,
+} from "@/components/ui/primitives";
 import {
   api,
   isTauri,
@@ -22,15 +24,33 @@ import {
 import { dictionaries, type SupportedLocale } from "@/lib/i18n";
 import { formatBytes } from "@/lib/utils";
 
+interface PickedItem {
+  path: string;
+  folder: boolean;
+}
+
+const LINK_SCHEME = "lightning://";
+
+const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+const parentDir = (path: string) => path.replace(/[\\/][^\\/]*[\\/]?$/, "");
+// Dropped paths carry no type information; a name without an extension is most likely a folder.
+const looksLikeFolder = (path: string) => !/\.[^\\/.]+$/.test(baseName(path));
+
 export function SendPage({
   locale,
+  downloadDir,
   onShareCreated,
 }: {
   locale: SupportedLocale;
+  downloadDir: string;
   onShareCreated: (share: ShareRecord) => void;
 }) {
   const t = dictionaries[locale];
-  const [paths, setPaths] = useState<string[]>([]);
+  const [tab, setTab] = useState<"send" | "receive">("send");
+  const [scrolled, setScrolled] = useState(false);
+
+  const [items, setItems] = useState<PickedItem[]>([]);
+  const [dragging, setDragging] = useState(false);
   const [mode, setMode] = useState<ShareMode>("p2p_seeding");
   const [encryption, setEncryption] = useState<ArchiveEncryption>("e2ee");
   const [password, setPassword] = useState("");
@@ -38,240 +58,391 @@ export function SendPage({
   const [maxDownloads, setMaxDownloads] = useState("");
   const [burnAfterRead, setBurnAfterRead] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [createdShare, setCreatedShare] = useState<ShareRecord | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [created, setCreated] = useState<{ share: ShareRecord; autoCopied: boolean } | null>(null);
+  const [justCopied, setJustCopied] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
 
   const [recvTicket, setRecvTicket] = useState("");
   const [recvPassword, setRecvPassword] = useState("");
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [receiving, setReceiving] = useState(false);
+  const [recvResult, setRecvResult] = useState<{ ok: boolean; text: string } | null>(null);
 
-  async function pickFiles(directory: boolean) {
+  const viaOpenList = mode === "open_list_archive";
+
+  const addItems = useCallback((incoming: PickedItem[]) => {
+    setItems((prev) => {
+      const known = new Set(prev.map((i) => i.path));
+      return [...prev, ...incoming.filter((i) => !known.has(i.path))];
+    });
+  }, []);
+
+  // Native file drops arrive as a webview event, not as HTML5 drag-and-drop.
+  useEffect(() => {
     if (!isTauri()) return;
-    const selected = await open({ multiple: !directory, directory });
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent(({ payload }) => {
+        if (payload.type === "enter" || payload.type === "over") {
+          setDragging(true);
+        } else if (payload.type === "leave") {
+          setDragging(false);
+        } else if (payload.type === "drop") {
+          setDragging(false);
+          setTab("send");
+          addItems(payload.paths.map((path) => ({ path, folder: looksLikeFolder(path) })));
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [addItems]);
+
+  // Pasting a share link anywhere on the page (outside a text field) starts a receive.
+  useEffect(() => {
+    function onPaste(e: ClipboardEvent) {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      const text = e.clipboardData?.getData("text").trim() ?? "";
+      if (!text.startsWith(LINK_SCHEME)) return;
+      e.preventDefault();
+      setTab("receive");
+      setRecvTicket(text);
+      setRecvResult(null);
+    }
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, []);
+
+  async function pick(folder: boolean) {
+    if (!isTauri()) return;
+    const selected = await open({ multiple: !folder, directory: folder });
     if (!selected) return;
     const list = Array.isArray(selected) ? selected : [selected];
-    setPaths((prev) => Array.from(new Set([...prev, ...list])));
+    addItems(list.map((path) => ({ path, folder })));
+  }
+
+  async function copyLink(uri: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(uri);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function handleCreate() {
-    if (paths.length === 0) return;
+    if (items.length === 0 || creating) return;
     setCreating(true);
-    setStatusMsg(null);
+    setSendError(null);
     try {
       const share = await api.createShare({
-        paths,
+        paths: items.map((i) => i.path),
         mode,
-        encryption: mode === "open_list_archive" ? encryption : undefined,
-        password: password.trim() || undefined,
+        encryption: viaOpenList ? encryption : undefined,
+        password: !viaOpenList && password.trim() ? password.trim() : undefined,
         ttl_hours: ttlHours ? Number(ttlHours) : undefined,
-        max_downloads: maxDownloads ? Number(maxDownloads) : undefined,
-        burn_after_read: burnAfterRead,
+        max_downloads: !viaOpenList && maxDownloads ? Number(maxDownloads) : undefined,
+        burn_after_read: !viaOpenList && burnAfterRead,
       });
-      setCreatedShare(share);
+      // The link is the whole point of creating a share, so put it on the clipboard right away.
+      const autoCopied = await copyLink(share.share_uri);
+      setCreated({ share, autoCopied });
+      setJustCopied(false);
       onShareCreated(share);
-      setPaths([]);
+      setItems([]);
     } catch (e) {
-      setStatusMsg(String(e));
+      setSendError(String(e));
     } finally {
       setCreating(false);
     }
   }
 
   async function handleReceive() {
-    if (!recvTicket.trim()) return;
-    setStatusMsg(null);
+    if (!recvTicket.trim() || receiving) return;
+    setReceiving(true);
+    setRecvResult(null);
     try {
       const files = await api.receiveTicket(recvTicket.trim(), recvPassword.trim() || undefined);
-      setStatusMsg(`✅ Received ${files.length} file(s)`);
+      setRecvResult({ ok: true, text: t.receiveDone.replace("{n}", String(files.length)) });
       setRecvTicket("");
       setRecvPassword("");
     } catch (e) {
-      setStatusMsg(`❌ ${String(e)}`);
+      setRecvResult({ ok: false, text: String(e) });
+    } finally {
+      setReceiving(false);
     }
   }
 
+  const onEnter = (action: () => void) => (e: React.KeyboardEvent) => {
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) action();
+  };
+
+  const status =
+    tab === "send"
+      ? sendError
+        ? { error: true, text: sendError }
+        : {
+            error: false,
+            text: items.length > 0 ? t.itemsSelected.replace("{n}", String(items.length)) : "",
+          }
+      : { error: recvResult?.ok === false, text: recvResult?.text ?? "" };
+
   return (
-    <div className="space-y-5">
-      <div>
-        <h2 className="text-lg font-semibold">{t.sendTitle}</h2>
-        <p className="text-xs text-muted-foreground">{t.sendSubtitle}</p>
+    <>
+      <header className="lt-toolbar" data-scrolled={scrolled} data-tauri-drag-region>
+        <div className="lt-column" data-tauri-drag-region>
+          <h2 className="lt-title" data-tauri-drag-region>
+            {t.transferTitle}
+          </h2>
+          <Segmented
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: "send", label: t.tabSend },
+              { value: "receive", label: t.tabReceive },
+            ]}
+          />
+        </div>
+      </header>
+
+      <div className="lt-scroll" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}>
+        <div className="lt-column">
+          {tab === "send" ? (
+            <>
+              {created && (
+                <Section>
+                  <Group>
+                    <Row
+                      leading={
+                        <span
+                          className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-white"
+                          style={{ background: "var(--ok)" }}
+                        >
+                          <Check className="h-2.5 w-2.5" strokeWidth={3.5} />
+                        </span>
+                      }
+                      label={created.autoCopied ? t.shareReadyCopied : t.shareReady}
+                      description={`${created.share.name} · ${formatBytes(created.share.total_bytes)}`}
+                    >
+                      <PushButton
+                        onClick={async () => {
+                          if (!(await copyLink(created.share.share_uri))) return;
+                          setJustCopied(true);
+                          setTimeout(() => setJustCopied(false), 1600);
+                        }}
+                      >
+                        {justCopied ? t.copied : t.copyLink}
+                      </PushButton>
+                      <IconButton aria-label={t.removeItem} onClick={() => setCreated(null)}>
+                        <X className="h-3.5 w-3.5" />
+                      </IconButton>
+                    </Row>
+                    <div className="lt-row">
+                      <span className="lt-mono lt-secondary lt-truncate lt-selectable">
+                        {created.share.share_uri}
+                      </span>
+                    </div>
+                  </Group>
+                </Section>
+              )}
+
+              <Section>
+                {items.length === 0 ? (
+                  <div className="lt-drop" data-active={dragging || undefined}>
+                    <ArrowUpFromLine className="lt-drop-icon" strokeWidth={1.5} />
+                    <div className="lt-drop-title">{t.dropTitle}</div>
+                    <div className="lt-secondary lt-small">{t.dropSubtitle}</div>
+                    <div className="lt-drop-actions">
+                      <PushButton onClick={() => pick(false)}>{t.pickFiles}</PushButton>
+                      <PushButton onClick={() => pick(true)}>{t.pickFolder}</PushButton>
+                    </div>
+                  </div>
+                ) : (
+                  <Group active={dragging}>
+                    <div className="lt-filelist">
+                      {items.map((item) => {
+                        const Icon = item.folder ? Folder : File;
+                        return (
+                          <Row
+                            key={item.path}
+                            leading={
+                              <Icon className="lt-secondary h-4 w-4 shrink-0" strokeWidth={1.5} />
+                            }
+                            label={
+                              <span className="lt-file-name">
+                                <span>{baseName(item.path)}</span>
+                                <span className="lt-small lt-secondary lt-truncate">
+                                  {parentDir(item.path)}
+                                </span>
+                              </span>
+                            }
+                          >
+                            <IconButton
+                              aria-label={t.removeItem}
+                              title={t.removeItem}
+                              onClick={() =>
+                                setItems((prev) => prev.filter((i) => i.path !== item.path))
+                              }
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </IconButton>
+                          </Row>
+                        );
+                      })}
+                    </div>
+                    <div className="lt-row">
+                      <PushButton onClick={() => pick(false)}>{t.addFiles}</PushButton>
+                      <PushButton onClick={() => pick(true)}>{t.addFolder}</PushButton>
+                    </div>
+                  </Group>
+                )}
+              </Section>
+
+              <Section title={t.methodTitle}>
+                <Group>
+                  <Row
+                    role="radio"
+                    aria-checked={!viaOpenList}
+                    onClick={() => setMode("p2p_seeding")}
+                    leading={<RadioDot checked={!viaOpenList} />}
+                    label={t.methodDirect}
+                    description={t.methodDirectDesc}
+                  />
+                  <Row
+                    role="radio"
+                    aria-checked={viaOpenList}
+                    onClick={() => setMode("open_list_archive")}
+                    leading={<RadioDot checked={viaOpenList} />}
+                    label={t.methodOpenList}
+                    description={t.methodOpenListDesc}
+                  />
+                  {viaOpenList && (
+                    <Row indent label={t.encryptUpload} description={t.encryptUploadDesc}>
+                      <Toggle
+                        label={t.encryptUpload}
+                        checked={encryption === "e2ee"}
+                        onChange={(on) => setEncryption(on ? "e2ee" : "plain_direct")}
+                      />
+                    </Row>
+                  )}
+                </Group>
+              </Section>
+
+              <Section title={t.limitsTitle} note={viaOpenList ? t.limitsOpenListNote : undefined}>
+                <Group>
+                  {!viaOpenList && (
+                    <Row label={t.limitPassword}>
+                      <Field
+                        type="password"
+                        style={{ width: 180 }}
+                        placeholder={t.limitPasswordPlaceholder}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                      />
+                    </Row>
+                  )}
+                  <Row label={t.limitExpiry}>
+                    <Select
+                      aria-label={t.limitExpiry}
+                      value={ttlHours}
+                      onChange={(e) => setTtlHours(e.target.value)}
+                    >
+                      <option value="1">{t.expiry1h}</option>
+                      <option value="24">{t.expiry24h}</option>
+                      <option value="168">{t.expiry7d}</option>
+                      <option value="720">{t.expiry30d}</option>
+                      <option value="">{t.expiryNever}</option>
+                    </Select>
+                  </Row>
+                  {!viaOpenList && (
+                    <>
+                      <Row label={t.limitDownloads}>
+                        <Field
+                          type="number"
+                          min={1}
+                          style={{ width: 96 }}
+                          placeholder={t.limitDownloadsPlaceholder}
+                          value={burnAfterRead ? "1" : maxDownloads}
+                          disabled={burnAfterRead}
+                          onChange={(e) => setMaxDownloads(e.target.value)}
+                        />
+                      </Row>
+                      <Row label={t.limitBurn} description={t.limitBurnDesc}>
+                        <Toggle
+                          label={t.limitBurn}
+                          checked={burnAfterRead}
+                          onChange={setBurnAfterRead}
+                        />
+                      </Row>
+                    </>
+                  )}
+                </Group>
+              </Section>
+            </>
+          ) : (
+            <Section note={t.receiveSavedTo.replace("{dir}", downloadDir)}>
+              <Group>
+                <Row label={t.receiveLink}>
+                  <Field
+                    autoFocus
+                    style={{ width: 380 }}
+                    placeholder={t.receiveLinkPlaceholder}
+                    value={recvTicket}
+                    onChange={(e) => setRecvTicket(e.target.value)}
+                    onKeyDown={onEnter(handleReceive)}
+                  />
+                </Row>
+                <Row label={t.limitPassword}>
+                  <Field
+                    type="password"
+                    style={{ width: 180 }}
+                    placeholder={t.receivePasswordPlaceholder}
+                    value={recvPassword}
+                    onChange={(e) => setRecvPassword(e.target.value)}
+                    onKeyDown={onEnter(handleReceive)}
+                  />
+                </Row>
+              </Group>
+            </Section>
+          )}
+        </div>
       </div>
 
-      {/* Drop / Picker zone */}
-      <Card className="border-dashed border-2 border-primary/35 p-6 text-center space-y-3">
-        <p className="text-sm text-muted-foreground">{t.dropHint}</p>
-        <div className="flex justify-center gap-2">
-          <Button variant="secondary" onClick={() => pickFiles(false)}>
-            <FilePlus2 className="h-4 w-4" /> {t.pickFiles}
-          </Button>
-          <Button variant="outline" onClick={() => pickFiles(true)}>
-            <FolderOpen className="h-4 w-4" /> {t.pickFolder}
-          </Button>
-        </div>
-        {paths.length > 0 && (
-          <div className="mt-3 flex flex-wrap justify-center gap-1.5">
-            {paths.map((p) => (
-              <Badge key={p} variant="default" className="max-w-xs truncate">
-                {p.split(/[\\/]/).pop()}
-              </Badge>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {/* Dual Delivery Mode Selector */}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <Card
-          onClick={() => setMode("p2p_seeding")}
-          className={`cursor-pointer transition-all ${
-            mode !== "open_list_archive" ? "ring-2 ring-primary" : "opacity-80 hover:opacity-100"
-          }`}
-        >
-          <div className="flex items-center gap-2 font-medium text-sm">
-            <Radio className="h-4 w-4 text-primary" /> {t.modeP2pSeeding}
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">{t.modeP2pDesc}</p>
-        </Card>
-
-        <Card
-          onClick={() => setMode("open_list_archive")}
-          className={`cursor-pointer transition-all ${
-            mode === "open_list_archive" ? "ring-2 ring-primary" : "opacity-80 hover:opacity-100"
-          }`}
-        >
-          <div className="flex items-center gap-2 font-medium text-sm">
-            <CloudUpload className="h-4 w-4 text-primary" /> {t.modeOpenList}
-          </div>
-          <p className="mt-1 text-xs text-muted-foreground">{t.modeOpenListDesc}</p>
-        </Card>
-      </div>
-
-      {/* Zipline-inspired Policy & Archive Encryption */}
-      <Card className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-medium">
-            <Lock className="h-4 w-4 text-primary" /> {t.policyTitle}
-          </div>
-          <Badge variant={mode === "open_list_archive" ? "warning" : "success"}>
-            {mode === "open_list_archive" ? "OpenList Native" : "Lightning Enforced"}
-          </Badge>
-        </div>
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          {mode === "open_list_archive" ? t.policyScopeOpenList : t.policyScopeP2p}
-        </p>
-
-        {mode === "open_list_archive" && (
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              variant={encryption === "e2ee" ? "default" : "outline"}
-              onClick={() => setEncryption("e2ee")}
+      <footer className="lt-bottombar">
+        <div className="lt-column">
+          <span
+            className="lt-small lt-truncate"
+            style={{ color: status.error ? "var(--danger)" : "var(--label-2)" }}
+          >
+            {status.text}
+          </span>
+          {tab === "send" ? (
+            <PushButton
+              variant="primary"
+              size="lg"
+              disabled={items.length === 0 || creating}
+              onClick={handleCreate}
             >
-              {t.archiveE2ee}
-            </Button>
-            <Button
-              size="sm"
-              variant={encryption === "plain_direct" ? "default" : "outline"}
-              onClick={() => setEncryption("plain_direct")}
+              {creating ? t.creatingShare : t.createShare}
+            </PushButton>
+          ) : (
+            <PushButton
+              variant="primary"
+              size="lg"
+              disabled={!recvTicket.trim() || receiving}
+              onClick={handleReceive}
             >
-              {t.archivePlain}
-            </Button>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          {mode !== "open_list_archive" && (
-            <Input
-              type="password"
-              placeholder={t.policyPassword}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          )}
-          <Input
-            type="number"
-            placeholder={t.policyTtl}
-            value={ttlHours}
-            onChange={(e) => setTtlHours(e.target.value)}
-          />
-          {mode !== "open_list_archive" && (
-            <Input
-              type="number"
-              placeholder={t.policyMaxDownloads}
-              value={maxDownloads}
-              disabled={burnAfterRead}
-              onChange={(e) => setMaxDownloads(e.target.value)}
-            />
+              {receiving ? t.receiving : t.receiveBtn}
+            </PushButton>
           )}
         </div>
-
-        {mode !== "open_list_archive" && (
-          <div className="flex items-center justify-between pt-1">
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Flame className="h-4 w-4 text-amber-500" />
-              {t.policyBurn}
-            </div>
-            <Switch checked={burnAfterRead} onCheckedChange={setBurnAfterRead} />
-          </div>
-        )}
-
-        <Button
-          className="w-full"
-          disabled={paths.length === 0 || creating}
-          onClick={handleCreate}
-        >
-          {t.createShareBtn}
-        </Button>
-      </Card>
-
-      {createdShare && (
-        <Card className="border-emerald-500/40 bg-emerald-500/5 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-sm font-medium">
-              ⚡ {createdShare.name} ({formatBytes(createdShare.total_bytes)})
-            </span>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                navigator.clipboard.writeText(createdShare.share_uri);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1800);
-              }}
-            >
-              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? t.copied : t.copyTicket}
-            </Button>
-          </div>
-          <code className="block break-all rounded-lg bg-background/70 p-2 text-[11px] select-all">
-            {createdShare.share_uri}
-          </code>
-        </Card>
-      )}
-
-      {/* Receive section */}
-      <Card className="space-y-3">
-        <div className="flex items-center gap-2 text-sm font-medium">
-          <Download className="h-4 w-4 text-primary" /> {t.receiveTitle}
-        </div>
-        <div className="flex flex-col gap-2 md:flex-row">
-          <Input
-            className="flex-1"
-            placeholder={t.receivePlaceholder}
-            value={recvTicket}
-            onChange={(e) => setRecvTicket(e.target.value)}
-          />
-          <Input
-            className="md:w-44"
-            type="password"
-            placeholder={t.policyPassword}
-            value={recvPassword}
-            onChange={(e) => setRecvPassword(e.target.value)}
-          />
-          <Button onClick={handleReceive}>{t.receiveBtn}</Button>
-        </div>
-        {statusMsg && <p className="text-xs text-muted-foreground">{statusMsg}</p>}
-      </Card>
-    </div>
+      </footer>
+    </>
   );
 }

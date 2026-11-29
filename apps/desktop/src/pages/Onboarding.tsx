@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { ShieldCheck, Keyboard, Globe, Zap } from "lucide-react";
+import { ShieldCheck, Keyboard, Globe } from "lucide-react";
+import { Logo } from "@/components/Logo";
 import { Button, Card, Input, Switch } from "@/components/ui/primitives";
 import { api, type AppConfig, type HotkeyConfig } from "@/lib/tauri";
 import { dictionaries, resolveLocale } from "@/lib/i18n";
@@ -51,14 +52,10 @@ export function Onboarding({
     <div className="native-shell flex min-h-screen items-center justify-center p-6">
       <div className="w-full max-w-xl space-y-4">
         <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow">
-            <Zap className="h-6 w-6" />
-          </div>
+          <Logo size={44} />
           <div>
             <h1 className="text-xl font-semibold tracking-tight">{t.onboardingWelcome}</h1>
-            <p className="text-xs text-muted-foreground">
-              P2P · OpenList WebDAV · Win11 / macOS / iOS
-            </p>
+            <p className="text-xs text-muted-foreground">{t.onboardingSubtitle}</p>
           </div>
         </div>
 
@@ -75,13 +72,13 @@ export function Onboarding({
                 onChange={(e) => setLocale(e.target.value)}
                 className="h-9 w-full rounded-lg border border-input bg-background/70 px-3 text-sm"
               >
-                <option value="auto">Auto (System)</option>
+                <option value="auto">{t.optionAuto}</option>
                 <option value="zh-CN">简体中文</option>
                 <option value="en-US">English</option>
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-muted-foreground">Device Name</label>
+              <label className="mb-1 block text-xs text-muted-foreground">{t.deviceName}</label>
               <Input value={deviceName} onChange={(e) => setDeviceName(e.target.value)} />
             </div>
           </div>

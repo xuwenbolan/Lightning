@@ -1,4 +1,5 @@
 import React from "react";
+import { ChevronDown, ChevronsUpDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export function Button({
@@ -38,10 +39,7 @@ export function Button({
 export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn(
-        "native-card rounded-xl border border-border/70 p-4 shadow-sm",
-        className
-      )}
+      className={cn("native-card rounded-xl border border-border/70 p-4 shadow-sm", className)}
       {...props}
     />
   );
@@ -113,5 +111,165 @@ export function Switch({
         )}
       />
     </button>
+  );
+}
+
+/* ---- Native-style building blocks (styled by the .lt-* classes in index.css) ---- */
+
+/** A titled block of the page: optional heading, content, optional footnote. */
+export function Section({
+  title,
+  note,
+  children,
+}: {
+  title?: React.ReactNode;
+  note?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="lt-section">
+      {title && <h3 className="lt-section-title">{title}</h3>}
+      {children}
+      {note && <p className="lt-note">{note}</p>}
+    </section>
+  );
+}
+
+/** A rounded list of rows separated by hairlines. */
+export function Group({
+  active,
+  className,
+  children,
+}: {
+  active?: boolean;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={cn("lt-group", className)} data-active={active || undefined}>
+      {children}
+    </div>
+  );
+}
+
+/** One row of a Group: label (+ description) on the left, a control on the right. */
+export function Row({
+  label,
+  description,
+  leading,
+  children,
+  indent,
+  className,
+  ...props
+}: Omit<React.HTMLAttributes<HTMLDivElement>, "children"> & {
+  label: React.ReactNode;
+  description?: React.ReactNode;
+  leading?: React.ReactNode;
+  children?: React.ReactNode;
+  indent?: boolean;
+}) {
+  return (
+    <div className={cn("lt-row", className)} data-indent={indent || undefined} {...props}>
+      {leading}
+      <div className="lt-row-main">
+        <div className="lt-truncate">{label}</div>
+        {description && <div className="lt-row-desc">{description}</div>}
+      </div>
+      {children && <div className="lt-row-trailing">{children}</div>}
+    </div>
+  );
+}
+
+export function RadioDot({ checked }: { checked: boolean }) {
+  return <span aria-hidden className="lt-radio" data-checked={checked} />;
+}
+
+export function Toggle({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className="lt-switch"
+      onClick={() => onChange(!checked)}
+    />
+  );
+}
+
+export function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+}: {
+  value: T;
+  options: { value: T; label: React.ReactNode }[];
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div role="tablist" className="lt-seg">
+      {options.map((o) => (
+        <button
+          key={o.value}
+          role="tab"
+          aria-selected={value === o.value}
+          className="lt-seg-item"
+          onClick={() => onChange(o.value)}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function PushButton({
+  variant = "default",
+  size = "default",
+  className,
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+  variant?: "default" | "primary";
+  size?: "default" | "lg";
+}) {
+  return (
+    <button
+      type="button"
+      className={cn(
+        "lt-btn",
+        variant === "primary" && "lt-btn-primary",
+        size === "lg" && "lt-btn-lg",
+        className
+      )}
+      {...props}
+    />
+  );
+}
+
+export function IconButton({ className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  return <button type="button" className={cn("lt-icon-btn", className)} {...props} />;
+}
+
+/** Text field sized for a Row. */
+export function Field({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
+  return <input className={cn("lt-field", className)} spellCheck={false} {...props} />;
+}
+
+/** Pop-up button. Keeps the native <select> so the menu itself is the platform's own. */
+export function Select({ children, ...props }: React.SelectHTMLAttributes<HTMLSelectElement>) {
+  return (
+    <span className="lt-select">
+      <select {...props}>{children}</select>
+      <ChevronsUpDown className="lt-mac" />
+      <ChevronDown className="lt-win" />
+    </span>
   );
 }

@@ -51,12 +51,7 @@ pub struct OnboardingPayload {
 #[tauri::command]
 pub async fn get_app_state(state: State<'_, DesktopState>) -> Result<AppBootstrapState, String> {
     let bridge_port = state.service.bridge_port().await;
-    let pending_update_version = state
-        .pending_update
-        .ready_version
-        .lock()
-        .unwrap()
-        .clone();
+    let pending_update_version = state.pending_update.ready_version.lock().unwrap().clone();
     Ok(AppBootstrapState {
         node_id: state.service.node_id(),
         bridge_port,
@@ -74,11 +69,13 @@ pub fn update_config(
     config: AppConfig,
 ) -> Result<(), String> {
     let shortcuts = config.shortcuts.clone();
+    let locale = config.locale.clone();
     state
         .service
         .update_config(config)
         .map_err(|e| e.to_string())?;
     let _ = register_hotkeys(&app, &shortcuts);
+    crate::apply_native_locale(&app, &locale);
     Ok(())
 }
 
@@ -99,6 +96,7 @@ pub fn complete_onboarding(
         .update_config(cfg.clone())
         .map_err(|e| e.to_string())?;
     let _ = register_hotkeys(&app, &payload.shortcuts);
+    crate::apply_native_locale(&app, &cfg.locale);
     Ok(cfg)
 }
 
@@ -200,19 +198,15 @@ pub fn list_shares(state: State<'_, DesktopState>) -> Result<Vec<ShareRecord>, S
 }
 
 #[tauri::command]
-pub fn list_transfers(state: State<'_, DesktopState>) -> Result<Vec<TransferProgressEvent>, String> {
-    state
-        .service
-        .list_transfers(100)
-        .map_err(|e| e.to_string())
+pub fn list_transfers(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<TransferProgressEvent>, String> {
+    state.service.list_transfers(100).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn list_clipboard(state: State<'_, DesktopState>) -> Result<Vec<ClipboardItem>, String> {
-    state
-        .service
-        .list_clipboard(100)
-        .map_err(|e| e.to_string())
+    state.service.list_clipboard(100).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -282,10 +276,7 @@ pub async fn test_openlist(
 }
 
 #[tauri::command]
-pub fn export_diagnostics(
-    state: State<'_, DesktopState>,
-    dest_zip: String,
-) -> Result<u64, String> {
+pub fn export_diagnostics(state: State<'_, DesktopState>, dest_zip: String) -> Result<u64, String> {
     state
         .service
         .export_diagnostics(&PathBuf::from(dest_zip))
@@ -293,9 +284,13 @@ pub fn export_diagnostics(
 }
 
 #[tauri::command]
-pub fn register_win11_context_menu(enable: bool) -> Result<(), String> {
+pub fn register_win11_context_menu(
+    state: State<'_, DesktopState>,
+    enable: bool,
+) -> Result<(), String> {
     if enable {
-        win_context_menu::register_context_menu()
+        let lang = crate::i18n::Lang::resolve(&state.service.config().locale);
+        win_context_menu::register_context_menu(crate::i18n::strings(lang).context_menu_send)
     } else {
         win_context_menu::unregister_context_menu()
     }

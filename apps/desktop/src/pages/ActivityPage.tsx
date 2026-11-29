@@ -7,17 +7,52 @@ import {
   type ShareRecord,
   type TransferProgressEvent,
 } from "@/lib/tauri";
-import { dictionaries, type SupportedLocale } from "@/lib/i18n";
+import { dictionaries, type Dictionary, type SupportedLocale } from "@/lib/i18n";
 import { formatBytes } from "@/lib/utils";
 
-function ChannelBadge({ channel, rtt }: { channel: ChannelKind; rtt?: number | null }) {
+type ShareStatus = ShareRecord["status"];
+type TransferState = TransferProgressEvent["state"];
+
+function shareStatusLabel(t: Dictionary, status: ShareStatus): string {
+  const map: Record<ShareStatus, string> = {
+    active: t.statusActive,
+    completed: t.statusCompleted,
+    expired: t.statusExpired,
+    revoked: t.statusRevoked,
+    failed: t.statusFailed,
+  };
+  return map[status];
+}
+
+function transferStateLabel(t: Dictionary, state: TransferState): string {
+  const map: Record<TransferState, string> = {
+    queued: t.stateQueued,
+    connecting: t.stateConnecting,
+    transferring: t.stateTransferring,
+    paused: t.statePaused,
+    completed: t.stateCompleted,
+    failed: t.stateFailed,
+    cancelled: t.stateCancelled,
+  };
+  return map[state];
+}
+
+function ChannelBadge({
+  t,
+  channel,
+  rtt,
+}: {
+  t: Dictionary;
+  channel: ChannelKind;
+  rtt?: number | null;
+}) {
   const map: Record<ChannelKind, { label: string; variant: "success" | "default" | "warning" | "secondary" }> = {
-    lan_direct: { label: "LAN Direct", variant: "success" },
-    p2p_direct: { label: "P2P Direct", variant: "default" },
-    relay: { label: "Relay", variant: "warning" },
-    open_list: { label: "OpenList", variant: "secondary" },
-    lan_bridge: { label: "iOS LAN", variant: "success" },
-    unknown: { label: "Auto", variant: "secondary" },
+    lan_direct: { label: t.channelLan, variant: "success" },
+    p2p_direct: { label: t.channelDirect, variant: "default" },
+    relay: { label: t.channelRelay, variant: "warning" },
+    open_list: { label: t.channelOpenList, variant: "secondary" },
+    lan_bridge: { label: t.channelIos, variant: "success" },
+    unknown: { label: t.channelAuto, variant: "secondary" },
   };
   const info = map[channel];
   return (
@@ -85,12 +120,16 @@ export function ActivityPage({
                     )}
                     <span className="truncate font-medium text-sm">{s.name}</span>
                     <Badge variant={s.status === "active" ? "success" : "secondary"}>
-                      {s.status}
+                      {shareStatusLabel(t, s.status)}
                     </Badge>
                   </div>
                   <div className="text-xs text-muted-foreground">
-                    {formatBytes(s.total_bytes)} · {s.file_count} item(s) · Downloads: {s.downloads}
-                    {s.policy.max_downloads ? `/${s.policy.max_downloads}` : ""}
+                    {formatBytes(s.total_bytes)} · {t.shareItems.replace("{n}", String(s.file_count))} ·{" "}
+                    {s.policy.max_downloads
+                      ? t.shareDownloadsOf
+                          .replace("{n}", String(s.downloads))
+                          .replace("{max}", String(s.policy.max_downloads))
+                      : t.shareDownloads.replace("{n}", String(s.downloads))}
                   </div>
                 </div>
                 <div className="flex shrink-0 gap-1.5">
@@ -99,11 +138,11 @@ export function ActivityPage({
                     variant="outline"
                     onClick={() => navigator.clipboard.writeText(s.share_uri)}
                   >
-                    <Copy className="h-3.5 w-3.5" /> {t.copyTicket}
+                    <Copy className="h-3.5 w-3.5" /> {t.copyLink}
                   </Button>
                   {s.status === "active" && (
                     <Button size="sm" variant="destructive" onClick={() => handleRevoke(s.id)}>
-                      <Trash2 className="h-3.5 w-3.5" /> {t.revokeBtn}
+                      <Trash2 className="h-3.5 w-3.5" /> {t.stopShare}
                     </Button>
                   )}
                 </div>
@@ -125,14 +164,14 @@ export function ActivityPage({
                     <ArrowDownLeft className="h-4 w-4 text-emerald-500" />
                   )}
                   <span className="truncate font-medium text-sm">{tr.name}</span>
-                  <ChannelBadge channel={tr.channel} rtt={tr.rtt_ms} />
+                  <ChannelBadge t={t} channel={tr.channel} rtt={tr.rtt_ms} />
                 </div>
                 <div className="text-xs text-muted-foreground">
-                  {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)} · {tr.state}
+                  {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)}
                 </div>
               </div>
               <Badge variant={tr.state === "completed" ? "success" : "secondary"}>
-                {tr.state}
+                {transferStateLabel(t, tr.state)}
               </Badge>
             </Card>
           ))}

@@ -1,5 +1,6 @@
 import { getAllWebviewWindows } from "@tauri-apps/api/webviewWindow";
-import { Copy, ExternalLink, Radio, Zap } from "lucide-react";
+import { Copy, ExternalLink, Radio } from "lucide-react";
+import { Logo } from "@/components/Logo";
 import { Badge, Button, Card } from "@/components/ui/primitives";
 import { isTauri, type ClipboardItem, type ShareRecord } from "@/lib/tauri";
 import { dictionaries, type SupportedLocale } from "@/lib/i18n";
@@ -30,10 +31,10 @@ export function QuickPopup({
     <div className="native-shell flex h-screen flex-col p-3 gap-3">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2 font-semibold text-sm">
-          <Zap className="h-4 w-4 text-primary" /> Lightning
+          <Logo size={18} /> Lightning
         </div>
-        <Badge variant="success">
-          <Radio className="h-3 w-3" /> {activeCount}
+        <Badge variant="success" title={t.quickActiveShares.replace("{n}", String(activeCount))}>
+          <Radio className="h-3 w-3" /> {t.quickActiveShares.replace("{n}", String(activeCount))}
         </Badge>
       </div>
 
@@ -48,7 +49,9 @@ export function QuickPopup({
               <span>{item.source_device_name}</span>
               <Copy className="h-3 w-3" />
             </div>
-            <p className="mt-1 line-clamp-2 text-xs">{item.text ?? `[${item.kind}]`}</p>
+            <p className="mt-1 line-clamp-2 text-xs">
+              {item.text ?? (item.kind === "image_png" ? t.clipboardImage : t.clipboardFile)}
+            </p>
           </Card>
         ))}
       </div>

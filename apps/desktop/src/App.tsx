@@ -1,12 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import {
-  Activity,
-  ClipboardList,
-  Send,
-  Settings,
-  Smartphone,
-  Zap,
-} from "lucide-react";
+import { ArrowUpDown, Clipboard, History, MonitorSmartphone, Settings } from "lucide-react";
 import {
   api,
   type AppBootstrapState,
@@ -25,6 +18,7 @@ import { SettingsPage } from "@/pages/SettingsPage";
 import { QuickPopup } from "@/pages/QuickPopup";
 import { QuickSend } from "@/pages/QuickSend";
 import { Badge } from "@/components/ui/primitives";
+import { Logo } from "@/components/Logo";
 
 type NavKey = "send" | "activity" | "clipboard" | "devices" | "settings";
 
@@ -37,9 +31,7 @@ export function App() {
   const [devices, setDevices] = useState<TrustedDevice[]>([]);
 
   const view =
-    typeof window !== "undefined"
-      ? new URLSearchParams(window.location.search).get("view")
-      : null;
+    typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("view") : null;
 
   const refreshAll = useCallback(async () => {
     const [s, tr, cb, dev] = await Promise.all([
@@ -60,25 +52,32 @@ export function App() {
       refreshAll();
     });
     let unlisten: (() => void) | undefined;
-    api.onCoreEvent(() => {
-      refreshAll();
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    api
+      .onCoreEvent(() => {
+        refreshAll();
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
     return () => unlisten?.();
   }, [refreshAll]);
 
-  // Apply system / light / dark theme class
+  // Apply system / light / dark theme class, and whether the native window material is in use.
   useEffect(() => {
     if (!state) return;
     const root = document.documentElement;
     const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
     const dark = state.config.theme === "dark" || (state.config.theme === "system" && prefersDark);
     root.classList.toggle("dark", dark);
+    root.dataset.material = state.config.native_vibrancy ? "native" : "solid";
   }, [state]);
 
   if (!state) {
-    return <div className="native-shell flex h-screen items-center justify-center text-xs">Loading…</div>;
+    return (
+      <div className="native-shell flex h-screen items-center justify-center text-xs">
+        {dictionaries[resolveLocale("auto")].loading}
+      </div>
+    );
   }
 
   const locale = resolveLocale(state.config.locale);
@@ -92,108 +91,99 @@ export function App() {
   }
   if (!state.config.onboarding_completed) {
     return (
-      <Onboarding
-        config={state.config}
-        onDone={(cfg) => setState({ ...state, config: cfg })}
-      />
+      <Onboarding config={state.config} onDone={(cfg) => setState({ ...state, config: cfg })} />
     );
   }
 
-  const navItems: { key: NavKey; label: string; icon: typeof Send }[] = [
-    { key: "send", label: t.navSend, icon: Send },
-    { key: "activity", label: t.navActivity, icon: Activity },
-    { key: "clipboard", label: t.navClipboard, icon: ClipboardList },
-    { key: "devices", label: t.navDevices, icon: Smartphone },
+  const navItems: { key: NavKey; label: string; icon: typeof Settings }[] = [
+    { key: "send", label: t.navSend, icon: ArrowUpDown },
+    { key: "activity", label: t.navActivity, icon: History },
+    { key: "clipboard", label: t.navClipboard, icon: Clipboard },
+    { key: "devices", label: t.navDevices, icon: MonitorSmartphone },
     { key: "settings", label: t.navSettings, icon: Settings },
   ];
 
   return (
-    <div className="native-shell flex h-screen overflow-hidden">
-      {/* Native-inspired Sidebar */}
-      <aside className="flex w-56 shrink-0 flex-col justify-between border-r border-border/60 p-3">
-        <div className="space-y-4">
-          <div className="flex items-center gap-2.5 px-2 pt-1">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
-              <Zap className="h-4 w-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate text-sm font-semibold">{t.appName}</div>
-              <div className="truncate text-[11px] text-muted-foreground">
-                {state.config.device_name}
-              </div>
-            </div>
-          </div>
+    <div className="lt-app">
+      <aside className="lt-sidebar">
+        {/* macOS: the traffic lights sit here; the gap doubles as a window drag handle. */}
+        <div className="lt-titlebar-gap" data-tauri-drag-region />
 
-          <nav className="space-y-1">
-            {navItems.map(({ key, label, icon: Icon }) => (
-              <button
-                key={key}
-                onClick={() => setNav(key)}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  nav === key
-                    ? "bg-primary/15 text-primary"
-                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-                }`}
-              >
-                <Icon className="h-4 w-4" />
-                <span>{label}</span>
-              </button>
-            ))}
-          </nav>
-        </div>
-
-        <div className="space-y-1.5 px-2 text-[11px] text-muted-foreground">
-          {state.pending_update_version && (
-            <Badge variant="default" className="w-full justify-center">
-              Update v{state.pending_update_version} ready
-            </Badge>
-          )}
-          <div className="flex items-center justify-between">
-            <span>v{state.app_version}</span>
-            <span>iroh QUIC</span>
+        <div className="lt-brand" data-tauri-drag-region>
+          <Logo size={28} />
+          <div className="min-w-0">
+            <div className="lt-brand-name lt-truncate">{t.appName}</div>
+            <div className="lt-brand-sub lt-truncate">{state.config.device_name}</div>
           </div>
         </div>
+
+        <nav className="lt-nav">
+          {navItems.map(({ key, label, icon: Icon }) => (
+            <button
+              key={key}
+              className="lt-nav-item"
+              aria-current={nav === key ? "page" : undefined}
+              onClick={() => setNav(key)}
+            >
+              <Icon strokeWidth={1.75} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        {state.pending_update_version && (
+          <Badge variant="default" className="mx-1 mt-auto justify-center">
+            {t.updateReady.replace("{v}", state.pending_update_version)}
+          </Badge>
+        )}
       </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-6">
-        {nav === "send" && (
+      <main className="lt-content">
+        {nav === "send" ? (
           <SendPage
             locale={locale}
+            downloadDir={state.config.download_dir}
             onShareCreated={() => {
               refreshAll();
             }}
           />
-        )}
-        {nav === "activity" && (
-          <ActivityPage
-            locale={locale}
-            shares={shares}
-            transfers={transfers}
-            onRefresh={refreshAll}
-          />
-        )}
-        {nav === "clipboard" && (
-          <ClipboardPage locale={locale} items={clipboard} onRefresh={refreshAll} />
-        )}
-        {nav === "devices" && (
-          <DevicesPage
-            locale={locale}
-            nodeId={state.node_id}
-            bridgePort={state.bridge_port}
-            devices={devices}
-            onRefresh={refreshAll}
-          />
-        )}
-        {nav === "settings" && (
-          <SettingsPage
-            locale={locale}
-            platform={state.platform}
-            appVersion={state.app_version}
-            pendingUpdateVersion={state.pending_update_version}
-            config={state.config}
-            onConfigSaved={(cfg) => setState({ ...state, config: cfg })}
-          />
+        ) : (
+          <>
+            {/* Pages not yet moved to the new layout: keep a drag handle above them on macOS. */}
+            <div className="lt-toolbar lt-toolbar-legacy" data-tauri-drag-region />
+            <div className="lt-scroll lt-scroll-legacy">
+              {nav === "activity" && (
+                <ActivityPage
+                  locale={locale}
+                  shares={shares}
+                  transfers={transfers}
+                  onRefresh={refreshAll}
+                />
+              )}
+              {nav === "clipboard" && (
+                <ClipboardPage locale={locale} items={clipboard} onRefresh={refreshAll} />
+              )}
+              {nav === "devices" && (
+                <DevicesPage
+                  locale={locale}
+                  nodeId={state.node_id}
+                  bridgePort={state.bridge_port}
+                  devices={devices}
+                  onRefresh={refreshAll}
+                />
+              )}
+              {nav === "settings" && (
+                <SettingsPage
+                  locale={locale}
+                  platform={state.platform}
+                  appVersion={state.app_version}
+                  pendingUpdateVersion={state.pending_update_version}
+                  config={state.config}
+                  onConfigSaved={(cfg) => setState({ ...state, config: cfg })}
+                />
+              )}
+            </div>
+          </>
         )}
       </main>
     </div>

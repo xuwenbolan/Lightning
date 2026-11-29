@@ -3,6 +3,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { Cloud, DownloadCloud, FileArchive, ShieldCheck, RefreshCw } from "lucide-react";
 import { Button, Card, Input, Switch } from "@/components/ui/primitives";
 import { api, isTauri, type AppConfig } from "@/lib/tauri";
+import { formatBytes } from "@/lib/utils";
 import { dictionaries, type SupportedLocale } from "@/lib/i18n";
 
 export function SettingsPage({
@@ -27,16 +28,16 @@ export function SettingsPage({
   async function handleSave() {
     await api.updateConfig(draft);
     onConfigSaved(draft);
-    setFeedback("✅ Saved");
+    setFeedback(t.settingsSaved);
   }
 
   async function handleTestOpenList() {
-    setFeedback("⏳ Testing OpenList...");
+    setFeedback(t.openlistTesting);
     try {
       await api.testOpenList(draft.openlist);
-      setFeedback("✅ OpenList WebDAV connected!");
+      setFeedback(t.openlistOk);
     } catch (e) {
-      setFeedback(`❌ ${String(e)}`);
+      setFeedback(t.errorPrefix.replace("{msg}", String(e)));
     }
   }
 
@@ -45,7 +46,7 @@ export function SettingsPage({
     const dest = await save({ defaultPath: "lightning-diagnostics.zip" });
     if (!dest) return;
     const bytes = await api.exportDiagnostics(dest);
-    setFeedback(`✅ Exported sanitized diagnostics (${bytes} bytes)`);
+    setFeedback(t.diagExported.replace("{size}", formatBytes(bytes)));
   }
 
   return (
@@ -67,7 +68,7 @@ export function SettingsPage({
               onChange={(e) => setDraft({ ...draft, locale: e.target.value })}
               className="h-9 w-full rounded-lg border border-input bg-background/70 px-3 text-sm"
             >
-              <option value="auto">Auto (System)</option>
+              <option value="auto">{t.optionAuto}</option>
               <option value="zh-CN">简体中文</option>
               <option value="en-US">English</option>
             </select>
@@ -79,9 +80,9 @@ export function SettingsPage({
               onChange={(e) => setDraft({ ...draft, theme: e.target.value })}
               className="h-9 w-full rounded-lg border border-input bg-background/70 px-3 text-sm"
             >
-              <option value="system">System</option>
-              <option value="light">Light</option>
-              <option value="dark">Dark</option>
+              <option value="system">{t.optionAuto}</option>
+              <option value="light">{t.themeLight}</option>
+              <option value="dark">{t.themeDark}</option>
             </select>
           </div>
         </div>
@@ -101,16 +102,18 @@ export function SettingsPage({
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => api.registerWin11ContextMenu(true).then(() => setFeedback("✅ Registered"))}
+                onClick={() => api.registerWin11ContextMenu(true).then(() => setFeedback(t.winMenuAdded))}
               >
-                Register
+                {t.winMenuAdd}
               </Button>
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => api.registerWin11ContextMenu(false).then(() => setFeedback("Removed"))}
+                onClick={() =>
+                  api.registerWin11ContextMenu(false).then(() => setFeedback(t.winMenuRemoved))
+                }
               >
-                Remove
+                {t.winMenuRemove}
               </Button>
             </div>
           </div>
@@ -127,23 +130,24 @@ export function SettingsPage({
             {t.openlistTestBtn}
           </Button>
         </div>
+        <p className="text-xs text-muted-foreground">{t.settingsOpenListDesc}</p>
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
           <Input
-            placeholder="WebDAV URL (https://alist.example.com/dav)"
+            placeholder={t.openlistUrl}
             value={draft.openlist.endpoint_url}
             onChange={(e) =>
               setDraft({ ...draft, openlist: { ...draft.openlist, endpoint_url: e.target.value } })
             }
           />
           <Input
-            placeholder="Base Dir (lightning-drop)"
+            placeholder={t.openlistBaseDir}
             value={draft.openlist.base_dir}
             onChange={(e) =>
               setDraft({ ...draft, openlist: { ...draft.openlist, base_dir: e.target.value } })
             }
           />
           <Input
-            placeholder="Username"
+            placeholder={t.openlistUsername}
             value={draft.openlist.username}
             onChange={(e) =>
               setDraft({ ...draft, openlist: { ...draft.openlist, username: e.target.value } })
@@ -151,7 +155,7 @@ export function SettingsPage({
           />
           <Input
             type="password"
-            placeholder="Password / Token"
+            placeholder={t.openlistPassword}
             value={draft.openlist.password}
             onChange={(e) =>
               setDraft({ ...draft, openlist: { ...draft.openlist, password: e.target.value } })
@@ -159,7 +163,7 @@ export function SettingsPage({
           />
           <Input
             className="md:col-span-2"
-            placeholder="Public Direct Base URL (optional, e.g. https://alist.example.com/d)"
+            placeholder={t.openlistPublicUrl}
             value={draft.openlist.public_base_url ?? ""}
             onChange={(e) =>
               setDraft({
@@ -194,7 +198,10 @@ export function SettingsPage({
       <Card className="space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-medium">
-            <DownloadCloud className="h-4 w-4 text-primary" /> {t.settingsUpdater} (v{appVersion})
+            <DownloadCloud className="h-4 w-4 text-primary" /> {t.settingsUpdater}
+            <span className="text-xs font-normal text-muted-foreground">
+              {t.currentVersion.replace("{v}", appVersion)}
+            </span>
           </div>
           <Switch
             checked={draft.updater.auto_check_and_download}
@@ -231,15 +238,20 @@ export function SettingsPage({
             size="sm"
             variant="outline"
             onClick={async () => {
-              const v = await api.checkForUpdates();
-              setFeedback(v ? `⬇️ Downloaded v${v}` : "✅ Up to date");
+              setFeedback(t.updaterChecking);
+              try {
+                const v = await api.checkForUpdates();
+                setFeedback(v ? t.updaterDownloaded.replace("{v}", v) : t.updaterUpToDate);
+              } catch (e) {
+                setFeedback(t.errorPrefix.replace("{msg}", String(e)));
+              }
             }}
           >
             <RefreshCw className="h-3.5 w-3.5" /> {t.updaterCheckBtn}
           </Button>
           {pendingUpdateVersion && (
             <Button size="sm" onClick={() => api.applyPendingUpdate(false)}>
-              {t.updaterRestartBtn} (v{pendingUpdateVersion})
+              {t.updaterRestartBtn.replace("{v}", pendingUpdateVersion)}
             </Button>
           )}
         </div>

@@ -58,6 +58,11 @@ export function ClipboardPage({
       </div>
 
       <div className="space-y-2">
+        {filtered.length === 0 && (
+          <Card className="py-10 text-center text-sm text-muted-foreground">
+            {items.length === 0 ? t.clipboardEmpty : t.clipboardNoMatch}
+          </Card>
+        )}
         {filtered.map((item) => (
           <Card key={item.id} className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1 space-y-1">
@@ -68,13 +73,16 @@ export function ClipboardPage({
                 </span>
               </div>
               <p className="line-clamp-3 break-words text-sm select-text">
-                {item.text ?? `[${item.kind}] ${item.file_name ?? ""}`}
+                {item.text ??
+                  `${item.kind === "image_png" ? t.clipboardImage : t.clipboardFile} ${item.file_name ?? ""}`}
               </p>
             </div>
             <div className="flex shrink-0 gap-1">
               <Button
                 size="icon"
                 variant="ghost"
+                aria-label={t.clipboardCopy}
+                title={t.clipboardCopy}
                 onClick={() => item.text && navigator.clipboard.writeText(item.text)}
               >
                 <Copy className="h-4 w-4" />
@@ -82,6 +90,8 @@ export function ClipboardPage({
               <Button
                 size="icon"
                 variant={item.pinned ? "secondary" : "ghost"}
+                aria-label={item.pinned ? t.clipboardUnpin : t.clipboardPin}
+                title={item.pinned ? t.clipboardUnpin : t.clipboardPin}
                 onClick={async () => {
                   await api.setClipboardPinned(item.id, !item.pinned);
                   onRefresh();
@@ -92,6 +102,8 @@ export function ClipboardPage({
               <Button
                 size="icon"
                 variant="ghost"
+                aria-label={t.clipboardDelete}
+                title={t.clipboardDelete}
                 onClick={async () => {
                   await api.deleteClipboard(item.id);
                   onRefresh();

@@ -1,4 +1,5 @@
 mod commands;
+mod i18n;
 mod updater;
 mod win_context_menu;
 
@@ -8,16 +9,37 @@ use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, WindowEvent,
+    Emitter, Manager, RunEvent, WindowEvent,
 };
 use tracing::{info, warn};
 use updater::{silent_check_and_download, PendingUpdateState};
+
+/// Tray menu items kept around so their labels can follow language changes.
+struct TrayMenuItems {
+    show_main: MenuItem<tauri::Wry>,
+    quick_send: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+}
+
+/// Re-label native surfaces (tray menu, Explorer context menu) after the
+/// language setting changes.
+pub(crate) fn apply_native_locale(app: &tauri::AppHandle, locale_setting: &str) {
+    let s = i18n::strings(i18n::Lang::resolve(locale_setting));
+    if let Some(items) = app.try_state::<TrayMenuItems>() {
+        let _ = items.show_main.set_text(s.tray_open_main);
+        let _ = items.quick_send.set_text(s.tray_quick_send);
+        let _ = items.quit.set_text(s.tray_quit);
+    }
+    win_context_menu::relabel_context_menu(s.context_menu_send);
+}
 
 fn apply_native_vibrancy(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
         use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
-        let _ = apply_vibrancy(window, NSVisualEffectMaterial::HudWindow, None, Some(12.0));
+        // Sidebar material: only the sidebar is translucent in the UI; the content area paints
+        // an opaque background over it.
+        let _ = apply_vibrancy(window, NSVisualEffectMaterial::Sidebar, None, Some(12.0));
     }
     #[cfg(target_os = "windows")]
     {
@@ -57,9 +79,8 @@ pub fn run() {
         }))
         .setup(move |app| {
             let handle = app.handle().clone();
-            let service = tauri::async_runtime::block_on(async {
-                LightningService::start(data_dir).await
-            })?;
+            let service =
+                tauri::async_runtime::block_on(async { LightningService::start(data_dir).await })?;
             let pending_update = Arc::new(PendingUpdateState::default());
 
             // Apply Windows 11 Mica / macOS Vibrancy to all desktop windows when enabled.
@@ -105,12 +126,37 @@ pub fn run() {
             }
 
             // System tray (Win11) / Menu bar (macOS) with dual-mode popup trigger.
-            let show_main = MenuItem::with_id(app, "show-main", "Open Lightning", true, None::<&str>)?;
-            let quick_send = MenuItem::with_id(app, "quick-send", "Quick Send", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let labels = i18n::strings(i18n::Lang::resolve(&cfg.locale));
+            let show_main =
+                MenuItem::with_id(app, "show-main", labels.tray_open_main, true, None::<&str>)?;
+            let quick_send = MenuItem::with_id(
+                app,
+                "quick-send",
+                labels.tray_quick_send,
+                true,
+                None::<&str>,
+            )?;
+            let quit = MenuItem::with_id(app, "quit", labels.tray_quit, true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_main, &quick_send, &quit])?;
+            app.manage(TrayMenuItems {
+                show_main,
+                quick_send,
+                quit,
+            });
 
-            let _tray = TrayIconBuilder::new()
+            let mut tray = TrayIconBuilder::new();
+            // macOS menu bar: transparent monochrome template icon, tinted by the system.
+            #[cfg(target_os = "macos")]
+            {
+                tray = tray
+                    .icon(tauri::include_image!("icons/tray-template.png"))
+                    .icon_as_template(true);
+            }
+            #[cfg(not(target_os = "macos"))]
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            let _tray = tray
                 .menu(&menu)
                 .tooltip("Lightning")
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -187,6 +233,15 @@ pub fn run() {
             commands::check_for_updates,
             commands::apply_pending_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Lightning desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building Lightning desktop")
+        .run(|app, event| {
+            // Close the iroh endpoint / blob store / LAN bridge gracefully before the process exits.
+            if let RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    let service = state.service.clone();
+                    tauri::async_runtime::block_on(async move { service.shutdown().await });
+                }
+            }
+        });
 }
