@@ -1532,6 +1532,8 @@ mod tests {
             desktop_id: "0123456789abcdef".into(),
             local_host_hint: "desk.local".into(),
             addresses: vec!["https://192.168.1.2:53318".into()],
+            setup_code: String::new(),
+            setup_qr_svg: String::new(),
         };
         let mut out = Vec::new();
         print_shortcut_credentials(&credentials, &mut out).unwrap();

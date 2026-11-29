@@ -232,8 +232,9 @@ impl LightningService {
         }
     }
 
-    /// Stop the bridge if nothing needs it: no phone is paired and no pairing code is
-    /// waiting. For after a code expired or was withdrawn, or the last phone was removed.
+    /// Stop the bridge if nothing needs it: no phone is paired, no pairing code is waiting
+    /// and no iPhone setup guide is open. For after a code expired or was withdrawn, a guide
+    /// closed, or the last phone was removed.
     pub async fn stop_bridge_if_unused(&self) -> BridgeStatus {
         let mut slot = self.bridge.lock().await;
         self.stop_if_unused_in(&mut slot).await;
@@ -244,7 +245,9 @@ impl LightningService {
         if slot.is_none() {
             return;
         }
-        let unused = self.state.pairing.idle_and(|| !self.has_bridge_phones());
+        let unused = self.state.pairing.idle_and(|| {
+            !self.state.ios_setup.is_open(Instant::now()) && !self.has_bridge_phones()
+        });
         if !unused {
             return;
         }

@@ -119,6 +119,8 @@ fn the_quick_windows_cannot_change_settings_pair_or_open_files() {
         "accept_invite",
         "start_phone_pairing",
         "create_shortcut_credentials",
+        "start_ios_setup",
+        "cancel_ios_setup",
         "accept_offer",
         "cancel_transfer",
         "delete_transfer",

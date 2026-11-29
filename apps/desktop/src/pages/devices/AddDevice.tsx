@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { Loader2, Plus, Smartphone } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { ErrorText } from "@/components/ErrorText";
@@ -16,14 +16,16 @@ import {
 } from "@/components/ui/primitives";
 import { announce } from "@/lib/announce";
 import { localProblem, toErrorCode, type Problem } from "@/lib/errors";
-import { useAction } from "@/lib/hooks";
+import { useAction, useExpired } from "@/lib/hooks";
 import { fmt, type Dictionary, type SupportedLocale } from "@/lib/i18n";
 import { extractPairingCode, extractShareLink } from "@/lib/links";
 import { api, type BridgeStatus, type InviteDetails, type TrustedDevice } from "@/lib/tauri";
+import { svgDataUrl } from "@/lib/qr";
 import { isImeEnter } from "@/lib/utils";
 import { cleanDeviceName, DEVICE_NAME_MAX } from "@/lib/validate";
 import type { CoreData } from "@/state/core-data";
 import type { DevicesView } from "../DevicesPage";
+import { IosSetupGuide } from "./IosSetupGuide";
 
 /**
  * Adding a device: another computer with a one-time invite (made on one side, pasted on the
@@ -65,7 +67,7 @@ export function AddDevice({
     null,
   );
   const code = view.pendingCode;
-  const { invite, pairing, shortcut } = view;
+  const { invite, pairing, shortcut, ios } = view;
   const inviteExpired = useExpired(invite?.expires_at);
   const time = (iso: string) =>
     new Date(iso).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
@@ -146,6 +148,17 @@ export function AddDevice({
     setPhoneName("");
     onViewChange({ shortcut: credentials, pairing: null });
   });
+  const startIosSetup = useAction(async () => {
+    const setup = await api.startIosSetup();
+    // A pairing code on screen is withdrawn: one phone flow at a time.
+    if (pairing && !pairing.expired) void api.cancelPhonePairing(pairing.code.pairing_id).catch(() => {});
+    setPhoneName("");
+    onViewChange({
+      ios: { setup, name: typedName ?? "", credentials: null, connected: false },
+      pairing: null,
+      shortcut: null,
+    });
+  });
   const restartBridge = useAction(async () => {
     await api.restartBridge();
   });
@@ -158,10 +171,27 @@ export function AddDevice({
     codeProblem ?? inspectInvite.problem ?? acceptInvite.problem ?? createInvite.problem;
   const phoneProblem =
     pairPhone.problem ??
+    startIosSetup.problem ??
     createShortcut.problem ??
     restartBridge.problem ??
     (bridgeFailed && { code: toErrorCode(bridgeFailed.code), detail: bridgeFailed.message });
   const pairingProblem = newCode.problem ?? cancelPairing.problem;
+
+  if (ios) {
+    return (
+      <IosSetupGuide
+        t={t}
+        locale={locale}
+        ios={ios}
+        data={data}
+        onChange={(patch) => onViewChange({ ios: { ...ios, ...patch } })}
+        onClose={(added) => {
+          onViewChange({ ios: null });
+          if (added) onAdded(added);
+        }}
+      />
+    );
+  }
 
   return (
     <>
@@ -350,6 +380,16 @@ export function AddDevice({
               </PushButton>
             </Row>
             {phoneKind === "ios" && (
+              <Row label={t.iosSetupEntry} description={t.iosSetupEntryDesc}>
+                <PushButton
+                  disabled={startIosSetup.pending}
+                  onClick={() => startIosSetup.run()}
+                >
+                  {t.iosSetupStart}
+                </PushButton>
+              </Row>
+            )}
+            {phoneKind === "ios" && (
               <details className="lt-disclosure">
                 <summary className="lt-row">
                   <div className="lt-row-main">
@@ -503,24 +543,6 @@ function InviteConfirmation({
   );
 }
 
-/** Whether the time `iso` has passed; turns true by itself when it does. */
-function useExpired(iso: string | undefined): boolean {
-  const [expired, setExpired] = useState(false);
-  useEffect(() => {
-    if (!iso) {
-      setExpired(false);
-      return;
-    }
-    const left = Date.parse(iso) - Date.now();
-    setExpired(left <= 0);
-    if (left <= 0) return;
-    // Timers are capped at about 24.8 days; an invite lasts minutes.
-    const timer = window.setTimeout(() => setExpired(true), Math.min(left, 2 ** 31 - 1));
-    return () => window.clearTimeout(timer);
-  }, [iso]);
-  return expired;
-}
-
 function PairValue({
   t,
   label,
@@ -539,12 +561,4 @@ function PairValue({
       <CopyButton t={t} value={value} label={fmt(t.copyNamed, { name: label })} />
     </Row>
   );
-}
-
-/** The core's QR code SVG as an image URL (base64 of its UTF-8 bytes). */
-function svgDataUrl(svg: string): string {
-  const bytes = new TextEncoder().encode(svg);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return `data:image/svg+xml;base64,${btoa(binary)}`;
 }

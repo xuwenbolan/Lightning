@@ -39,7 +39,7 @@ const MAX_CODE_LEN: usize = 128;
 const MAX_NAME_CHARS: usize = 64;
 
 /// Wrong codes counted over this window.
-const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 /// Wrong codes one address may send in the window. A person retyping a code needs one or
 /// two; a stale QR opened a few times a few more.
 const MAX_FAILURES_PER_IP: usize = 5;

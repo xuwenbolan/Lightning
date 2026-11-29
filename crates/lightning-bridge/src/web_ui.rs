@@ -13,7 +13,7 @@ pub(crate) const MANIFEST: &str = include_str!("web/manifest.webmanifest");
 // 180 px touch icon and the maskable one are drawn on the logo's own background colour,
 // edge to edge, because iOS and Android cut their own shape out of them.
 pub(crate) const ICON_32: &[u8] = include_bytes!("web/icons/icon-32.png");
-pub(crate) const ICON_180: &[u8] = include_bytes!("web/icons/icon-180.png");
+pub const ICON_180: &[u8] = include_bytes!("web/icons/icon-180.png");
 pub(crate) const ICON_192: &[u8] = include_bytes!("web/icons/icon-192.png");
 pub(crate) const ICON_512: &[u8] = include_bytes!("web/icons/icon-512.png");
 pub(crate) const ICON_MASKABLE_512: &[u8] = include_bytes!("web/icons/icon-maskable-512.png");

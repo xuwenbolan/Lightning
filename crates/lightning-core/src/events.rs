@@ -83,6 +83,12 @@ pub enum AppEvent {
         pairing_id: Uuid,
         outcome: crate::service::PhonePairingOutcome,
     },
+    /// A phone used its bearer token for the first time (made by
+    /// `create_shortcut_credentials`, so never seen before): the iPhone setup guide shows it
+    /// as connected.
+    PhoneFirstSeen {
+        device_id: Uuid,
+    },
 }
 
 #[cfg(test)]

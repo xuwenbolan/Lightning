@@ -2,7 +2,7 @@ use crate::state::CoreState;
 use async_trait::async_trait;
 use chrono::Utc;
 use lightning_bridge::{
-    BridgeDelegate, ClaimRefused, ClaimedPairing, PairingClaim, TransferSession,
+    BridgeDelegate, ClaimRefused, ClaimedPairing, PairingClaim, SetupDownload, TransferSession,
 };
 use lightning_proto::{ClipboardItem, OutboxItem, TrustedDevice};
 use std::net::IpAddr;
@@ -61,6 +61,14 @@ impl BridgeDelegate for CoreBridgeDelegate {
 
     async fn claim_pairing(&self, claim: PairingClaim) -> Result<ClaimedPairing, ClaimRefused> {
         self.state.claim_phone_pairing(claim)
+    }
+
+    fn setup_downloads_open(&self) -> bool {
+        self.state.setup_downloads_open()
+    }
+
+    fn redeem_setup_download(&self, token: &str) -> Option<SetupDownload> {
+        self.state.redeem_setup_download(token)
     }
 
     async fn verify_token(&self, token: &str) -> Option<TrustedDevice> {

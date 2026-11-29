@@ -517,6 +517,57 @@
     background: #fff;
     box-shadow: 0 0 0 var(--hl) var(--hair);
   }
+  /* Numbered instructions: a small round figure leading each row. */
+  .lt-step-num {
+    display: inline-flex;
+    width: 20px;
+    height: 20px;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: var(--fill-2);
+    font-size: var(--fs-small);
+    font-weight: 600;
+    color: var(--label-2);
+  }
+  .lt-steps .lt-truncate {
+    white-space: normal;
+  }
+  /* Several QR codes side by side (the pre-made Shortcuts), each with its caption. */
+  .lt-qr-grid {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 16px;
+    padding: 16px var(--row-px);
+  }
+  .lt-qr-grid + .lt-row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: var(--sep-inset);
+    right: var(--sep-inset);
+    height: var(--hl);
+    background: var(--hair);
+  }
+  .lt-qr-tile {
+    display: flex;
+    width: 148px;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    text-align: center;
+  }
+  .lt-qr-tile > .lt-qr {
+    width: 132px;
+    height: 132px;
+  }
+  .lt-qr-caption {
+    font-size: var(--fs-small);
+    line-height: 1.4;
+    color: var(--label-2);
+  }
   .lt-disclosure > summary {
     list-style: none;
   }

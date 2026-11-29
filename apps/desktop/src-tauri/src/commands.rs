@@ -12,8 +12,8 @@ use crate::window::{self, EarlyShows, PopupToggle};
 use crate::{events, quick_send, validate, win_context_menu};
 use chrono::Utc;
 use lightning_core::{
-    AppConfig, BridgeStatus, HotkeyConfig, Invite, InviteDetails, LightningService, OpenListCheck,
-    PairLink, PhonePairing, ShortcutCredentials, StartupNotice,
+    AppConfig, BridgeStatus, HotkeyConfig, Invite, InviteDetails, IosSetup, LightningService,
+    OpenListCheck, PairLink, PhonePairing, ShortcutCredentials, StartupNotice,
 };
 use lightning_proto::{
     ArchiveEncryption, ClipboardItem, Contact, DevicePlatform, DevicePresence, LinkDescription,
@@ -1132,6 +1132,25 @@ pub async fn create_shortcut_credentials(
         .map_err(error::core)?;
     events::devices_changed(&app);
     Ok(credentials)
+}
+
+/// Open the iPhone setup guide: one-time download links for the profile (the bridge's
+/// root CA and a Home Screen icon) and the pre-made Shortcuts. Keeps the bridge listening
+/// until it is closed or runs out.
+#[tauri::command]
+pub async fn start_ios_setup(state: State<'_, DesktopState>) -> CmdResult<IosSetup> {
+    state
+        .service()
+        .await?
+        .start_ios_setup()
+        .await
+        .map_err(error::core)
+}
+
+/// Close the iPhone setup guide: its links stop working.
+#[tauri::command]
+pub async fn cancel_ios_setup(state: State<'_, DesktopState>, setup_id: Uuid) -> CmdResult<bool> {
+    Ok(state.service().await?.cancel_ios_setup(setup_id).await)
 }
 
 /// Links to the phone page without any secret in them ("open on phone").

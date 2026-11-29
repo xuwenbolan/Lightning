@@ -60,6 +60,8 @@ const COMMANDS: &[&str] = &[
     "relink_phone",
     "cancel_phone_pairing",
     "create_shortcut_credentials",
+    "start_ios_setup",
+    "cancel_ios_setup",
     "phone_page_links",
     "test_openlist",
     "check_openlist",

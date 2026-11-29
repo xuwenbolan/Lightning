@@ -545,6 +545,40 @@ export interface ShortcutCredentials {
   desktop_id: string;
   local_host_hint: string;
   addresses: string[];
+  /** What the pre-made Shortcuts scan on their first run (JSON with the token). A secret. */
+  setup_code: string;
+  /** QR code of `setup_code`, as an SVG document. */
+  setup_qr_svg: string;
+}
+
+/** Mirrors `lightning_core::IosShortcutKind`. */
+export type IosShortcutKind = "send_clipboard" | "pull_clipboard" | "send_files";
+
+/** Mirrors `lightning_core::IosShortcutOffer`: one pre-made Shortcut the guide can add. */
+export interface IosShortcutOffer {
+  kind: IosShortcutKind;
+  /** `icloud`: the owner's iCloud link; `desktop`: a one-time download from this computer. */
+  source: "icloud" | "desktop";
+  url: string;
+  qr_svg: string;
+}
+
+/** Mirrors `lightning_core::IosSetup`: the iPhone setup guide on screen. */
+export interface IosSetup {
+  setup_id: string;
+  /** When the download QR codes stop working. */
+  links_expire_at: string;
+  /** SHA-256 of the root certificate the profile installs, colon hex. */
+  ca_fingerprint: string;
+  /** Its first four bytes, which the profile's name carries. */
+  ca_fingerprint_short: string;
+  /** The profile download, one link per address, most likely first. */
+  profile_links: PairLink[];
+  /** What the Home Screen icon opens: `https://<label>.local:<port>/`. */
+  web_clip_url: string;
+  local_host_hint: string;
+  /** The Shortcuts that can be added; a kind missing here is not available in this build. */
+  shortcuts: IosShortcutOffer[];
 }
 
 /** Mirrors `lightning_core::OpenListCheck`. */
@@ -577,7 +611,9 @@ export type AppEvent =
   | { event: "invite_accepted"; invite_id: string; peer: PairedPeer }
   | { event: "offers_updated"; incoming: IncomingOffer[]; outgoing: OutgoingOffer[] }
   | { event: "bridge_status"; status: BridgeStatus }
-  | { event: "phone_pairing"; pairing_id: string; outcome: PhonePairingOutcome };
+  | { event: "phone_pairing"; pairing_id: string; outcome: PhonePairingOutcome }
+  /** A phone used fresh Shortcut credentials for the first time. */
+  | { event: "phone_first_seen"; device_id: string };
 
 export type WindowLabel = "main" | "quick-popup" | "quick-send";
 
@@ -649,7 +685,7 @@ export function currentWindowLabel(): WindowLabel {
 const mockState: AppBootstrapState = {
   node_id: "demo-node-ed25519-preview",
   bridge_port: 53318,
-  app_version: "0.1.1",
+  app_version: "0.1.2",
   platform: "windows",
   pending_update_version: null,
   update: {
@@ -1050,6 +1086,13 @@ export const api = {
   /** Credentials for an iOS Shortcut, shown once; the phone exists from now on. */
   createShortcutCredentials(name: string): Promise<ShortcutCredentials> {
     return call<ShortcutCredentials>("create_shortcut_credentials", { name });
+  },
+  /** Open the iPhone setup guide; it keeps the LAN service listening until closed. */
+  startIosSetup(): Promise<IosSetup> {
+    return call<IosSetup>("start_ios_setup");
+  },
+  cancelIosSetup(setupId: string): Promise<boolean> {
+    return call<boolean>("cancel_ios_setup", { setupId });
   },
   /** Links to the phone page without any secret ("open on phone"). */
   phonePageLinks(): Promise<PairLink[]> {

@@ -169,3 +169,21 @@ export function useFileDrop(handlers: FileDrop): void {
     };
   }, [latest]);
 }
+
+/** Whether the time `iso` has passed; turns true by itself when it does. */
+export function useExpired(iso: string | undefined): boolean {
+  const [expired, setExpired] = useState(false);
+  useEffect(() => {
+    if (!iso) {
+      setExpired(false);
+      return;
+    }
+    const left = Date.parse(iso) - Date.now();
+    setExpired(left <= 0);
+    if (left <= 0) return;
+    // Timers are capped at about 24.8 days; an invite lasts minutes.
+    const timer = window.setTimeout(() => setExpired(true), Math.min(left, 2 ** 31 - 1));
+    return () => window.clearTimeout(timer);
+  }, [iso]);
+  return expired;
+}

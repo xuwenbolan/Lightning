@@ -90,18 +90,18 @@ https://<IP>:<端口>/#pair=<配对码>&id=<桌面 id>&fp=<公钥指纹>[&relink
 
 ## 3. 证书与指纹
 
-- 桌面端只有一把 TLS 密钥（数据目录 `tls/bridge_key.der`，仅所有者可读），一直沿用。证书用这把密钥自签名，SAN 是 `localhost`、`127.0.0.1`、`::1`、`<label>.local` 和本机局域网地址（加上最近用过的地址，最多 16 个），有效期 397 天，到期前 30 天、有连接从证书里没有的本机地址进来、或者桌面改名时自动重新签发，不需要重启服务。
+- 桌面端只有一把 TLS 密钥（数据目录 `tls/bridge_key.der`，仅所有者可读），一直沿用。证书的密钥是它，由桌面端自己的根证书签发（`tls/bridge_ca_cert.der`，只能为局域网地址和 `.local` 名字签发，见 [ios-shortcuts.md](ios-shortcuts.md) 第 3 节；iPhone 可以通过设置向导安装并信任它），SAN 是 `localhost`、`127.0.0.1`、`::1`、`<label>.local` 和本机局域网地址（加上最近用过的地址，最多 16 个），有效期 397 天，到期前 30 天、有连接从证书里没有的本机地址进来、或者桌面改名时自动重新签发，不需要重启服务。
 - 桌面端有两个指纹，都是冒号分隔的十六进制 SHA-256：
   - 公钥指纹（`tls_fingerprint`）：证书公钥的 SHA-256，桌面版 Chrome 的证书查看器里叫「公钥」指纹。它不随重新签发变化，是这台桌面的身份，也就是二维码 `fp` 的另一种写法。
   - 证书指纹（配对时的 `tls_certificate_sha256`）：当前证书本身的 SHA-256，Android 和 iOS 的证书查看器显示的就是它。证书每次重新签发它都会变，所以以配对窗口里显示的为准。
   这两个值只能让人工对照，浏览器不会替你核对。
-- 浏览器**无法**固定证书：第一次打开时一定会警告「连接不是私密连接」，用户点继续之后就信任了当时看到的证书（首次使用即信任）。如果此刻有人在同一 Wi-Fi 里做中间人攻击，他可以转发配对请求并拿走响应里的 token。只有读取二维码里 `fp` 并在连接前核对的客户端（原生 App）能堵上这个缺口。
+- 浏览器**无法**固定证书：没有安装根证书时，第一次打开一定会警告「连接不是私密连接」，用户点继续之后就信任了当时看到的证书（首次使用即信任）。如果此刻有人在同一 Wi-Fi 里做中间人攻击，他可以转发配对请求并拿走响应里的 token。只有读取二维码里 `fp` 并在连接前核对的客户端（原生 App）能堵上这个缺口。
 - 密钥文件损坏或丢失时会生成新密钥，`BridgeStatus.running.tls_certificate_replaced = true`，指纹随之改变；已经固定旧指纹的客户端需要重新配对。
 
 ## 4. 原生客户端（Android App）怎么做
 
 1. 扫码，解析出地址、`pair`、`id`、`fp`。
-2. 用固定 `fp` 的 TLS 校验连接：只比较服务器证书 SubjectPublicKeyInfo 的 SHA-256 是否等于 `fp`，不看名字和签发者（证书是自签名的，名字会随地址变化）。在共享的 Rust 核心里可以用 rustls 的自定义 `ServerCertVerifier` 实现（参考 `crates/lightning-bridge/src/tests.rs` 里的 `PinnedKey`）；OkHttp 的 `CertificatePinner` 接受 `sha256/<base64>`，把 `fp` 从 base64url 转成标准 base64 并补 `=` 即可。
+2. 用固定 `fp` 的 TLS 校验连接：只比较服务器证书 SubjectPublicKeyInfo 的 SHA-256 是否等于 `fp`，不看名字和签发者（签发者是桌面端自己的根证书，名字会随地址变化）。在共享的 Rust 核心里可以用 rustls 的自定义 `ServerCertVerifier` 实现（参考 `crates/lightning-bridge/src/tests.rs` 里的 `PinnedKey`）；OkHttp 的 `CertificatePinner` 接受 `sha256/<base64>`，把 `fp` 从 base64url 转成标准 base64 并补 `=` 即可。
 3. `POST /api/v1/pair`，把 `device_id`、`token`、`device_key`、`desktop_id`、`fp` 和最后可用的地址一起存进 Android Keystore 保护的存储（例如 EncryptedSharedPreferences），不要写进普通文件或日志。
 4. 地址变了：持 MulticastLock 浏览 `_lightning._tcp`，找 TXT `id` 等于保存的 `desktop_id` 的记录，连接时照样校验 `fp`，再用 `GET /api/v1/session` 确认 `desktop_id`。这样换网络、换 DHCP 地址都不需要重新配对。只有桌面端的密钥被替换时才需要重新扫码。
 5. Bearer token 只能走 HTTPS。桌面端关闭 HTTPS（且没有允许明文 Bearer）时，桌面端不会显示配对二维码（`bridge_tls_required`），`/api/v1/pair` 也回答 426；这时只能用快捷指令凭据的方式创建设备，并走签名通道（`device_key`，协议见 `crates/lightning-bridge/src/signed.rs`）。

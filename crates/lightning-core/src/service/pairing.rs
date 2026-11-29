@@ -114,6 +114,13 @@ pub struct ShortcutCredentials {
     pub local_host_hint: String,
     /// The addresses the Shortcut can use, with scheme and port, most likely first.
     pub addresses: Vec<String>,
+    /// What the pre-made Shortcuts scan on their first run: compact JSON with the `.local`
+    /// address, the bearer token and the device id. A secret, like the token.
+    #[serde(default)]
+    pub setup_code: String,
+    /// QR code of `setup_code`, as an SVG document.
+    #[serde(default)]
+    pub setup_qr_svg: String,
 }
 
 /// The codes waiting to be claimed.
@@ -280,9 +287,18 @@ impl LightningService {
         drop(slot);
 
         let host_hint = self.local_host_hint();
+        let setup_code = super::ios_setup::shortcut_setup_code(
+            &format!("{}://{host_hint}:{}", bridge.scheme(), bridge.port),
+            &credentials.token,
+            device.id,
+            &self.desktop_id(),
+        );
+        let setup_qr_svg = crate::lan::qr_svg(&setup_code)?;
         let mut hosts: Vec<String> = addresses.iter().map(ToString::to_string).collect();
         hosts.push(host_hint.clone());
         Ok(ShortcutCredentials {
+            setup_code,
+            setup_qr_svg,
             device,
             bearer_token: credentials.token,
             device_key_hex: credentials.key_hex,
@@ -349,7 +365,7 @@ impl LightningService {
         desktop_id(self.config().device_id)
     }
 
-    fn local_host_hint(&self) -> String {
+    pub(super) fn local_host_hint(&self) -> String {
         format!(
             "{}.local",
             lightning_bridge::host_label(&self.config().device_name, &self.desktop_id())
@@ -450,9 +466,12 @@ impl LightningService {
         })
     }
 
-    /// Forget codes that ran out, and stop the bridge if it was only listening for them.
+    /// Forget codes (and a setup guide) that ran out, and stop the bridge if it was only
+    /// listening for them.
     pub(super) async fn expire_phone_pairings(&self) {
-        let expired = self.state.expire_pairings(Instant::now()) > 0;
+        let now = Instant::now();
+        let expired = self.state.expire_pairings(now) > 0;
+        let expired = self.expire_ios_setup(now) || expired;
         if self.state.pairing.take_bridge_check() || expired {
             self.stop_bridge_if_unused().await;
         }
@@ -483,7 +502,16 @@ impl CoreState {
         let device = self.db.find_device_by_token(token).ok().flatten()?;
         // Any authenticated bridge call is a sign of life from the phone. `None` here means it
         // was unpaired between the lookup and now, and then the token is no longer valid.
-        self.mark_device_seen(device.id, Utc::now())
+        let seen = self.mark_device_seen(device.id, Utc::now())?;
+        if device.last_seen_at.is_none() {
+            // Credentials made for a Shortcut, used for the first time: the setup guide says
+            // the iPhone is connected. A bearer token only works over TLS (unless plain HTTP
+            // was explicitly allowed), so the phone trusted the bridge's certificate.
+            let _ = self.events.send(AppEvent::PhoneFirstSeen {
+                device_id: device.id,
+            });
+        }
+        Some(seen)
     }
 
     pub(crate) fn pairing_open(&self) -> bool {

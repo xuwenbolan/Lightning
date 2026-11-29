@@ -42,6 +42,8 @@ struct MockDelegate {
     refuse_connections: AtomicBool,
     /// The pairing code the "desktop" shows, if any. Claiming it spends it.
     pairing_code: Mutex<Option<String>>,
+    /// The one-time setup download on offer: its token and the file.
+    setup: Mutex<Option<(String, SetupDownload)>>,
     claims: Mutex<Vec<PairingClaim>>,
     lan: Mutex<Vec<IpAddr>>,
     /// The cancel signal of every session begun, by label (the latest one for a label).
@@ -153,6 +155,21 @@ impl BridgeDelegate for MockDelegate {
     }
     fn pairing_open(&self) -> bool {
         self.pairing_code.lock().unwrap().is_some()
+    }
+    fn setup_downloads_open(&self) -> bool {
+        self.setup.lock().unwrap().is_some()
+    }
+    fn redeem_setup_download(&self, token: &str) -> Option<SetupDownload> {
+        let mut setup = self.setup.lock().unwrap();
+        match setup.as_ref() {
+            // Spent by its first use; the guide stays open.
+            Some((offered, _)) if offered == token => {
+                let file = setup.as_ref().unwrap().1.clone();
+                *setup = Some((String::new(), file.clone()));
+                Some(file)
+            }
+            _ => None,
+        }
     }
     async fn claim_pairing(&self, claim: PairingClaim) -> Result<ClaimedPairing, ClaimRefused> {
         self.claims.lock().unwrap().push(claim.clone());
@@ -286,6 +303,7 @@ impl Fixture {
             seen: AtomicUsize::new(0),
             refuse_connections: AtomicBool::new(false),
             pairing_code: Mutex::new(None),
+            setup: Mutex::new(None),
             claims: Mutex::default(),
             lan: Mutex::default(),
             cancels: Mutex::default(),
@@ -329,7 +347,9 @@ impl Fixture {
         // No pooled connections: the tests' short idle timeouts would close them under
         // the client.
         let mut client = reqwest::Client::builder().pool_max_idle_per_host(0);
-        let base = match &handle.certificate_der() {
+        // Trusting the bridge's root, as an iPhone with the profile does: the names in the
+        // certificate and the root's constraints are checked like there.
+        let base = match &handle.ca_certificate_der() {
             Some(cert) => {
                 client = client.add_root_certificate(reqwest::Certificate::from_der(cert).unwrap());
                 format!("https://127.0.0.1:{}", addr.port())
@@ -2852,7 +2872,7 @@ async fn a_pinned_client_trusts_the_bridge_across_certificate_reissues_and_nothi
     // address, over the same key.
     let before = handle.certificate_der().unwrap();
     handle
-        .cover_addresses(DESKTOP_NAME, vec!["192.0.2.7".parse().unwrap()])
+        .cover_addresses(DESKTOP_NAME, vec!["192.168.77.7".parse().unwrap()])
         .await
         .unwrap();
     assert_ne!(handle.certificate_der().unwrap(), before);
@@ -2871,8 +2891,8 @@ async fn a_pinned_client_trusts_the_bridge_across_certificate_reissues_and_nothi
 async fn a_connection_on_a_new_local_address_gets_a_certificate_for_it() {
     let fx = Fixture::start(Mode::Tls).await;
     let handle = fx.handle.as_ref().unwrap();
-    let lan: IpAddr = "192.0.2.7".parse().unwrap();
-    let new_lease: IpAddr = "198.51.100.9".parse().unwrap();
+    let lan: IpAddr = "192.168.77.7".parse().unwrap();
+    let new_lease: IpAddr = "10.9.0.9".parse().unwrap();
     *fx.delegate.lan.lock().unwrap() = vec![lan];
     let certificate =
         crate::tls::load_or_create(Some(&fx.dir.path().join("tls")), "x", &[]).unwrap();
@@ -2899,4 +2919,71 @@ async fn a_connection_on_a_new_local_address_gets_a_certificate_for_it() {
         Some(pin.as_str()),
         "one identity per data dir"
     );
+}
+
+#[tokio::test]
+async fn a_setup_download_exists_only_while_offered_and_works_once() {
+    let fx = Fixture::start(Mode::Tls).await;
+    let get = |token: &str| {
+        let request = fx.client.get(fx.url(&format!("/api/v1/setup/{token}")));
+        async move { request.send().await.unwrap() }
+    };
+    // No guide open: no such route, and nothing counted.
+    for _ in 0..8 {
+        assert_eq!(get("abc").await.status(), 404);
+    }
+
+    *fx.delegate.setup.lock().unwrap() = Some((
+        "the-token".into(),
+        SetupDownload {
+            file_name: "Lightning.mobileconfig".into(),
+            content_type: "application/x-apple-aspen-config".into(),
+            body: b"<plist/>".to_vec(),
+        },
+    ));
+    assert_eq!(get("wrong").await.status(), 404);
+    assert_eq!(get("bad%20token").await.status(), 404);
+    let response = get("the-token").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/x-apple-aspen-config"
+    );
+    assert!(response.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .contains("Lightning.mobileconfig"));
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"<plist/>");
+    // Used.
+    assert_eq!(get("the-token").await.status(), 404);
+
+    // Unknown tokens from one address: refused for a while, without asking the delegate.
+    // Three failures so far (the used token among them); five per minute are allowed.
+    for _ in 0..2 {
+        assert_eq!(get("guess").await.status(), 404);
+    }
+    let refused = get("guess").await;
+    assert_eq!(refused.status(), 429);
+    assert!(refused.headers().contains_key(header::RETRY_AFTER));
+}
+
+#[tokio::test]
+async fn setup_downloads_need_tls() {
+    let fx = Fixture::start(Mode::PlainWithBearer).await;
+    *fx.delegate.setup.lock().unwrap() = Some((
+        "t".into(),
+        SetupDownload {
+            file_name: "x".into(),
+            content_type: "text/plain".into(),
+            body: Vec::new(),
+        },
+    ));
+    let response = fx
+        .client
+        .get(fx.url("/api/v1/setup/t"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 426);
 }

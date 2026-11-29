@@ -42,6 +42,19 @@ pub trait BridgeDelegate: Send + Sync {
         Err(ClaimRefused::Invalid)
     }
 
+    /// Whether the desktop is showing an iPhone setup guide, whose one-time downloads
+    /// (`GET /api/v1/setup/{token}`) can be fetched. While it is not, the route does not
+    /// exist for the network.
+    fn setup_downloads_open(&self) -> bool {
+        false
+    }
+
+    /// Spend the one-time setup download `token`: the file it stands for, or `None` when
+    /// there is no such token (never issued, expired, already used). A secret: never log it.
+    fn redeem_setup_download(&self, _token: &str) -> Option<SetupDownload> {
+        None
+    }
+
     /// The paired phone a bearer token belongs to. Also the phone's sign of life.
     async fn verify_token(&self, token: &str) -> Option<TrustedDevice>;
     async fn find_device_by_id(&self, id: Uuid) -> Option<TrustedDevice>;
@@ -89,6 +102,15 @@ pub trait BridgeDelegate: Send + Sync {
     async fn dismiss_outbox_item(&self, _device: &TrustedDevice, _id: Uuid) -> bool {
         false
     }
+}
+
+/// A file handed out once by `GET /api/v1/setup/{token}`.
+#[derive(Debug, Clone)]
+pub struct SetupDownload {
+    /// What the phone saves it as.
+    pub file_name: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 /// What a phone sends to claim a pairing code.

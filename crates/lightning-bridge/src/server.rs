@@ -9,7 +9,7 @@ use crate::outbox::{self, DownloadLinks};
 use crate::pair::{self, PairingThrottle};
 use crate::resumable::{self, ResumableUploads};
 use crate::tls::{self, BridgeCertificate};
-use crate::{clipboard, upload, web_ui};
+use crate::{clipboard, setup, upload, web_ui};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -128,6 +128,8 @@ pub(crate) struct AppState {
     pub(crate) resumable_uploads: Arc<ResumableUploads>,
     pub(crate) desktop_id: Arc<str>,
     pub(crate) pairing_throttle: Arc<PairingThrottle>,
+    /// Unknown setup download tokens, counted like wrong pairing codes.
+    pub(crate) setup_throttle: Arc<PairingThrottle>,
 }
 
 impl AppState {
@@ -143,6 +145,7 @@ impl AppState {
             resumable_uploads: Arc::new(ResumableUploads::new(opts.limits.resumable_upload_ttl)),
             desktop_id: opts.desktop_id.as_str().into(),
             pairing_throttle: Arc::new(PairingThrottle::default()),
+            setup_throttle: Arc::new(PairingThrottle::default()),
         }
     }
 
@@ -181,6 +184,17 @@ impl BridgeHandle {
     /// re-issued for new addresses; its key does not.
     pub fn certificate_der(&self) -> Option<Vec<u8>> {
         self.certificate.as_ref().map(|c| c.certificate_der())
+    }
+
+    /// The root CA that signs the certificate (DER), if TLS is on: what an iPhone installs to
+    /// trust the bridge. Stable across re-issues of the certificate.
+    pub fn ca_certificate_der(&self) -> Option<Vec<u8>> {
+        self.certificate.as_ref().map(|c| c.ca_certificate_der())
+    }
+
+    /// SHA-256 of the root CA (DER), colon hex, as iOS shows it in the profile's details.
+    pub fn ca_fingerprint(&self) -> Option<String> {
+        self.certificate.as_ref().map(|c| c.ca_fingerprint())
     }
 
     /// SHA-256 of the certificate served right now, colon hex: what a phone's certificate
@@ -256,6 +270,7 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/api/v1/pair", post(pair::claim))
+        .route("/api/v1/setup/{token}", get(setup::download))
         .route("/", get(index_handler))
         .route("/app.css", get(stylesheet_handler))
         .route("/app.js", get(script_handler))

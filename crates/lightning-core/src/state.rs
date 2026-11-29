@@ -12,6 +12,7 @@ use crate::service::bridge::BridgeState;
 use crate::service::clipboard_sync::ClipboardState;
 use crate::service::contacts::PeopleState;
 use crate::service::devices::DevicesState;
+use crate::service::ios_setup::IosSetupState;
 use crate::service::offers::OffersState;
 use crate::service::pairing::PairingState;
 use crate::service::transfers::TransfersState;
@@ -44,6 +45,7 @@ pub(crate) struct CoreState {
     pub(crate) clipboard: ClipboardState,
     pub(crate) bridge: BridgeState,
     pub(crate) pairing: PairingState,
+    pub(crate) ios_setup: IosSetupState,
 }
 
 impl CoreState {

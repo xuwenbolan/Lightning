@@ -14,6 +14,7 @@
 //! - `offers`: direct sends to devices and people, and the requests they become
 //! - `bridge`: when the LAN bridge listens and what state it is in; transfers through it
 //! - `pairing`: pairing phones over the LAN bridge; bridge token sign-in
+//! - `ios_setup`: the iPhone setup guide (profile with the bridge's root, Shortcuts)
 //! - `outbox`: files queued for phones
 //! - `clipboard_sync`: the clipboard watcher, history, and inbound and outbound sync
 //! - `background`: the periodic loops
@@ -31,6 +32,8 @@ mod describe;
 pub(crate) mod devices;
 mod housekeeping;
 pub(crate) mod invites;
+pub(crate) mod ios_setup;
+mod ios_shortcut_links;
 pub(crate) mod offers;
 mod openlist;
 pub(crate) mod outbox;
@@ -50,6 +53,9 @@ pub use housekeeping::{
     HousekeepingReport, ENDED_SHARE_DAYS, TRANSFER_HISTORY_DAYS, TRANSFER_HISTORY_MAX,
 };
 pub use invites::{Invite, InviteDetails};
+pub use ios_setup::{
+    IosSetup, IosShortcutKind, IosShortcutOffer, IosShortcutSource, SETUP_TOKEN_TTL, SETUP_TTL,
+};
 pub use openlist::OpenListCheck;
 pub use pairing::{
     PairLink, PhonePairing, PhonePairingOutcome, ShortcutCredentials, PAIRING_CODE_TTL,
@@ -260,6 +266,7 @@ impl LightningService {
             clipboard: ClipboardState::new(&config, clipboard),
             bridge: bridge::BridgeState::new(enable_bridge, bridge_bind),
             pairing: pairing::PairingState::default(),
+            ios_setup: ios_setup::IosSetupState::default(),
         });
         serving::observe(&state);
         let ctrl_delegate = Arc::new(CoreControlDelegate::new(state.clone()));

@@ -136,6 +136,8 @@ pub fn run() {
             commands::relink_phone,
             commands::cancel_phone_pairing,
             commands::create_shortcut_credentials,
+            commands::start_ios_setup,
+            commands::cancel_ios_setup,
             commands::phone_page_links,
             commands::test_openlist,
             commands::check_openlist,

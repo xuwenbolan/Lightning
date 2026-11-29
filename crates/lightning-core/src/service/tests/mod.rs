@@ -9,6 +9,7 @@ mod describe;
 mod devices;
 mod end_to_end;
 mod housekeeping;
+mod ios_setup;
 mod offers;
 mod openlist;
 mod pairing;

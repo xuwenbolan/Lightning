@@ -89,6 +89,8 @@ permissions = [
   "allow-relink-phone",
   "allow-cancel-phone-pairing",
   "allow-create-shortcut-credentials",
+  "allow-start-ios-setup",
+  "allow-cancel-ios-setup",
   "allow-phone-page-links",
   "allow-test-openlist",
   "allow-check-openlist",

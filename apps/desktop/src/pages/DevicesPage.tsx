@@ -25,6 +25,7 @@ import type { SettingsCategory } from "@/pages/SettingsPage";
 import type { CoreData } from "@/state/core-data";
 import { AddDevice } from "./devices/AddDevice";
 import { DeviceDetail } from "./devices/DeviceDetail";
+import type { IosSetupView } from "./devices/IosSetupGuide";
 
 export type DeviceSelection = { kind: "self" } | { kind: "add" } | { kind: "device"; id: string };
 
@@ -40,6 +41,8 @@ export interface DevicesView {
   pairing: { code: PhonePairing; name: string; expired: boolean } | null;
   /** Credentials made for an iOS Shortcut. Shown once, so leaving the page must not drop them. */
   shortcut: ShortcutCredentials | null;
+  /** The "Add iOS Shortcuts" guide, while it is open. */
+  ios: IosSetupView | null;
 }
 
 export const INITIAL_DEVICES_VIEW: DevicesView = {
@@ -48,6 +51,7 @@ export const INITIAL_DEVICES_VIEW: DevicesView = {
   invite: null,
   pairing: null,
   shortcut: null,
+  ios: null,
 };
 
 /**
@@ -84,6 +88,16 @@ export function devicesViewAfter(
       case "replaced":
         return { patch: { pairing: null } };
     }
+  }
+  if (
+    event.event === "phone_first_seen" &&
+    view.ios?.credentials?.device.id === event.device_id &&
+    !view.ios.connected
+  ) {
+    return {
+      patch: { ios: { ...view.ios, connected: true } },
+      message: fmt(t.iosConnectedNote, { name: view.ios.credentials.device.name }),
+    };
   }
   return null;
 }
