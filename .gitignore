@@ -22,3 +22,6 @@ apps/desktop/src-tauri/target/
 Thumbs.db
 .vscode/
 .idea/
+
+# Claude Code（项目本地技能、代理与钩子）
+.claude/
