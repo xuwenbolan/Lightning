@@ -1,0 +1,43 @@
+[workspace]
+
+[package]
+name = "lightning-desktop"
+version = "0.1.0"
+description = "Lightning v2 — Cross-ecosystem P2P & OpenList transfer desktop app"
+authors = ["Lightning Contributors"]
+edition = "2021"
+rust-version = "1.91"
+
+[lib]
+name = "lightning_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+lightning-core = { path = "../../../crates/lightning-core" }
+lightning-crypto = { path = "../../../crates/lightning-crypto" }
+lightning-proto = { path = "../../../crates/lightning-proto" }
+lightning-storage = { path = "../../../crates/lightning-storage" }
+
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+window-vibrancy = "0.6"
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+anyhow = "1"
+url = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.55"

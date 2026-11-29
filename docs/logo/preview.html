@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>Lightning Logo 方案</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;display:grid;grid-template-columns:1fr 1fr}
+.row{display:flex;align-items:flex-end;gap:22px;padding:24px}
+.l{background:#DCDBD6;color:#16171A}.d{background:#2A2C31;color:#F5F4F0}
+h2{width:120px;margin:0;font-size:15px;font-weight:500}
+</style>
+<script>
+const items=[["A 纯闪电","a-bolt"],["B 两片","b-pair"],["C 分开的圆","c-split"],["D 单线","d-line"]];
+for(const [n,f] of items)for(const d of ["","-dark"]){
+  const r=document.createElement("div");r.className="row "+(d?"d":"l");
+  r.innerHTML=`<h2>${n}</h2>`+[200,96,48,24,16].map(s=>`<img src="${f}${d}.svg" width="${s}" height="${s}">`).join("");
+  document.body.appendChild(r);
+}
+</script>

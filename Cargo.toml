@@ -1,0 +1,93 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lightning-proto",
+    "crates/lightning-crypto",
+    "crates/lightning-storage",
+    "crates/lightning-net",
+    "crates/lightning-bridge",
+    "crates/lightning-core",
+    "crates/lightning-cli",
+]
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT"
+repository = "https://github.com/xuwenbolan/Lightning"
+authors = ["Lightning Contributors"]
+
+[workspace.dependencies]
+# Internal crates
+lightning-proto = { path = "crates/lightning-proto" }
+lightning-crypto = { path = "crates/lightning-crypto" }
+lightning-storage = { path = "crates/lightning-storage" }
+lightning-net = { path = "crates/lightning-net" }
+lightning-bridge = { path = "crates/lightning-bridge" }
+lightning-core = { path = "crates/lightning-core" }
+
+# Async & futures
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+async-trait = "0.1"
+futures = "0.3"
+bytes = "1"
+
+# P2P & Networking
+iroh = "1.5"
+iroh-blobs = "0.105"
+iroh-tickets = "1.0"
+mdns-sd = "0.13"
+
+# HTTP server & client (rustls avoids OpenSSL system deps)
+axum = { version = "0.8", features = ["multipart"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "socks"] }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+
+# Crypto & hashing
+blake3 = "1.8"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+subtle = "2.6"
+base64 = "0.22"
+hex = "0.4"
+
+# Storage & compression
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+walkdir = "2"
+
+# Serialization & data types
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+url = { version = "2", features = ["serde"] }
+
+# Observability & errors
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tracing-appender = "0.2"
+thiserror = "2"
+anyhow = "1"
+
+# Desktop & CLI utilities
+arboard = "3"
+directories = "5"
+clap = { version = "4", features = ["derive"] }
+
+# Dev / testing
+tempfile = "3"

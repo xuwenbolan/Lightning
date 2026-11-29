@@ -1,0 +1,21 @@
+[package]
+name = "lightning-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+chacha20poly1305.workspace = true
+argon2.workspace = true
+rand.workspace = true
+subtle.workspace = true
+base64.workspace = true
+hex.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

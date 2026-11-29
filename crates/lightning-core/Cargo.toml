@@ -1,0 +1,34 @@
+[package]
+name = "lightning-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lightning-proto.workspace = true
+lightning-crypto.workspace = true
+lightning-storage.workspace = true
+lightning-net.workspace = true
+lightning-bridge.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+arboard.workspace = true
+directories.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+zip.workspace = true
+walkdir.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

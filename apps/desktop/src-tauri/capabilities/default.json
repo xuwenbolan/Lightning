@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capabilities for Lightning desktop windows",
+  "windows": ["main", "quick-popup", "quick-send"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:event:default",
+    "dialog:default",
+    "notification:default",
+    "global-shortcut:default",
+    "autostart:default",
+    "updater:default"
+  ]
+}

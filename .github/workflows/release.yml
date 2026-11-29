@@ -1,0 +1,121 @@
+name: Release Desktop (Win11 x64 & macOS ARM64 + Homebrew Tap)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            # Tauri v2 produces NSIS `.exe` + `.exe.sig` natively (not v1 `.nsis.zip.sig`)
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            # Apple Silicon only: `.dmg` + `.app.tar.gz` + `.app.tar.gz.sig`
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target, apps/desktop/src-tauri -> target"
+
+      - name: Import Fixed macOS Code Signing Certificate (10-Year Self-Signed or Developer ID)
+        if: matrix.platform == 'macos-latest' && secrets.MACOS_CERT_P12 != ''
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH=$RUNNER_TEMP/lightning-signing.keychain-db
+          KEYCHAIN_PASS=$(openssl rand -hex 16)
+          CERT_PATH=$RUNNER_TEMP/lightning-cert.p12
+          echo "$MACOS_CERT_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm install
+
+      - name: Build & Publish Tauri v2 Bundle + Ed25519 Updater Artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Fixed Ed25519 updater signing key (MUST also be backed up offline encrypted!)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Fixed macOS signing identity (keeps macOS Local Network permissions across rebuilds)
+          APPLE_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          # Optional Apple Notarization credentials if using a paid Developer ID certificate
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: "Lightning ${{ github.ref_name }}"
+          releaseBody: |
+            Cross-ecosystem P2P & OpenList transfer release.
+            - Windows 11 (`x86_64`): NSIS `.exe` + `.exe.sig`
+            - macOS Apple Silicon (`aarch64`): `.dmg` + `.app.tar.gz` + `.sig`
+            - In-app updates verified via fixed Ed25519 signature (`latest.json`).
+          releaseDraft: false
+          prerelease: false
+          args: --target ${{ matrix.target }}
+
+  update-homebrew-tap:
+    name: Update Self-Hosted Homebrew Tap Cask (macOS ARM64)
+    needs: publish-tauri
+    if: secrets.HOMEBREW_TAP_TOKEN != '' && secrets.HOMEBREW_TAP_REPO != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute ARM64 DMG SHA256 and update Tap Cask
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ secrets.HOMEBREW_TAP_REPO }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          DMG_URL=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name | endswith("aarch64.dmg")) | .url' | head -n 1)
+          if [ -z "$DMG_URL" ]; then
+            echo "No aarch64.dmg asset found for $TAG; skipping Homebrew Tap update."
+            exit 0
+          fi
+          curl -fsSL "$DMG_URL" -o lightning-arm64.dmg
+          SHA256=$(sha256sum lightning-arm64.dmg | awk '{print $1}')
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Casks
+          sed \
+            -e "s/__VERSION__/${VERSION}/g" \
+            -e "s/__SHA256__/${SHA256}/g" \
+            packaging/homebrew/Casks/lightning.rb > tap/Casks/lightning.rb
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/lightning.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(cask): bump lightning to ${VERSION}"
+            git push
+          fi

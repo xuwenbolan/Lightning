@@ -1,4 +1,24 @@
-Lightning.log
+# Rust
+/target/
+**/target/
+Cargo.lock.bak
+
+# Node / Frontend / Tauri
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+
+# Local data & logs
+*.log
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
 .idea/
-*.exe
-out/

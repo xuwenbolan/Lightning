@@ -1,0 +1,66 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Native Windows 11 Mica / macOS Vibrancy friendly translucent palette */
+    --background: 210 20% 98%;
+    --foreground: 222 47% 11%;
+    --card: 0 0% 100%;
+    --card-foreground: 222 47% 11%;
+    --primary: 217 91% 52%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 214 32% 91%;
+    --secondary-foreground: 222 47% 11%;
+    --muted: 210 25% 93%;
+    --muted-foreground: 215 16% 42%;
+    --accent: 214 32% 91%;
+    --accent-foreground: 222 47% 11%;
+    --destructive: 0 84% 58%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 214 24% 86%;
+    --input: 214 24% 86%;
+    --ring: 217 91% 52%;
+    --radius: 0.75rem;
+  }
+
+  .dark {
+    --background: 222 28% 9%;
+    --foreground: 210 40% 96%;
+    --card: 222 24% 13%;
+    --card-foreground: 210 40% 96%;
+    --primary: 213 94% 60%;
+    --primary-foreground: 222 47% 11%;
+    --secondary: 217 22% 19%;
+    --secondary-foreground: 210 40% 96%;
+    --muted: 217 22% 17%;
+    --muted-foreground: 215 20% 65%;
+    --accent: 217 24% 21%;
+    --accent-foreground: 210 40% 96%;
+    --destructive: 0 72% 52%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 217 19% 22%;
+    --input: 217 19% 22%;
+    --ring: 213 94% 60%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  body {
+    font-family: "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    color: hsl(var(--foreground));
+  }
+}
+
+.native-shell {
+  background: color-mix(in srgb, hsl(var(--background)) 82%, transparent);
+  backdrop-filter: blur(22px) saturate(140%);
+}
+
+.native-card {
+  background: color-mix(in srgb, hsl(var(--card)) 84%, transparent);
+  backdrop-filter: blur(12px);
+}

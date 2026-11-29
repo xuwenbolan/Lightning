@@ -1,0 +1,78 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Lightning",
+  "version": "0.1.0",
+  "identifier": "dev.lightning.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Lightning",
+        "width": 1020,
+        "height": 680,
+        "minWidth": 820,
+        "minHeight": 560,
+        "center": true,
+        "transparent": true,
+        "visible": true
+      },
+      {
+        "label": "quick-popup",
+        "title": "Lightning Quick",
+        "url": "/?view=quick-popup",
+        "width": 360,
+        "height": 480,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
+      },
+      {
+        "label": "quick-send",
+        "title": "Lightning Quick Send",
+        "url": "/?view=quick-send",
+        "width": 440,
+        "height": 440,
+        "resizable": false,
+        "center": true,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis", "dmg", "app"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "active": true,
+      "pubkey": "REPLACE_WITH_TAURI_ED25519_PUBLIC_KEY",
+      "endpoints": [
+        "https://github.com/xuwenbolan/Lightning/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}
