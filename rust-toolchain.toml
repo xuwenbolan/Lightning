@@ -6,6 +6,6 @@
 # apps/desktop/src-tauri/Cargo.toml to the same minor (packaging/scripts/check_versions.py
 # enforces it), then fix what the new clippy reports.
 [toolchain]
-channel = "1.96.0"
+channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
