@@ -78,7 +78,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 # Crypto & hashing
 blake3 = "1.8"
 chacha20poly1305 = "0.10"
-argon2 = "0.5"
+argon2 = "0.6"
 rand = "0.8"
 subtle = "2.6"
 # Free disk space: checked before files are taken without asking and before archives are
