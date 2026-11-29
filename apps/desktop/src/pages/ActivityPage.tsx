@@ -1,20 +1,41 @@
 import { useState } from "react";
-import { Copy, Trash2, Radio, Cloud, ArrowDownLeft, ArrowUpRight } from "lucide-react";
-import { Badge, Button, Card } from "@/components/ui/primitives";
 import {
-  api,
-  type ChannelKind,
-  type ShareRecord,
-  type TransferProgressEvent,
-} from "@/lib/tauri";
+  ArrowDownLeft,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Cloud,
+  Copy,
+  History,
+  Link2,
+  Radio,
+  XCircle,
+} from "lucide-react";
+import {
+  EmptyState,
+  Group,
+  IconButton,
+  IconTile,
+  Progress,
+  PushButton,
+  Row,
+  Segmented,
+  Toolbar,
+} from "@/components/ui/primitives";
+import { api, type ShareRecord, type TransferProgressEvent } from "@/lib/tauri";
 import { dictionaries, type Dictionary, type SupportedLocale } from "@/lib/i18n";
+import { channelLabel, fileIcon, relativeTime } from "@/lib/present";
 import { formatBytes } from "@/lib/utils";
 
-type ShareStatus = ShareRecord["status"];
-type TransferState = TransferProgressEvent["state"];
+const RUNNING: TransferProgressEvent["state"][] = [
+  "queued",
+  "connecting",
+  "transferring",
+  "paused",
+];
 
-function shareStatusLabel(t: Dictionary, status: ShareStatus): string {
-  const map: Record<ShareStatus, string> = {
+function shareStatusLabel(t: Dictionary, status: ShareRecord["status"]): string {
+  const map: Record<ShareRecord["status"], string> = {
     active: t.statusActive,
     completed: t.statusCompleted,
     expired: t.statusExpired,
@@ -24,8 +45,8 @@ function shareStatusLabel(t: Dictionary, status: ShareStatus): string {
   return map[status];
 }
 
-function transferStateLabel(t: Dictionary, state: TransferState): string {
-  const map: Record<TransferState, string> = {
+function transferStateLabel(t: Dictionary, state: TransferProgressEvent["state"]): string {
+  const map: Record<TransferProgressEvent["state"], string> = {
     queued: t.stateQueued,
     connecting: t.stateConnecting,
     transferring: t.stateTransferring,
@@ -35,32 +56,6 @@ function transferStateLabel(t: Dictionary, state: TransferState): string {
     cancelled: t.stateCancelled,
   };
   return map[state];
-}
-
-function ChannelBadge({
-  t,
-  channel,
-  rtt,
-}: {
-  t: Dictionary;
-  channel: ChannelKind;
-  rtt?: number | null;
-}) {
-  const map: Record<ChannelKind, { label: string; variant: "success" | "default" | "warning" | "secondary" }> = {
-    lan_direct: { label: t.channelLan, variant: "success" },
-    p2p_direct: { label: t.channelDirect, variant: "default" },
-    relay: { label: t.channelRelay, variant: "warning" },
-    open_list: { label: t.channelOpenList, variant: "secondary" },
-    lan_bridge: { label: t.channelIos, variant: "success" },
-    unknown: { label: t.channelAuto, variant: "secondary" },
-  };
-  const info = map[channel];
-  return (
-    <Badge variant={info.variant}>
-      {info.label}
-      {rtt != null ? ` · ${rtt}ms` : ""}
-    </Badge>
-  );
 }
 
 export function ActivityPage({
@@ -75,108 +70,237 @@ export function ActivityPage({
   onRefresh: () => void;
 }) {
   const t = dictionaries[locale];
-  const [tab, setTab] = useState<"shares" | "transfers">("shares");
+  const [tab, setTab] = useState<"transfers" | "shares">("transfers");
+  const [scrolled, setScrolled] = useState(false);
 
-  async function handleRevoke(id: string) {
-    await api.revokeShare(id);
-    onRefresh();
-  }
+  const running = transfers.filter((tr) => RUNNING.includes(tr.state));
+  const finished = transfers.filter((tr) => !RUNNING.includes(tr.state));
+  const activeShares = shares.filter((s) => s.status === "active");
+  const endedShares = shares.filter((s) => s.status !== "active");
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold">{t.navActivity}</h2>
-        <div className="flex gap-1.5 rounded-lg bg-muted p-1">
-          <Button
-            size="sm"
-            variant={tab === "shares" ? "default" : "ghost"}
-            onClick={() => setTab("shares")}
-          >
-            {t.tabShares} ({shares.filter((s) => s.status === "active").length})
-          </Button>
-          <Button
-            size="sm"
-            variant={tab === "transfers" ? "default" : "ghost"}
-            onClick={() => setTab("transfers")}
-          >
-            {t.tabTransfers} ({transfers.length})
-          </Button>
+    <div className="lt-page">
+      <Toolbar title={t.navActivity} scrolled={scrolled}>
+        <Segmented
+          value={tab}
+          onChange={setTab}
+          options={[
+            {
+              value: "transfers",
+              label: running.length ? `${t.tabTransfers} · ${running.length}` : t.tabTransfers,
+            },
+            {
+              value: "shares",
+              label: activeShares.length ? `${t.tabShares} · ${activeShares.length}` : t.tabShares,
+            },
+          ]}
+        />
+      </Toolbar>
+
+      <div className="lt-scroll" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}>
+        <div className="lt-column">
+          {tab === "transfers" ? (
+            transfers.length === 0 ? (
+              <EmptyState
+                icon={History}
+                title={t.emptyTransfers}
+                description={t.emptyTransfersDesc}
+              />
+            ) : (
+              <>
+                {running.length > 0 && (
+                  <>
+                    <div className="lt-caption">{t.activityRunning}</div>
+                    <Group>
+                      {running.map((tr) => (
+                        <RunningRow key={tr.task_id} t={t} tr={tr} />
+                      ))}
+                    </Group>
+                  </>
+                )}
+                {finished.length > 0 && (
+                  <>
+                    <div className="lt-caption">{t.activityRecent}</div>
+                    <Group>
+                      {finished.map((tr) => (
+                        <FinishedRow key={tr.task_id} t={t} locale={locale} tr={tr} />
+                      ))}
+                    </Group>
+                  </>
+                )}
+              </>
+            )
+          ) : shares.length === 0 ? (
+            <EmptyState icon={Link2} title={t.emptySharesTitle} description={t.emptyShares} />
+          ) : (
+            <>
+              {activeShares.length > 0 && (
+                <>
+                  <div className="lt-caption">{t.activitySharing}</div>
+                  <Group>
+                    {activeShares.map((s) => (
+                      <ShareRow key={s.id} t={t} locale={locale} share={s} onRefresh={onRefresh} />
+                    ))}
+                  </Group>
+                </>
+              )}
+              {endedShares.length > 0 && (
+                <>
+                  <div className="lt-caption">{t.activityEnded}</div>
+                  <Group>
+                    {endedShares.map((s) => (
+                      <ShareRow key={s.id} t={t} locale={locale} share={s} onRefresh={onRefresh} />
+                    ))}
+                  </Group>
+                </>
+              )}
+            </>
+          )}
         </div>
       </div>
-
-      {tab === "shares" ? (
-        shares.length === 0 ? (
-          <Card className="py-10 text-center text-sm text-muted-foreground">{t.emptyShares}</Card>
-        ) : (
-          <div className="space-y-2.5">
-            {shares.map((s) => (
-              <Card key={s.id} className="flex items-center justify-between gap-4">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2">
-                    {s.mode === "open_list_archive" ? (
-                      <Cloud className="h-4 w-4 text-primary shrink-0" />
-                    ) : (
-                      <Radio className="h-4 w-4 text-emerald-500 shrink-0" />
-                    )}
-                    <span className="truncate font-medium text-sm">{s.name}</span>
-                    <Badge variant={s.status === "active" ? "success" : "secondary"}>
-                      {shareStatusLabel(t, s.status)}
-                    </Badge>
-                  </div>
-                  <div className="text-xs text-muted-foreground">
-                    {formatBytes(s.total_bytes)} · {t.shareItems.replace("{n}", String(s.file_count))} ·{" "}
-                    {s.policy.max_downloads
-                      ? t.shareDownloadsOf
-                          .replace("{n}", String(s.downloads))
-                          .replace("{max}", String(s.policy.max_downloads))
-                      : t.shareDownloads.replace("{n}", String(s.downloads))}
-                  </div>
-                </div>
-                <div className="flex shrink-0 gap-1.5">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => navigator.clipboard.writeText(s.share_uri)}
-                  >
-                    <Copy className="h-3.5 w-3.5" /> {t.copyLink}
-                  </Button>
-                  {s.status === "active" && (
-                    <Button size="sm" variant="destructive" onClick={() => handleRevoke(s.id)}>
-                      <Trash2 className="h-3.5 w-3.5" /> {t.stopShare}
-                    </Button>
-                  )}
-                </div>
-              </Card>
-            ))}
-          </div>
-        )
-      ) : transfers.length === 0 ? (
-        <Card className="py-10 text-center text-sm text-muted-foreground">{t.emptyTransfers}</Card>
-      ) : (
-        <div className="space-y-2.5">
-          {transfers.map((tr) => (
-            <Card key={tr.task_id} className="flex items-center justify-between gap-4">
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-center gap-2">
-                  {tr.direction === "send" ? (
-                    <ArrowUpRight className="h-4 w-4 text-primary" />
-                  ) : (
-                    <ArrowDownLeft className="h-4 w-4 text-emerald-500" />
-                  )}
-                  <span className="truncate font-medium text-sm">{tr.name}</span>
-                  <ChannelBadge t={t} channel={tr.channel} rtt={tr.rtt_ms} />
-                </div>
-                <div className="text-xs text-muted-foreground">
-                  {formatBytes(tr.bytes_done)} / {formatBytes(tr.total_bytes)}
-                </div>
-              </div>
-              <Badge variant={tr.state === "completed" ? "success" : "secondary"}>
-                {transferStateLabel(t, tr.state)}
-              </Badge>
-            </Card>
-          ))}
-        </div>
-      )}
     </div>
+  );
+}
+
+function RunningRow({ t, tr }: { t: Dictionary; tr: TransferProgressEvent }) {
+  const fraction = tr.total_bytes > 0 ? tr.bytes_done / tr.total_bytes : undefined;
+  const meta = [
+    tr.total_bytes > 0
+      ? `${formatBytes(tr.bytes_done)} / ${formatBytes(tr.total_bytes)}`
+      : transferStateLabel(t, tr.state),
+    tr.speed_bps > 0 ? `${formatBytes(tr.speed_bps)}/s` : null,
+    tr.channel !== "unknown" ? channelLabel(t, tr.channel) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <Row
+      leading={<IconTile icon={fileIcon(tr.name)} />}
+      label={tr.name}
+      description={
+        <span className="flex flex-col gap-1.5" style={{ paddingTop: 3 }}>
+          <Progress value={tr.state === "transferring" ? fraction : undefined} label={tr.name} />
+          <span>{meta}</span>
+        </span>
+      }
+    />
+  );
+}
+
+function FinishedRow({
+  t,
+  locale,
+  tr,
+}: {
+  t: Dictionary;
+  locale: SupportedLocale;
+  tr: TransferProgressEvent;
+}) {
+  const ok = tr.state === "completed";
+  const Direction = tr.direction === "send" ? ArrowUpRight : ArrowDownLeft;
+  const meta = [
+    tr.total_bytes > 0 ? formatBytes(tr.total_bytes) : null,
+    tr.channel !== "unknown" ? channelLabel(t, tr.channel) : null,
+    relativeTime(locale, tr.updated_at),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <Row
+      leading={<IconTile icon={fileIcon(tr.name)} />}
+      label={
+        <span className="inline-flex max-w-full items-center gap-1.5">
+          <span className="lt-truncate">{tr.name}</span>
+          <Direction
+            className="h-3.5 w-3.5 shrink-0"
+            style={{ color: "var(--label-3)" }}
+            aria-label={tr.direction === "send" ? t.directionSent : t.directionReceived}
+          />
+        </span>
+      }
+      description={ok ? meta : (tr.error ?? transferStateLabel(t, tr.state))}
+    >
+      {ok ? (
+        <CheckCircle2
+          className="h-4 w-4"
+          style={{ color: "var(--ok)" }}
+          aria-label={t.stateCompleted}
+        />
+      ) : (
+        <XCircle
+          className="h-4 w-4"
+          style={{ color: "var(--danger)" }}
+          aria-label={transferStateLabel(t, tr.state)}
+        />
+      )}
+    </Row>
+  );
+}
+
+function ShareRow({
+  t,
+  locale,
+  share,
+  onRefresh,
+}: {
+  t: Dictionary;
+  locale: SupportedLocale;
+  share: ShareRecord;
+  onRefresh: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const active = share.status === "active";
+  const viaOpenList = share.mode === "open_list_archive";
+  const downloads = share.policy.max_downloads
+    ? t.shareDownloadsOf
+        .replace("{n}", String(share.downloads))
+        .replace("{max}", String(share.policy.max_downloads))
+    : t.shareDownloads.replace("{n}", String(share.downloads));
+  const meta = active
+    ? [
+        viaOpenList ? t.methodOpenList : t.methodDirect,
+        formatBytes(share.total_bytes),
+        !viaOpenList ? downloads : null,
+        share.policy.expires_at
+          ? t.shareExpiresRel.replace("{t}", relativeTime(locale, share.policy.expires_at))
+          : t.limitsSummaryNever,
+      ]
+    : [
+        shareStatusLabel(t, share.status),
+        formatBytes(share.total_bytes),
+        relativeTime(locale, share.created_at),
+      ];
+
+  return (
+    <Row
+      leading={<IconTile icon={viaOpenList ? Cloud : Radio} />}
+      label={<span style={active ? undefined : { color: "var(--label-2)" }}>{share.name}</span>}
+      description={meta.filter(Boolean).join(" · ")}
+    >
+      {active && (
+        <>
+          <IconButton
+            aria-label={t.copyLink}
+            title={copied ? t.copied : t.copyLink}
+            onClick={async () => {
+              await navigator.clipboard.writeText(share.share_uri);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1400);
+            }}
+          >
+            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          </IconButton>
+          <PushButton
+            className="lt-btn-danger"
+            onClick={async () => {
+              await api.revokeShare(share.id);
+              onRefresh();
+            }}
+          >
+            {t.stopShare}
+          </PushButton>
+        </>
+      )}
+    </Row>
   );
 }

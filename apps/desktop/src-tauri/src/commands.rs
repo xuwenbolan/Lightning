@@ -3,14 +3,15 @@ use crate::win_context_menu;
 use chrono::{Duration, Utc};
 use lightning_core::{AppConfig, HotkeyConfig, LightningService, PairingInfo};
 use lightning_proto::{
-    ArchiveEncryption, ClipboardItem, ShareMode, SharePolicy, ShareRecord, TransferProgressEvent,
-    TrustedDevice,
+    ArchiveEncryption, ClipboardItem, DevicePresence, ShareMode, SharePolicy, ShareRecord,
+    TransferProgressEvent, TrustedDevice,
 };
 use lightning_storage::OpenListConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use uuid::Uuid;
 
@@ -46,6 +47,8 @@ pub struct OnboardingPayload {
     pub locale: String,
     pub shortcuts: HotkeyConfig,
     pub telemetry_enabled: bool,
+    #[serde(default)]
+    pub autostart: bool,
 }
 
 #[tauri::command]
@@ -70,6 +73,8 @@ pub fn update_config(
 ) -> Result<(), String> {
     let shortcuts = config.shortcuts.clone();
     let locale = config.locale.clone();
+    // Login item first: if it cannot be changed, the setting is not saved either.
+    apply_autostart(&app, config.autostart)?;
     state
         .service
         .update_config(config)
@@ -91,6 +96,8 @@ pub fn complete_onboarding(
     cfg.shortcuts = payload.shortcuts.clone();
     cfg.telemetry.enabled = payload.telemetry_enabled;
     cfg.onboarding_completed = true;
+    // A login item that cannot be registered should not block finishing setup.
+    cfg.autostart = apply_autostart(&app, payload.autostart).is_ok() && payload.autostart;
     state
         .service
         .update_config(cfg.clone())
@@ -98,6 +105,20 @@ pub fn complete_onboarding(
     let _ = register_hotkeys(&app, &payload.shortcuts);
     crate::apply_native_locale(&app, &cfg.locale);
     Ok(cfg)
+}
+
+/// Register or remove the login item (macOS LaunchAgent, Windows Run key) to match the setting.
+pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let launcher = app.autolaunch();
+    if launcher.is_enabled().unwrap_or(false) == enabled {
+        return Ok(());
+    }
+    let result = if enabled {
+        launcher.enable()
+    } else {
+        launcher.disable()
+    };
+    result.map_err(|e| e.to_string())
 }
 
 pub fn register_hotkeys(app: &AppHandle, hotkeys: &HotkeyConfig) -> Result<(), String> {
@@ -210,14 +231,15 @@ pub fn list_clipboard(state: State<'_, DesktopState>) -> Result<Vec<ClipboardIte
 }
 
 #[tauri::command]
-pub fn push_local_clipboard(
+pub async fn push_local_clipboard(
     state: State<'_, DesktopState>,
     text: String,
 ) -> Result<Option<ClipboardItem>, String> {
     let _ = lightning_core::write_system_clipboard_text(&text);
     state
         .service
-        .record_local_clipboard_text(text)
+        .share_local_clipboard_text(text)
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -261,6 +283,62 @@ pub fn list_devices(state: State<'_, DesktopState>) -> Result<Vec<TrustedDevice>
 #[tauri::command]
 pub fn remove_device(state: State<'_, DesktopState>, id: Uuid) -> Result<bool, String> {
     state.service.remove_device(id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_device_code(state: State<'_, DesktopState>) -> Result<String, String> {
+    state.service.device_code().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pair_desktop(
+    state: State<'_, DesktopState>,
+    code: String,
+) -> Result<TrustedDevice, String> {
+    let device = state
+        .service
+        .pair_desktop(&code)
+        .map_err(|e| e.to_string())?;
+    state.service.refresh_presence().await;
+    Ok(device)
+}
+
+#[tauri::command]
+pub fn set_device_options(
+    state: State<'_, DesktopState>,
+    id: Uuid,
+    auto_accept_files: bool,
+    sync_clipboard: bool,
+) -> Result<bool, String> {
+    state
+        .service
+        .set_device_options(id, auto_accept_files, sync_clipboard)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn send_to_device(
+    state: State<'_, DesktopState>,
+    device_id: Uuid,
+    paths: Vec<String>,
+) -> Result<ShareRecord, String> {
+    state
+        .service
+        .send_to_device(device_id, paths.into_iter().map(PathBuf::from).collect())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_device_presence(state: State<'_, DesktopState>) -> Vec<DevicePresence> {
+    state.service.device_presence()
+}
+
+#[tauri::command]
+pub async fn refresh_device_presence(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<DevicePresence>, String> {
+    Ok(state.service.refresh_presence().await)
 }
 
 #[tauri::command]

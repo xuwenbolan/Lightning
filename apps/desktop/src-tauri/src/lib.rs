@@ -11,8 +11,12 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, RunEvent, WindowEvent,
 };
+use tauri_plugin_autostart::ManagerExt;
 use tracing::{info, warn};
 use updater::{silent_check_and_download, PendingUpdateState};
+
+/// Passed by the login item so a launch at login starts in the background.
+const AUTOSTART_ARG: &str = "--autostart";
 
 /// Tray menu items kept around so their labels can follow language changes.
 struct TrayMenuItems {
@@ -63,12 +67,16 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec![AUTOSTART_ARG]),
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // Forward Explorer right-click file paths to the running resident tray instance.
-            let paths: Vec<String> = argv.into_iter().skip(1).collect();
+            let paths: Vec<String> = argv
+                .into_iter()
+                .skip(1)
+                .filter(|a| a != AUTOSTART_ARG)
+                .collect();
             if !paths.is_empty() {
                 let _ = app.emit("lightning://quick-send-paths", &paths);
                 if let Some(win) = app.get_webview_window("quick-send") {
@@ -98,6 +106,23 @@ pub fn run() {
 
             // Register global shortcuts configured during Onboarding / Settings.
             let _ = register_hotkeys(&handle, &cfg.shortcuts);
+
+            // The login item can be removed in System Settings / Task Manager, so the OS is the
+            // source of truth at startup. Launched at login: stay in the menu bar / tray.
+            if let Ok(enabled) = handle.autolaunch().is_enabled() {
+                if enabled != cfg.autostart {
+                    let mut synced = cfg.clone();
+                    synced.autostart = enabled;
+                    if let Err(err) = service.update_config(synced) {
+                        warn!(%err, "could not record the login item state");
+                    }
+                }
+            }
+            if std::env::args().any(|a| a == AUTOSTART_ARG) && cfg.onboarding_completed {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
 
             // Bridge Rust core events to the React frontend.
             let mut rx = service.subscribe();
@@ -230,6 +255,12 @@ pub fn run() {
             commands::pair_ios_device,
             commands::list_devices,
             commands::remove_device,
+            commands::get_device_code,
+            commands::pair_desktop,
+            commands::set_device_options,
+            commands::send_to_device,
+            commands::list_device_presence,
+            commands::refresh_device_presence,
             commands::test_openlist,
             commands::export_diagnostics,
             commands::register_win11_context_menu,

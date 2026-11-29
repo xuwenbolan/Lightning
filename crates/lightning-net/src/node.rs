@@ -1,4 +1,4 @@
-use crate::control::{send_control_request, ControlDelegate, LightningControlProtocol};
+use crate::control::{ping_peer, send_control_request, ControlDelegate, LightningControlProtocol};
 use iroh::{
     address_lookup::MemoryLookup,
     endpoint::{presets, Connection},
@@ -548,6 +548,28 @@ impl P2pNode {
             .map_err(NetError::Other)
     }
 
+    /// Send a control message to a peer known only by its NodeID (resolved via address lookup).
+    pub async fn send_control_to_node(
+        &self,
+        node_id: &str,
+        msg: &ControlMessage,
+    ) -> Result<ControlMessage, NetError> {
+        self.send_control(addr_for_node(node_id)?, msg).await
+    }
+
+    /// Check that a peer is reachable and how: LAN, direct over the internet, or via relay.
+    pub async fn ping_node(
+        &self,
+        node_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(ChannelKind, Option<u32>), NetError> {
+        let target = addr_for_node(node_id)?;
+        tokio::time::timeout(timeout, ping_peer(self.router.endpoint(), target))
+            .await
+            .map_err(|_| NetError::Iroh("ping timed out".into()))?
+            .map_err(NetError::Other)
+    }
+
     /// Gracefully close the iroh endpoint and all protocol handlers. The iroh-blobs handler
     /// also shuts down the blob store, so the next start sees a clean shutdown.
     /// Idempotent: calling it again after shutdown is a no-op.
@@ -563,6 +585,21 @@ impl P2pNode {
         self._auth_task.abort();
         res
     }
+}
+
+fn addr_for_node(node_id: &str) -> Result<EndpointAddr, NetError> {
+    let id: iroh::EndpointId = node_id
+        .parse()
+        .map_err(|e| NetError::InvalidTicket(format!("invalid node id: {e}")))?;
+    Ok(EndpointAddr::from(id))
+}
+
+/// The NodeID a blob ticket would make us download from.
+pub fn blob_ticket_node_id(blob_ticket_str: &str) -> Result<String, NetError> {
+    let ticket: BlobTicket = blob_ticket_str
+        .parse()
+        .map_err(|e| NetError::InvalidTicket(format!("{e}")))?;
+    Ok(ticket.addr().id.to_string())
 }
 
 /// Inspect active `iroh` QUIC paths to classify LAN Direct vs Public P2P Direct vs Relay.

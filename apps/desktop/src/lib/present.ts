@@ -1,0 +1,96 @@
+// How raw core data is put into words and icons. One place, so every page says the same thing.
+import {
+  File,
+  FileArchive,
+  FileAudio,
+  FileCode,
+  FileImage,
+  FileText,
+  FileVideo,
+  Folder,
+  Laptop,
+  Monitor,
+  Smartphone,
+  type LucideIcon,
+} from "lucide-react";
+import type { ChannelKind, DevicePresence, TrustedDevice } from "@/lib/tauri";
+import type { Dictionary, SupportedLocale } from "@/lib/i18n";
+
+export function channelLabel(t: Dictionary, channel: ChannelKind): string {
+  const map: Record<ChannelKind, string> = {
+    lan_direct: t.channelLan,
+    p2p_direct: t.channelDirect,
+    relay: t.channelRelay,
+    open_list: t.channelOpenList,
+    lan_bridge: t.channelShortcuts,
+    unknown: t.channelAuto,
+  };
+  return map[channel];
+}
+
+export function platformIcon(platform: TrustedDevice["platform"]): LucideIcon {
+  if (platform === "ios") return Smartphone;
+  if (platform === "mac_os") return Laptop;
+  return Monitor;
+}
+
+export function platformLabel(t: Dictionary, platform: TrustedDevice["platform"]): string {
+  const map: Record<TrustedDevice["platform"], string> = {
+    windows: t.platformWindows,
+    mac_os: t.platformMac,
+    ios: t.platformIos,
+    linux: t.platformLinux,
+    unknown: t.platformUnknown,
+  };
+  return map[platform] ?? t.platformUnknown;
+}
+
+/** iPhones reach us through Shortcuts over the LAN bridge; they cannot be pushed to. */
+export const canPushTo = (device: TrustedDevice) => !!device.iroh_node_id;
+
+export type DeviceStatus = { tone: "ok" | "off"; text: string };
+
+export function deviceStatus(
+  t: Dictionary,
+  locale: SupportedLocale,
+  device: TrustedDevice,
+  presence: DevicePresence | undefined,
+): DeviceStatus {
+  if (presence?.online) {
+    return { tone: "ok", text: channelLabel(t, presence.channel) };
+  }
+  if (!presence) return { tone: "off", text: t.deviceChecking };
+  return {
+    tone: "off",
+    text: device.last_seen_at
+      ? t.deviceLastSeen.replace("{t}", relativeTime(locale, device.last_seen_at))
+      : t.deviceOffline,
+  };
+}
+
+/** "just now", "5 min ago", "yesterday", or a short date. */
+export function relativeTime(locale: SupportedLocale, iso: string): string {
+  const then = new Date(iso).getTime();
+  const seconds = Math.round((then - Date.now()) / 1000);
+  const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto", style: "short" });
+  const abs = Math.abs(seconds);
+  if (abs < 45) return rtf.format(0, "second");
+  if (abs < 3600) return rtf.format(Math.round(seconds / 60), "minute");
+  if (abs < 86400) return rtf.format(Math.round(seconds / 3600), "hour");
+  if (abs < 86400 * 7) return rtf.format(Math.round(seconds / 86400), "day");
+  return new Date(iso).toLocaleDateString(locale, { month: "short", day: "numeric" });
+}
+
+const EXT_ICONS: [RegExp, LucideIcon][] = [
+  [/\.(png|jpe?g|gif|heic|webp|svg|bmp|tiff?|fig|psd|sketch)$/i, FileImage],
+  [/\.(mp4|mov|mkv|avi|webm|m4v)$/i, FileVideo],
+  [/\.(mp3|m4a|wav|flac|aac|ogg)$/i, FileAudio],
+  [/\.(zip|rar|7z|tar|gz|tgz|xz|dmg|iso)$/i, FileArchive],
+  [/\.(txt|md|pdf|docx?|pages|rtf|xlsx?|csv|pptx?|key)$/i, FileText],
+  [/\.(rs|ts|tsx|js|py|go|json|toml|ya?ml|sh|c|cpp|h|swift|kt)$/i, FileCode],
+];
+
+export function fileIcon(name: string, folder = false): LucideIcon {
+  if (folder) return Folder;
+  return EXT_ICONS.find(([re]) => re.test(name))?.[1] ?? File;
+}

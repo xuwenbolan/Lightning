@@ -1,9 +1,10 @@
+use crate::node::classify_connection;
 use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
     Endpoint, EndpointAddr,
 };
-use lightning_proto::{ClipboardItem, ControlMessage, CONTROL_ALPN};
+use lightning_proto::{ChannelKind, ClipboardItem, ControlMessage, CONTROL_ALPN};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,6 +27,20 @@ pub trait ControlDelegate: Send + Sync + std::fmt::Debug {
         remote_node_id: String,
         item: ClipboardItem,
     ) -> BoxFuture<'a, bool>;
+
+    /// A peer offers a share for us to fetch. Rejected unless the application says otherwise.
+    fn on_share_offer<'a>(
+        &'a self,
+        _remote_node_id: String,
+        _ticket_uri: String,
+    ) -> BoxFuture<'a, ControlMessage> {
+        Box::pin(async {
+            ControlMessage::OfferResponse {
+                accepted: false,
+                reason: Some("offers are not accepted here".into()),
+            }
+        })
+    }
 }
 
 /// Default permissive/no-op control delegate for standalone CLI / testing.
@@ -92,10 +107,19 @@ impl ProtocolHandler for LightningControlProtocol {
             ControlMessage::ClipboardPush(item) => {
                 let item_id = item.id;
                 let ok = self.delegate.on_clipboard_push(remote_id, item).await;
-                if !ok {
+                if ok {
+                    ControlMessage::ClipboardAck { item_id }
+                } else {
                     warn!("rejected clipboard push from untrusted or disabled peer");
+                    ControlMessage::AuthorizeResponse {
+                        allowed: false,
+                        reason: Some("clipboard sync refused".into()),
+                        remaining_downloads: None,
+                    }
                 }
-                ControlMessage::ClipboardAck { item_id }
+            }
+            ControlMessage::OfferShare { ticket_uri } => {
+                self.delegate.on_share_offer(remote_id, ticket_uri).await
             }
             ControlMessage::Ping { ts_ms } => ControlMessage::Pong { ts_ms },
             other => {
@@ -134,4 +158,28 @@ pub async fn send_control_request(
     let reply: ControlMessage = serde_json::from_slice(&reply_raw)?;
     conn.close(0u32.into(), b"done");
     Ok(reply)
+}
+
+/// Round-trip a `Ping` to a peer and report which path the connection took (LAN / direct / relay).
+pub async fn ping_peer(
+    endpoint: &Endpoint,
+    target: EndpointAddr,
+) -> anyhow::Result<(ChannelKind, Option<u32>)> {
+    let conn = endpoint.connect(target, CONTROL_ALPN).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+    send.write_all(&serde_json::to_vec(&ControlMessage::Ping { ts_ms })?)
+        .await?;
+    send.finish()?;
+    let reply_raw = recv.read_to_end(MAX_CONTROL_MSG_BYTES).await?;
+    let reply: ControlMessage = serde_json::from_slice(&reply_raw)?;
+    let classified = classify_connection(&conn);
+    conn.close(0u32.into(), b"done");
+    match reply {
+        ControlMessage::Pong { ts_ms: echoed } if echoed == ts_ms => Ok(classified),
+        other => anyhow::bail!("unexpected ping reply: {other:?}"),
+    }
 }

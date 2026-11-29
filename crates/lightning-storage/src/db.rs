@@ -331,6 +331,11 @@ impl StateDb {
                 item.created_at.to_rfc3339(),
             ],
         )?;
+        // Copying the same content again moves it to the top instead of piling up duplicates.
+        conn.execute(
+            "DELETE FROM clipboard_history WHERE content_hash = ?1 AND id != ?2 AND pinned = 0",
+            params![item.content_hash, item.id.to_string()],
+        )?;
         // Prune oldest unpinned entries beyond cap.
         conn.execute(
             r#"
@@ -342,6 +347,19 @@ impl StateDb {
             params![max_unpinned as i64],
         )?;
         Ok(())
+    }
+
+    /// Hash of the most recently added clipboard entry (pinned or not), if any.
+    pub fn latest_clipboard_hash(&self) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let hash = conn
+            .query_row(
+                "SELECT content_hash FROM clipboard_history ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(hash)
     }
 
     pub fn list_clipboard(&self, limit: usize) -> Result<Vec<ClipboardItem>, StorageError> {

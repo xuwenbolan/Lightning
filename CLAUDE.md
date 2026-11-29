@@ -60,6 +60,10 @@ lightning-cli / apps/desktop/src-tauri   基于 LightningService 的薄前端
 
 有两个信任圈：信任设备（免确认接收、剪贴板同步，通过 `set_trusted_nodes`/`add_trusted_node` 注册）和外部访客分享（严格按单个分享的策略限制）。
 
+信任设备之间的直接发送（`LightningService::send_to_device`）：发送方建分享后发 `ControlMessage::OfferShare`，接收方 `CoreControlDelegate::on_share_offer` 只在对方是信任设备、开启了自动接收、且 ticket 指向发送方自己时才接受，随后仍走上面的授权 + 租约流程下载。桌面设备通过设备代码（`DeviceCode`，`lightning://device/v1/…`）互相添加，信任是双向各自添加的。在线状态由后台定时 ping（`refresh_presence`）得出，以 `AppEvent::DevicePresence` 推给前端。
+
+剪贴板同步：`LightningService::start` 会额外启动 `spawn_clipboard_watcher`（轮询系统剪贴板，`start_with_options` 不启动，测试不会碰真实剪贴板）。新的本地复制经 `share_local_clipboard_text` 记入历史，并以 `ClipboardPush` 发给开启了 `sync_clipboard` 的信任桌面。接收方在 `on_clipboard_push` 中同时检查设备级开关和全局的 `clipboard.enabled`/`sync_with_trusted_devices`。回环由 `ClipboardEchoGuard` 和"与最新一条哈希相同则跳过"共同防止。目前只同步文本（≤ 1 MiB）。
+
 ### 投递模式
 `ShareMode`：`p2p_instant`、`p2p_seeding`（iroh-blobs），以及 `open_list_archive`（上传到 WebDAV，分 `e2ee` 流式加密和 `plain_direct` 直链两种）。`LightningService::receive_ticket` 根据解码出的 `LightningTicket` 变体分派处理。
 

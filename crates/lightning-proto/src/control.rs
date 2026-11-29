@@ -67,6 +67,16 @@ pub enum ControlMessage {
     ClipboardAck {
         item_id: Uuid,
     },
+    /// A trusted device pushes a share to us: "here is a ticket, fetch it". The receiver only acts
+    /// on it if the sender is a trusted device with auto-accept on, and the ticket points back at
+    /// the sender itself; the download still goes through `AuthorizeShare` + data-layer lease.
+    OfferShare {
+        ticket_uri: String,
+    },
+    OfferResponse {
+        accepted: bool,
+        reason: Option<String>,
+    },
     Ping {
         ts_ms: u64,
     },

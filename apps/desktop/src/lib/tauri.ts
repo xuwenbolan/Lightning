@@ -4,7 +4,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type ShareMode = "p2p_instant" | "p2p_seeding" | "open_list_archive";
 export type ArchiveEncryption = "e2ee" | "plain_direct";
 export type ShareStatus = "active" | "completed" | "expired" | "revoked" | "failed";
-export type ChannelKind = "lan_direct" | "p2p_direct" | "relay" | "open_list" | "lan_bridge" | "unknown";
+export type ChannelKind =
+  "lan_direct" | "p2p_direct" | "relay" | "open_list" | "lan_bridge" | "unknown";
 
 export interface HotkeyConfig {
   clipboard_popup: string;
@@ -121,16 +122,42 @@ export interface ClipboardItem {
   created_at: string;
 }
 
+export type DevicePlatform = "windows" | "mac_os" | "ios" | "linux" | "unknown";
+
 export interface TrustedDevice {
   id: string;
   name: string;
-  platform: "windows" | "mac_os" | "ios" | "linux" | "unknown";
+  platform: DevicePlatform;
   iroh_node_id: string | null;
   auto_accept_files: boolean;
   sync_clipboard: boolean;
   last_seen_at: string | null;
   created_at: string;
 }
+
+/** Live reachability of a trusted device (mirrors `lightning_proto::DevicePresence`). */
+export interface DevicePresence {
+  device_id: string;
+  online: boolean;
+  channel: ChannelKind;
+  rtt_ms: number | null;
+  checked_at: string;
+}
+
+/** Mirrors `lightning_core::AppEvent` (serde tag = "event"). */
+export type AppEvent =
+  | ({ event: "transfer_progress" } & TransferProgressEvent)
+  | ({ event: "share_updated" } & ShareRecord)
+  | ({ event: "clipboard_received" } & ClipboardItem)
+  | {
+      event: "channel_advice";
+      task_id: string;
+      channel: ChannelKind;
+      rtt_ms: number | null;
+      suggest_openlist: boolean;
+    }
+  | { event: "update_ready"; version: string }
+  | { event: "device_presence"; devices: DevicePresence[] };
 
 export interface PairingInfo {
   device: TrustedDevice;
@@ -142,8 +169,7 @@ export interface PairingInfo {
   local_host_hint: string;
 }
 
-export const isTauri = () =>
-  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 const mockState: AppBootstrapState = {
   node_id: "demo-node-ed25519-preview",
@@ -214,10 +240,12 @@ export const api = {
     locale: string;
     shortcuts: HotkeyConfig;
     telemetry_enabled: boolean;
+    autostart: boolean;
   }): Promise<AppConfig> {
     if (!isTauri()) {
       mockState.config = {
         ...mockState.config,
+        autostart: payload.autostart,
         device_name: payload.device_name,
         locale: payload.locale,
         shortcuts: payload.shortcuts,
@@ -240,7 +268,11 @@ export const api = {
     return invoke<ShareRecord>("create_share", { req });
   },
   async receiveTicket(ticket: string, password?: string, dest_dir?: string): Promise<string[]> {
-    return invoke<string[]>("receive_ticket", { ticket, password: password || null, destDir: dest_dir || null });
+    return invoke<string[]>("receive_ticket", {
+      ticket,
+      password: password || null,
+      destDir: dest_dir || null,
+    });
   },
   async revokeShare(share_id: string): Promise<boolean> {
     return invoke<boolean>("revoke_share", { shareId: share_id });
@@ -276,6 +308,31 @@ export const api = {
   async removeDevice(id: string): Promise<boolean> {
     return invoke<boolean>("remove_device", { id });
   },
+  async getDeviceCode(): Promise<string> {
+    if (!isTauri()) return "lightning://device/v1/preview";
+    return invoke<string>("get_device_code");
+  },
+  async pairDesktop(code: string): Promise<TrustedDevice> {
+    return invoke<TrustedDevice>("pair_desktop", { code });
+  },
+  async setDeviceOptions(
+    id: string,
+    autoAcceptFiles: boolean,
+    syncClipboard: boolean,
+  ): Promise<boolean> {
+    return invoke<boolean>("set_device_options", { id, autoAcceptFiles, syncClipboard });
+  },
+  async sendToDevice(deviceId: string, paths: string[]): Promise<ShareRecord> {
+    return invoke<ShareRecord>("send_to_device", { deviceId, paths });
+  },
+  async listDevicePresence(): Promise<DevicePresence[]> {
+    if (!isTauri()) return [];
+    return invoke<DevicePresence[]>("list_device_presence");
+  },
+  async refreshDevicePresence(): Promise<DevicePresence[]> {
+    if (!isTauri()) return [];
+    return invoke<DevicePresence[]>("refresh_device_presence");
+  },
   async testOpenList(config: OpenListConfig): Promise<void> {
     return invoke("test_openlist", { config });
   },
@@ -291,9 +348,9 @@ export const api = {
   async applyPendingUpdate(force: boolean): Promise<boolean> {
     return invoke<boolean>("apply_pending_update", { force });
   },
-  async onCoreEvent(cb: (payload: unknown) => void): Promise<UnlistenFn> {
+  async onCoreEvent(cb: (payload: AppEvent) => void): Promise<UnlistenFn> {
     if (!isTauri()) return () => {};
-    return listen("lightning://event", (e) => cb(e.payload));
+    return listen<AppEvent>("lightning://event", (e) => cb(e.payload));
   },
   async onQuickSendPaths(cb: (paths: string[]) => void): Promise<UnlistenFn> {
     if (!isTauri()) return () => {};

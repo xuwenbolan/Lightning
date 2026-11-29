@@ -1,6 +1,6 @@
-import React from "react";
+import React, { useState } from "react";
 import { ChevronDown, ChevronsUpDown } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, comboFromEvent, displayCombo } from "@/lib/utils";
 
 export function Button({
   className,
@@ -29,7 +29,7 @@ export function Button({
         "inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-all disabled:pointer-events-none disabled:opacity-50",
         variants[variant],
         sizes[size],
-        className
+        className,
       )}
       {...props}
     />
@@ -50,7 +50,7 @@ export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInp
     <input
       className={cn(
         "flex h-9 w-full rounded-lg border border-input bg-background/70 px-3 py-1 text-sm shadow-sm transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        className
+        className,
       )}
       {...props}
     />
@@ -76,7 +76,7 @@ export function Badge({
       className={cn(
         "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
         styles[variant],
-        className
+        className,
       )}
       {...props}
     />
@@ -101,13 +101,13 @@ export function Switch({
       onClick={() => onCheckedChange(!checked)}
       className={cn(
         "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
-        checked ? "bg-primary" : "bg-muted-foreground/30"
+        checked ? "bg-primary" : "bg-muted-foreground/30",
       )}
     >
       <span
         className={cn(
           "pointer-events-none block h-4 w-4 rounded-full bg-white shadow transition-transform",
-          checked ? "translate-x-4" : "translate-x-0"
+          checked ? "translate-x-4" : "translate-x-0",
         )}
       />
     </button>
@@ -188,10 +188,12 @@ export function Toggle({
   checked,
   onChange,
   label,
+  disabled,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label: string;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -199,9 +201,55 @@ export function Toggle({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      disabled={disabled}
       className="lt-switch"
       onClick={() => onChange(!checked)}
     />
+  );
+}
+
+/** Global shortcut field: click it, then press the new combination. Esc cancels. */
+export function ShortcutRecorder({
+  value,
+  onChange,
+  label,
+  prompt,
+}: {
+  value: string;
+  onChange: (combo: string) => void;
+  label: string;
+  /** Shown while waiting for the key press. */
+  prompt: string;
+}) {
+  const [recording, setRecording] = useState(false);
+  return (
+    <button
+      type="button"
+      className="lt-recorder"
+      aria-label={label}
+      data-recording={recording || undefined}
+      onClick={() => setRecording(true)}
+      onBlur={() => setRecording(false)}
+      onKeyDown={(e) => {
+        if (!recording) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setRecording(false);
+          return;
+        }
+        if (e.key === "Tab") return;
+        e.preventDefault();
+        e.stopPropagation();
+        const combo = comboFromEvent(e);
+        if (combo) {
+          onChange(combo);
+          setRecording(false);
+        }
+      }}
+    >
+      {recording ? prompt : displayCombo(value)}
+    </button>
   );
 }
 
@@ -247,7 +295,7 @@ export function PushButton({
         "lt-btn",
         variant === "primary" && "lt-btn-primary",
         size === "lg" && "lt-btn-lg",
-        className
+        className,
       )}
       {...props}
     />
@@ -271,5 +319,132 @@ export function Select({ children, ...props }: React.SelectHTMLAttributes<HTMLSe
       <ChevronsUpDown className="lt-mac" />
       <ChevronDown className="lt-win" />
     </span>
+  );
+}
+
+/* ---- Page scaffolding shared by every section ---- */
+
+/** Title bar of a page, left-aligned on every page. Doubles as the window drag region on macOS. */
+export function Toolbar({
+  title,
+  scrolled,
+  children,
+}: {
+  title: React.ReactNode;
+  scrolled?: boolean;
+  children?: React.ReactNode;
+}) {
+  return (
+    <header className="lt-toolbar" data-scrolled={scrolled} data-tauri-drag-region>
+      <div className="lt-toolbar-wide" data-tauri-drag-region>
+        <h2 className="lt-title" data-tauri-drag-region>
+          {title}
+        </h2>
+        {children}
+      </div>
+    </header>
+  );
+}
+
+export function SectionHead({
+  title,
+  trailing,
+}: {
+  title: React.ReactNode;
+  trailing?: React.ReactNode;
+}) {
+  return (
+    <div className="lt-section-head">
+      <h3>{title}</h3>
+      {trailing && <span className="lt-secondary">{trailing}</span>}
+    </div>
+  );
+}
+
+export function StatusDot({ tone }: { tone: "ok" | "off" | "warn" | "danger" }) {
+  return <span aria-hidden className="lt-dot" data-tone={tone} />;
+}
+
+export function IconTile({
+  icon: Icon,
+  size,
+}: {
+  icon: React.ComponentType<{ strokeWidth?: number }>;
+  size?: "lg";
+}) {
+  return (
+    <span className="lt-icon-tile" data-size={size}>
+      <Icon strokeWidth={1.6} />
+    </span>
+  );
+}
+
+/** Linear progress. `value` in 0…1; omit it while the size is still unknown. */
+export function Progress({ value, label }: { value?: number; label: string }) {
+  const known = value !== undefined && Number.isFinite(value);
+  return (
+    <div
+      className="lt-progress"
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={known ? Math.round(value * 100) : undefined}
+      data-indeterminate={!known || undefined}
+    >
+      <span style={known ? { width: `${Math.max(2, value * 100)}%` } : undefined} />
+    </div>
+  );
+}
+
+export function EmptyState({
+  icon: Icon,
+  title,
+  description,
+  children,
+}: {
+  icon: React.ComponentType<{ strokeWidth?: number }>;
+  title: React.ReactNode;
+  description?: React.ReactNode;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div className="lt-empty">
+      <Icon strokeWidth={1.5} />
+      <div className="lt-empty-title">{title}</div>
+      {description && <div className="lt-secondary">{description}</div>}
+      {children}
+    </div>
+  );
+}
+
+export const SearchField = React.forwardRef<
+  HTMLInputElement,
+  React.InputHTMLAttributes<HTMLInputElement> & { icon: React.ReactNode }
+>(function SearchField({ icon, className, ...props }, ref) {
+  return (
+    <label className={cn("lt-search", className)}>
+      {icon}
+      <input ref={ref} type="search" spellCheck={false} autoComplete="off" {...props} />
+    </label>
+  );
+});
+
+/** A Raycast-style action: label plus its shortcut, clickable too. */
+export function Action({
+  label,
+  keys,
+  tone,
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+  label: React.ReactNode;
+  keys?: string;
+  tone?: "danger";
+}) {
+  return (
+    <button type="button" className="lt-action" data-tone={tone} {...props}>
+      {label}
+      {keys && <span className="lt-kbd">{keys}</span>}
+    </button>
   );
 }

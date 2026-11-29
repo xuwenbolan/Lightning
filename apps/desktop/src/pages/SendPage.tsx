@@ -1,49 +1,76 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { ArrowUpFromLine, Check, File, Folder, X } from "lucide-react";
+import {
+  ArrowUpFromLine,
+  Check,
+  ChevronRight,
+  Clock,
+  KeyRound,
+  Loader2,
+  Lock,
+  Plus,
+  Repeat,
+  ShieldCheck,
+  Unlock,
+  X,
+} from "lucide-react";
 import {
   Field,
   Group,
   IconButton,
   PushButton,
-  RadioDot,
   Row,
   Section,
+  SectionHead,
   Segmented,
   Select,
+  StatusDot,
   Toggle,
+  Toolbar,
 } from "@/components/ui/primitives";
 import {
   api,
   isTauri,
   type ArchiveEncryption,
+  type DevicePresence,
   type ShareMode,
   type ShareRecord,
+  type TrustedDevice,
 } from "@/lib/tauri";
-import { dictionaries, type SupportedLocale } from "@/lib/i18n";
-import { formatBytes } from "@/lib/utils";
+import { dictionaries, type Dictionary, type SupportedLocale } from "@/lib/i18n";
+import { canPushTo, deviceStatus, fileIcon, platformIcon } from "@/lib/present";
+import { formatBytes, isMod, shortcut } from "@/lib/utils";
 
 interface PickedItem {
   path: string;
   folder: boolean;
 }
 
-const LINK_SCHEME = "lightning://";
+/** Share links only; device codes (`lightning://device/…`) belong to the Devices page. */
+const LINK_SCHEME = "lightning://v2/";
 
 const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 const parentDir = (path: string) => path.replace(/[\\/][^\\/]*[\\/]?$/, "");
 // Dropped paths carry no type information; a name without an extension is most likely a folder.
 const looksLikeFolder = (path: string) => !/\.[^\\/.]+$/.test(baseName(path));
 
+type DeviceSend = { kind: "sending" } | { kind: "sent" } | { kind: "error"; text: string };
+
 export function SendPage({
   locale,
   downloadDir,
+  devices,
+  presence,
   onShareCreated,
+  onAddDevice,
 }: {
   locale: SupportedLocale;
   downloadDir: string;
-  onShareCreated: (share: ShareRecord) => void;
+  devices: TrustedDevice[];
+  presence: Record<string, DevicePresence>;
+  onShareCreated: () => void;
+  onAddDevice: () => void;
 }) {
   const t = dictionaries[locale];
   const [tab, setTab] = useState<"send" | "receive">("send");
@@ -51,14 +78,21 @@ export function SendPage({
 
   const [items, setItems] = useState<PickedItem[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [deviceSends, setDeviceSends] = useState<Record<string, DeviceSend>>({});
+
   const [mode, setMode] = useState<ShareMode>("p2p_seeding");
   const [encryption, setEncryption] = useState<ArchiveEncryption>("e2ee");
   const [password, setPassword] = useState("");
   const [ttlHours, setTtlHours] = useState("24");
   const [maxDownloads, setMaxDownloads] = useState("");
   const [burnAfterRead, setBurnAfterRead] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [created, setCreated] = useState<{ share: ShareRecord; autoCopied: boolean } | null>(null);
+  const [created, setCreated] = useState<{
+    share: ShareRecord;
+    autoCopied: boolean;
+    hasPassword: boolean;
+  } | null>(null);
   const [justCopied, setJustCopied] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
 
@@ -119,13 +153,40 @@ export function SendPage({
     return () => window.removeEventListener("paste", onPaste);
   }, []);
 
-  async function pick(folder: boolean) {
-    if (!isTauri()) return;
+  async function pickPaths(folder: boolean): Promise<PickedItem[]> {
+    if (!isTauri()) return [];
     const selected = await open({ multiple: !folder, directory: folder });
-    if (!selected) return;
+    if (!selected) return [];
     const list = Array.isArray(selected) ? selected : [selected];
-    addItems(list.map((path) => ({ path, folder })));
+    return list.map((path) => ({ path, folder }));
   }
+
+  async function pick(folder: boolean) {
+    addItems(await pickPaths(folder));
+  }
+
+  // Keyboard-first: ⌘O / ⇧⌘O add files or a folder, ⌘↩ runs the default action, Esc dismisses
+  // the "share ready" banner. A ref keeps the listener stable while reading the latest handlers.
+  const keyActions = useRef({ pick, handleCreate, handleReceive, tab, created });
+  keyActions.current = { pick, handleCreate, handleReceive, tab, created };
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const a = keyActions.current;
+      if (isMod(e) && !e.altKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        setTab("send");
+        a.pick(e.shiftKey);
+      } else if (isMod(e) && e.key === "Enter") {
+        e.preventDefault();
+        if (a.tab === "send") a.handleCreate();
+        else a.handleReceive();
+      } else if (e.key === "Escape" && a.created) {
+        setCreated(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   async function copyLink(uri: string): Promise<boolean> {
     try {
@@ -133,6 +194,35 @@ export function SendPage({
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /** AirDrop-style: one click sends to a trusted device. With nothing chosen yet, pick first. */
+  async function sendTo(device: TrustedDevice) {
+    if (deviceSends[device.id]?.kind === "sending") return;
+    let paths = items.map((i) => i.path);
+    if (paths.length === 0) {
+      paths = (await pickPaths(false)).map((i) => i.path);
+      if (paths.length === 0) return;
+    }
+    setSendError(null);
+    setDeviceSends((s) => ({ ...s, [device.id]: { kind: "sending" } }));
+    try {
+      await api.sendToDevice(device.id, paths);
+      setDeviceSends((s) => ({ ...s, [device.id]: { kind: "sent" } }));
+      setItems([]);
+      onShareCreated();
+      setTimeout(
+        () =>
+          setDeviceSends((s) => {
+            const { [device.id]: _done, ...rest } = s;
+            return rest;
+          }),
+        2500,
+      );
+    } catch (e) {
+      setDeviceSends((s) => ({ ...s, [device.id]: { kind: "error", text: String(e) } }));
+      setSendError(String(e));
     }
   }
 
@@ -152,9 +242,9 @@ export function SendPage({
       });
       // The link is the whole point of creating a share, so put it on the clipboard right away.
       const autoCopied = await copyLink(share.share_uri);
-      setCreated({ share, autoCopied });
+      setCreated({ share, autoCopied, hasPassword: !viaOpenList && !!password.trim() });
       setJustCopied(false);
-      onShareCreated(share);
+      onShareCreated();
       setItems([]);
     } catch (e) {
       setSendError(String(e));
@@ -183,6 +273,34 @@ export function SendPage({
     if (e.key === "Enter" && !e.nativeEvent.isComposing) action();
   };
 
+  const expiryLabel: Record<string, string> = {
+    "1": t.expiry1h,
+    "24": t.expiry24h,
+    "168": t.expiry7d,
+    "720": t.expiry30d,
+  };
+  // One-line answer to "who can open this, and for how long?" shown while the options are folded.
+  const limitsSummary = [
+    !viaOpenList && (password.trim() ? t.limitsSummaryPassword : t.limitsSummaryNoPassword),
+    ttlHours ? t.limitsSummaryExpiry.replace("{t}", expiryLabel[ttlHours]) : t.limitsSummaryNever,
+    !viaOpenList &&
+      (burnAfterRead
+        ? t.limitBurn
+        : maxDownloads
+          ? t.limitsSummaryDownloads.replace("{n}", maxDownloads)
+          : t.limitsSummaryUnlimited),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  // Devices that can take a push right now come first; iPhones and offline devices after.
+  const sortedDevices = [...devices].sort(
+    (a, b) =>
+      Number(!!presence[b.id]?.online && canPushTo(b)) -
+        Number(!!presence[a.id]?.online && canPushTo(a)) || a.name.localeCompare(b.name),
+  );
+  const onlineCount = devices.filter((d) => presence[d.id]?.online).length;
+
   const status =
     tab === "send"
       ? sendError
@@ -194,22 +312,17 @@ export function SendPage({
       : { error: recvResult?.ok === false, text: recvResult?.text ?? "" };
 
   return (
-    <>
-      <header className="lt-toolbar" data-scrolled={scrolled} data-tauri-drag-region>
-        <div className="lt-column" data-tauri-drag-region>
-          <h2 className="lt-title" data-tauri-drag-region>
-            {t.transferTitle}
-          </h2>
-          <Segmented
-            value={tab}
-            onChange={setTab}
-            options={[
-              { value: "send", label: t.tabSend },
-              { value: "receive", label: t.tabReceive },
-            ]}
-          />
-        </div>
-      </header>
+    <div className="lt-page">
+      <Toolbar title={t.transferTitle} scrolled={scrolled}>
+        <Segmented
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "send", label: t.tabSend },
+            { value: "receive", label: t.tabReceive },
+          ]}
+        />
+      </Toolbar>
 
       <div className="lt-scroll" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}>
         <div className="lt-column">
@@ -217,40 +330,84 @@ export function SendPage({
             <>
               {created && (
                 <Section>
-                  <Group>
-                    <Row
-                      leading={
-                        <span
-                          className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-white"
-                          style={{ background: "var(--ok)" }}
-                        >
-                          <Check className="h-2.5 w-2.5" strokeWidth={3.5} />
-                        </span>
-                      }
-                      label={created.autoCopied ? t.shareReadyCopied : t.shareReady}
-                      description={`${created.share.name} · ${formatBytes(created.share.total_bytes)}`}
-                    >
-                      <PushButton
-                        onClick={async () => {
-                          if (!(await copyLink(created.share.share_uri))) return;
-                          setJustCopied(true);
-                          setTimeout(() => setJustCopied(false), 1600);
-                        }}
+                  <div className="lt-appear">
+                    <Group>
+                      <Row
+                        leading={
+                          <span className="lt-ok-badge">
+                            <Check className="h-3 w-3" strokeWidth={3} />
+                          </span>
+                        }
+                        label={created.autoCopied ? t.shareReadyCopied : t.shareReady}
+                        description={`${created.share.name} · ${formatBytes(created.share.total_bytes)}`}
                       >
-                        {justCopied ? t.copied : t.copyLink}
-                      </PushButton>
-                      <IconButton aria-label={t.removeItem} onClick={() => setCreated(null)}>
-                        <X className="h-3.5 w-3.5" />
-                      </IconButton>
-                    </Row>
-                    <div className="lt-row">
-                      <span className="lt-mono lt-secondary lt-truncate lt-selectable">
-                        {created.share.share_uri}
-                      </span>
-                    </div>
-                  </Group>
+                        <IconButton
+                          aria-label={t.removeItem}
+                          title="Esc"
+                          onClick={() => setCreated(null)}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </IconButton>
+                      </Row>
+                      <div
+                        className="lt-row"
+                        style={{ flexDirection: "column", alignItems: "stretch" }}
+                      >
+                        <div className="lt-link-field">
+                          <span className="lt-mono lt-secondary lt-truncate lt-selectable flex-1">
+                            {created.share.share_uri}
+                          </span>
+                          <PushButton
+                            onClick={async () => {
+                              if (!(await copyLink(created.share.share_uri))) return;
+                              setJustCopied(true);
+                              setTimeout(() => setJustCopied(false), 1600);
+                            }}
+                          >
+                            {justCopied ? t.copied : t.copyLink}
+                          </PushButton>
+                        </div>
+                        <ShareFacts
+                          share={created.share}
+                          hasPassword={created.hasPassword}
+                          t={t}
+                          locale={locale}
+                        />
+                      </div>
+                    </Group>
+                  </div>
                 </Section>
               )}
+
+              <Section>
+                <SectionHead
+                  title={t.myDevices}
+                  trailing={
+                    devices.length > 0
+                      ? t.devicesOnlineCount.replace("{n}", String(onlineCount))
+                      : undefined
+                  }
+                />
+                <div className="lt-tiles">
+                  {sortedDevices.map((device) => (
+                    <DeviceTile
+                      key={device.id}
+                      t={t}
+                      locale={locale}
+                      device={device}
+                      presence={presence[device.id]}
+                      send={deviceSends[device.id]}
+                      armed={items.length > 0}
+                      onSend={() => sendTo(device)}
+                    />
+                  ))}
+                  <button type="button" className="lt-tile lt-tile-add" onClick={onAddDevice}>
+                    <Plus />
+                    <span className="lt-tile-name">{t.addDevice}</span>
+                    <span className="lt-tile-status">{t.addDeviceHint}</span>
+                  </button>
+                </div>
+              </Section>
 
               <Section>
                 {items.length === 0 ? (
@@ -259,15 +416,19 @@ export function SendPage({
                     <div className="lt-drop-title">{t.dropTitle}</div>
                     <div className="lt-secondary lt-small">{t.dropSubtitle}</div>
                     <div className="lt-drop-actions">
-                      <PushButton onClick={() => pick(false)}>{t.pickFiles}</PushButton>
-                      <PushButton onClick={() => pick(true)}>{t.pickFolder}</PushButton>
+                      <PushButton title={shortcut("O")} onClick={() => pick(false)}>
+                        {t.pickFiles}
+                      </PushButton>
+                      <PushButton title={shortcut("O", { shift: true })} onClick={() => pick(true)}>
+                        {t.pickFolder}
+                      </PushButton>
                     </div>
                   </div>
                 ) : (
                   <Group active={dragging}>
                     <div className="lt-filelist">
                       {items.map((item) => {
-                        const Icon = item.folder ? Folder : File;
+                        const Icon = fileIcon(item.path, item.folder);
                         return (
                           <Row
                             key={item.path}
@@ -296,97 +457,146 @@ export function SendPage({
                         );
                       })}
                     </div>
-                    <div className="lt-row">
-                      <PushButton onClick={() => pick(false)}>{t.addFiles}</PushButton>
-                      <PushButton onClick={() => pick(true)}>{t.addFolder}</PushButton>
+                    <div className="lt-row" style={{ gap: 2, paddingLeft: 6 }}>
+                      <button
+                        type="button"
+                        className="lt-link"
+                        title={shortcut("O")}
+                        onClick={() => pick(false)}
+                      >
+                        <Plus strokeWidth={2} />
+                        {t.addFilesShort}
+                        <span className="lt-kbd">{shortcut("O")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="lt-link"
+                        title={shortcut("O", { shift: true })}
+                        onClick={() => pick(true)}
+                      >
+                        <Plus strokeWidth={2} />
+                        {t.addFolderShort}
+                        <span className="lt-kbd">{shortcut("O", { shift: true })}</span>
+                      </button>
                     </div>
                   </Group>
                 )}
               </Section>
 
-              <Section title={t.methodTitle}>
-                <Group>
-                  <Row
-                    role="radio"
-                    aria-checked={!viaOpenList}
-                    onClick={() => setMode("p2p_seeding")}
-                    leading={<RadioDot checked={!viaOpenList} />}
-                    label={t.methodDirect}
-                    description={t.methodDirectDesc}
-                  />
-                  <Row
-                    role="radio"
-                    aria-checked={viaOpenList}
-                    onClick={() => setMode("open_list_archive")}
-                    leading={<RadioDot checked={viaOpenList} />}
-                    label={t.methodOpenList}
-                    description={t.methodOpenListDesc}
-                  />
-                  {viaOpenList && (
-                    <Row indent label={t.encryptUpload} description={t.encryptUploadDesc}>
-                      <Toggle
-                        label={t.encryptUpload}
-                        checked={encryption === "e2ee"}
-                        onChange={(on) => setEncryption(on ? "e2ee" : "plain_direct")}
-                      />
-                    </Row>
-                  )}
-                </Group>
-              </Section>
+              <Section>
+                <SectionHead title={t.linkTitle} trailing={t.linkSubtitle} />
+                <Segmented
+                  value={viaOpenList ? "open_list_archive" : "p2p_seeding"}
+                  onChange={(v) => setMode(v as ShareMode)}
+                  options={[
+                    { value: "p2p_seeding", label: t.methodDirect },
+                    { value: "open_list_archive", label: t.methodOpenList },
+                  ]}
+                />
+                <p className="lt-note" style={{ paddingTop: 6 }}>
+                  {viaOpenList ? t.methodOpenListDesc : t.methodDirectDesc}
+                </p>
 
-              <Section title={t.limitsTitle} note={viaOpenList ? t.limitsOpenListNote : undefined}>
-                <Group>
-                  {!viaOpenList && (
-                    <Row label={t.limitPassword}>
-                      <Field
-                        type="password"
-                        style={{ width: 180 }}
-                        placeholder={t.limitPasswordPlaceholder}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                      />
-                    </Row>
-                  )}
-                  <Row label={t.limitExpiry}>
-                    <Select
-                      aria-label={t.limitExpiry}
-                      value={ttlHours}
-                      onChange={(e) => setTtlHours(e.target.value)}
-                    >
-                      <option value="1">{t.expiry1h}</option>
-                      <option value="24">{t.expiry24h}</option>
-                      <option value="168">{t.expiry7d}</option>
-                      <option value="720">{t.expiry30d}</option>
-                      <option value="">{t.expiryNever}</option>
-                    </Select>
-                  </Row>
-                  {!viaOpenList && (
-                    <>
-                      <Row label={t.limitDownloads}>
-                        <Field
-                          type="number"
-                          min={1}
-                          style={{ width: 96 }}
-                          placeholder={t.limitDownloadsPlaceholder}
-                          value={burnAfterRead ? "1" : maxDownloads}
-                          disabled={burnAfterRead}
-                          onChange={(e) => setMaxDownloads(e.target.value)}
-                        />
+                <div className="lt-inline-bar">
+                  <span className="lt-facts">
+                    {viaOpenList && encryption === "plain_direct" ? (
+                      <span className="lt-fact">
+                        <Unlock strokeWidth={2} />
+                        {t.factPlain}
+                      </span>
+                    ) : (
+                      <span className="lt-fact" data-tone="tint">
+                        <ShieldCheck strokeWidth={2} />
+                        {t.factEncrypted}
+                      </span>
+                    )}
+                    {!optionsOpen && <span className="lt-fact">{limitsSummary}</span>}
+                  </span>
+                  <button
+                    type="button"
+                    className="lt-link"
+                    aria-expanded={optionsOpen}
+                    onClick={() => setOptionsOpen((o) => !o)}
+                  >
+                    {t.shareOptions}
+                    <ChevronRight className="lt-chevron" strokeWidth={2.25} />
+                  </button>
+                </div>
+
+                {optionsOpen && (
+                  <div className="lt-appear" style={{ paddingTop: 10 }}>
+                    <Group>
+                      {viaOpenList && (
+                        <Row label={t.encryptUpload} description={t.encryptUploadDesc}>
+                          <Toggle
+                            label={t.encryptUpload}
+                            checked={encryption === "e2ee"}
+                            onChange={(on) => setEncryption(on ? "e2ee" : "plain_direct")}
+                          />
+                        </Row>
+                      )}
+                      {!viaOpenList && (
+                        <Row label={t.limitPassword}>
+                          <Field
+                            type="password"
+                            style={{ width: 180 }}
+                            placeholder={t.limitPasswordPlaceholder}
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                          />
+                        </Row>
+                      )}
+                      <Row label={t.limitExpiry}>
+                        <Select
+                          aria-label={t.limitExpiry}
+                          value={ttlHours}
+                          onChange={(e) => setTtlHours(e.target.value)}
+                        >
+                          <option value="1">{t.expiry1h}</option>
+                          <option value="24">{t.expiry24h}</option>
+                          <option value="168">{t.expiry7d}</option>
+                          <option value="720">{t.expiry30d}</option>
+                          <option value="">{t.expiryNever}</option>
+                        </Select>
                       </Row>
-                      <Row label={t.limitBurn} description={t.limitBurnDesc}>
-                        <Toggle
-                          label={t.limitBurn}
-                          checked={burnAfterRead}
-                          onChange={setBurnAfterRead}
-                        />
-                      </Row>
-                    </>
-                  )}
-                </Group>
+                      {!viaOpenList && (
+                        <>
+                          <Row label={t.limitDownloads}>
+                            <Field
+                              type="number"
+                              min={1}
+                              style={{ width: 96 }}
+                              placeholder={t.limitDownloadsPlaceholder}
+                              value={burnAfterRead ? "1" : maxDownloads}
+                              disabled={burnAfterRead}
+                              onChange={(e) => setMaxDownloads(e.target.value)}
+                            />
+                          </Row>
+                          <Row label={t.limitBurn} description={t.limitBurnDesc}>
+                            <Toggle
+                              label={t.limitBurn}
+                              checked={burnAfterRead}
+                              onChange={setBurnAfterRead}
+                            />
+                          </Row>
+                        </>
+                      )}
+                    </Group>
+                    {viaOpenList && <p className="lt-note">{t.limitsOpenListNote}</p>}
+                  </div>
+                )}
               </Section>
             </>
           ) : (
-            <Section note={t.receiveSavedTo.replace("{dir}", downloadDir)}>
+            <Section
+              note={
+                <>
+                  {t.receiveSavedTo.replace("{dir}", downloadDir)}
+                  <br />
+                  {t.receivePasteHint.replace("{k}", shortcut("V"))}
+                </>
+              }
+            >
               <Group>
                 <Row label={t.receiveLink}>
                   <Field
@@ -426,23 +636,155 @@ export function SendPage({
             <PushButton
               variant="primary"
               size="lg"
+              title={shortcut("Enter")}
               disabled={items.length === 0 || creating}
               onClick={handleCreate}
             >
-              {creating ? t.creatingShare : t.createShare}
+              {creating ? t.creatingShare : t.createLink}
+              <span className="lt-kbd">{shortcut("Enter")}</span>
             </PushButton>
           ) : (
             <PushButton
               variant="primary"
               size="lg"
+              title={shortcut("Enter")}
               disabled={!recvTicket.trim() || receiving}
               onClick={handleReceive}
             >
               {receiving ? t.receiving : t.receiveBtn}
+              <span className="lt-kbd">{shortcut("Enter")}</span>
             </PushButton>
           )}
         </div>
       </footer>
+    </div>
+  );
+}
+
+function DeviceTile({
+  t,
+  locale,
+  device,
+  presence,
+  send,
+  armed,
+  onSend,
+}: {
+  t: Dictionary;
+  locale: SupportedLocale;
+  device: TrustedDevice;
+  presence: DevicePresence | undefined;
+  send: DeviceSend | undefined;
+  armed: boolean;
+  onSend: () => void;
+}) {
+  const Icon = platformIcon(device.platform);
+  const pushable = canPushTo(device);
+  const online = !!presence?.online;
+  const st = deviceStatus(t, locale, device, presence);
+
+  let statusLine: React.ReactNode = (
+    <>
+      <StatusDot tone={st.tone} />
+      <span className="lt-truncate">{st.text}</span>
     </>
+  );
+  if (send?.kind === "sending") {
+    statusLine = (
+      <>
+        <Loader2 className="lt-spin" />
+        {t.deviceSending}
+      </>
+    );
+  } else if (send?.kind === "sent") {
+    statusLine = (
+      <span style={{ color: "var(--ok)" }} className="inline-flex items-center gap-1">
+        <Check strokeWidth={2.5} />
+        {t.deviceSent}
+      </span>
+    );
+  } else if (send?.kind === "error") {
+    statusLine = <span className="lt-danger-text lt-truncate">{t.deviceSendFailed}</span>;
+  }
+
+  const title = !pushable
+    ? t.deviceIosReceiveHint
+    : !online
+      ? t.deviceOfflineHint
+      : t.deviceSendHint.replace("{name}", device.name);
+
+  return (
+    <button
+      type="button"
+      className="lt-tile"
+      disabled={!pushable || !online}
+      data-armed={armed && pushable && online}
+      title={send?.kind === "error" ? send.text : title}
+      onClick={onSend}
+    >
+      <Icon />
+      <span className="lt-tile-name lt-truncate">{device.name}</span>
+      <span className="lt-tile-status">{statusLine}</span>
+    </button>
+  );
+}
+
+/** The security state of a share, spelled out: transport, protection, lifetime, download budget. */
+function ShareFacts({
+  share,
+  hasPassword,
+  t,
+  locale,
+}: {
+  share: ShareRecord;
+  hasPassword: boolean;
+  t: Dictionary;
+  locale: SupportedLocale;
+}) {
+  const viaOpenList = share.mode === "open_list_archive";
+  const expires = share.policy.expires_at
+    ? new Date(share.policy.expires_at).toLocaleString(locale, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : null;
+  return (
+    <div className="lt-facts" style={{ paddingTop: 8 }}>
+      <span className="lt-fact">{viaOpenList ? t.methodOpenList : t.methodDirect}</span>
+      {viaOpenList ? (
+        share.encryption === "e2ee" ? (
+          <span className="lt-fact" data-tone="tint">
+            <Lock strokeWidth={2} />
+            {t.factEncrypted}
+          </span>
+        ) : (
+          <span className="lt-fact">
+            <Unlock strokeWidth={2} />
+            {t.factPlain}
+          </span>
+        )
+      ) : (
+        <span className="lt-fact" data-tone={hasPassword ? "tint" : undefined}>
+          <KeyRound strokeWidth={2} />
+          {hasPassword ? t.limitsSummaryPassword : t.limitsSummaryNoPassword}
+        </span>
+      )}
+      <span className="lt-fact">
+        <Clock strokeWidth={2} />
+        {expires ? t.factExpiresAt.replace("{t}", expires) : t.limitsSummaryNever}
+      </span>
+      {!viaOpenList && (
+        <span className="lt-fact">
+          <Repeat strokeWidth={2} />
+          {share.policy.burn_after_read
+            ? t.factOneTime
+            : share.policy.max_downloads
+              ? t.limitsSummaryDownloads.replace("{n}", String(share.policy.max_downloads))
+              : t.limitsSummaryUnlimited}
+        </span>
+      )}
+    </div>
   );
 }

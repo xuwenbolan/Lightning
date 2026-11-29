@@ -6,17 +6,18 @@ use async_trait::async_trait;
 use chrono::Utc;
 use lightning_bridge::{start_bridge, BridgeDelegate, BridgeHandle, BridgeStartOptions};
 use lightning_net::{
-    load_or_create_secret_key, BoxFuture, ControlDelegate, DataAccessAuthorizer, DiscoveryConfig,
-    P2pNode, SecretKey, StoreConfig,
+    blob_ticket_node_id, load_or_create_secret_key, BoxFuture, ControlDelegate,
+    DataAccessAuthorizer, DiscoveryConfig, P2pNode, SecretKey, StoreConfig,
 };
 use lightning_proto::{
-    ArchiveEncryption, ChannelKind, ClipboardItem, ClipboardKind, ControlMessage, DevicePlatform,
-    LightningTicket, ShareControlScope, ShareMode, SharePolicy, ShareRecord, ShareStatus,
-    SizeBucket, TelemetryEvent, TransferDirection, TransferProgressEvent, TransferState,
-    TrustedDevice,
+    ArchiveEncryption, ChannelKind, ClipboardItem, ClipboardKind, ControlMessage, DeviceCode,
+    DevicePlatform, DevicePresence, LightningTicket, ShareControlScope, ShareMode, SharePolicy,
+    ShareRecord, ShareStatus, SizeBucket, TelemetryEvent, TransferDirection, TransferProgressEvent,
+    TransferState, TrustedDevice,
 };
 use lightning_storage::{OpenListConfig, OpenListWebDavBackend, StateDb, StorageBackend};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -24,11 +25,50 @@ use std::sync::{
     Arc, RwLock,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+/// Await a batch of futures concurrently (borrowing is fine, unlike `tokio::spawn`).
+async fn join_all<F: std::future::Future>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut pending: Vec<_> = futs.into_iter().map(Box::pin).collect();
+    let mut out: Vec<Option<F::Output>> = (0..pending.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut done = true;
+        for (i, fut) in pending.iter_mut().enumerate() {
+            if out[i].is_none() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(v) => out[i] = Some(v),
+                    std::task::Poll::Pending => done = false,
+                }
+            }
+        }
+        if done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    out.into_iter()
+        .map(|v| v.expect("future completed"))
+        .collect()
+}
+
+/// How often the system clipboard is checked for a new copy.
+const CLIPBOARD_POLL: Duration = Duration::from_millis(700);
+const CLIPBOARD_PUSH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Larger copies stay local; they would only slow every trusted device down.
+const MAX_SYNC_TEXT_BYTES: u64 = 1024 * 1024;
+
 const GUEST_DATA_LEASE_TTL: Duration = Duration::from_secs(3600);
+/// How often trusted desktops are pinged to refresh their online state.
+const PRESENCE_INTERVAL: Duration = Duration::from_secs(30);
+const PRESENCE_PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// An iPhone has no P2P node; it counts as "recently active" this long after its last bridge call.
+const BRIDGE_RECENT: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+/// Lifetime of a share sent straight to a trusted device.
+const DEVICE_SEND_TTL: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -44,6 +84,9 @@ pub enum AppEvent {
     },
     UpdateReady {
         version: String,
+    },
+    DevicePresence {
+        devices: Vec<DevicePresence>,
     },
 }
 
@@ -66,6 +109,8 @@ struct CoreControlDelegate {
     echo_guard: Arc<ClipboardEchoGuard>,
     events: broadcast::Sender<AppEvent>,
     config: Arc<RwLock<AppConfig>>,
+    /// Accepted offers (ticket URIs) are handed to the service, which downloads them.
+    offers: mpsc::UnboundedSender<String>,
 }
 
 impl ControlDelegate for CoreControlDelegate {
@@ -174,7 +219,17 @@ impl ControlDelegate for CoreControlDelegate {
             let Ok(Some(device)) = self.db.find_device_by_node_id(&remote_node_id) else {
                 return false;
             };
-            if !device.sync_clipboard {
+            let (enabled, max_history) = {
+                let cfg = self.config.read().expect("cfg lock");
+                (
+                    cfg.clipboard.enabled && cfg.clipboard.sync_with_trusted_devices,
+                    cfg.clipboard.max_history,
+                )
+            };
+            if !enabled || !device.sync_clipboard {
+                return false;
+            }
+            if item.kind != ClipboardKind::Text || item.size_bytes > MAX_SYNC_TEXT_BYTES {
                 return false;
             }
             if !self
@@ -184,13 +239,51 @@ impl ControlDelegate for CoreControlDelegate {
                 return true; // Duplicate/echo already handled
             }
 
-            let max_history = self.config.read().expect("cfg lock").clipboard.max_history;
             if let Some(ref text) = item.text {
                 let _ = write_system_clipboard_text(text);
             }
             let _ = self.db.insert_clipboard(&item, max_history);
             let _ = self.events.send(AppEvent::ClipboardReceived(item));
             true
+        })
+    }
+
+    fn on_share_offer<'a>(
+        &'a self,
+        remote_node_id: String,
+        ticket_uri: String,
+    ) -> BoxFuture<'a, ControlMessage> {
+        Box::pin(async move {
+            let reject = |reason: &str| ControlMessage::OfferResponse {
+                accepted: false,
+                reason: Some(reason.into()),
+            };
+            // Only trusted devices may push; guests always go through a share link.
+            let Ok(Some(mut device)) = self.db.find_device_by_node_id(&remote_node_id) else {
+                return reject("not a trusted device");
+            };
+            if !device.auto_accept_files {
+                return reject("this device does not accept files automatically");
+            }
+            // The ticket must point back at the offering device: a trusted peer must not be able
+            // to make us download from (and reveal ourselves to) a third party.
+            let Ok(LightningTicket::P2p { blob_ticket, .. }) =
+                LightningTicket::decode_uri(&ticket_uri)
+            else {
+                return reject("unsupported ticket");
+            };
+            if blob_ticket_node_id(&blob_ticket).ok().as_deref() != Some(remote_node_id.as_str()) {
+                return reject("ticket does not belong to the sender");
+            }
+            device.last_seen_at = Some(Utc::now());
+            let _ = self.db.upsert_device(&device);
+            if self.offers.send(ticket_uri).is_err() {
+                return reject("receiver is shutting down");
+            }
+            ControlMessage::OfferResponse {
+                accepted: true,
+                reason: None,
+            }
         })
     }
 }
@@ -213,7 +306,11 @@ impl BridgeDelegate for CoreBridgeDelegate {
     }
 
     async fn verify_token(&self, token: &str) -> Option<TrustedDevice> {
-        self.db.find_device_by_token(token).ok().flatten()
+        let mut device = self.db.find_device_by_token(token).ok().flatten()?;
+        // Any authenticated bridge call is a sign of life from the iPhone.
+        device.last_seen_at = Some(Utc::now());
+        let _ = self.db.upsert_device(&device);
+        Some(device)
     }
 
     async fn find_device_by_id(&self, id: Uuid) -> Option<TrustedDevice> {
@@ -282,6 +379,7 @@ pub struct LightningService {
     telemetry: Arc<dyn TelemetrySink>,
     events: broadcast::Sender<AppEvent>,
     active_transfers: Arc<AtomicUsize>,
+    presence: RwLock<HashMap<Uuid, DevicePresence>>,
 }
 
 impl LightningService {
@@ -295,7 +393,73 @@ impl LightningService {
             custom_relay_url: config.network.custom_relay_url.clone(),
         };
         let store_cfg = StoreConfig::Persistent(data_dir.join("blobs"));
-        Self::start_with_options(data_dir, config, db, key, store_cfg, discovery, true).await
+        let svc =
+            Self::start_with_options(data_dir, config, db, key, store_cfg, discovery, true).await?;
+        svc.spawn_clipboard_watcher();
+        Ok(svc)
+    }
+
+    /// Watch the system clipboard: each new text copy goes into the history and, when sync is
+    /// on, to trusted desktops. Not started by `start_with_options`, so tests never touch the
+    /// real clipboard.
+    pub fn spawn_clipboard_watcher(self: &Arc<Self>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let config = self.config.clone();
+        let spawned = std::thread::Builder::new()
+            .name("clipboard-watch".into())
+            .spawn(move || {
+                let mut clipboard: Option<arboard::Clipboard> = None;
+                // Whatever is on the clipboard when watching starts is not a new copy.
+                let mut last: Option<String> = None;
+                loop {
+                    std::thread::sleep(CLIPBOARD_POLL);
+                    if tx.is_closed() {
+                        break;
+                    }
+                    if !config.read().expect("cfg lock").clipboard.enabled {
+                        last = None;
+                        continue;
+                    }
+                    if clipboard.is_none() {
+                        clipboard = arboard::Clipboard::new().ok();
+                    }
+                    let Some(cb) = clipboard.as_mut() else {
+                        continue;
+                    };
+                    let text = match cb.get_text() {
+                        Ok(text) => text,
+                        Err(arboard::Error::ContentNotAvailable) => continue,
+                        Err(_) => {
+                            clipboard = None; // reconnect next tick
+                            continue;
+                        }
+                    };
+                    let hash = lightning_crypto::blake3_hex(text.as_bytes());
+                    let is_new = last.as_ref().is_some_and(|prev| *prev != hash);
+                    let primed = last.is_some();
+                    last = Some(hash);
+                    if primed && is_new && tx.send(text).is_err() {
+                        break;
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            warn!(%err, "could not start the clipboard watcher");
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(text) = rx.recv().await {
+                let Some(s) = weak.upgrade() else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if let Err(err) = s.share_local_clipboard_text(text).await {
+                        warn!(%err, "failed to record a clipboard copy");
+                    }
+                });
+            }
+        });
     }
 
     /// Start LightningService with custom discovery/store (ideal for integration tests & offline mode).
@@ -319,12 +483,14 @@ impl LightningService {
             authorizer.set_trusted_nodes(devices.into_iter().filter_map(|d| d.iroh_node_id));
         }
 
+        let (offers_tx, mut offers_rx) = mpsc::unbounded_channel::<String>();
         let ctrl_delegate = Arc::new(CoreControlDelegate {
             db: db.clone(),
             authorizer: authorizer.clone(),
             echo_guard: echo_guard.clone(),
             events: events.clone(),
             config: config_arc.clone(),
+            offers: offers_tx,
         });
 
         let p2p = Arc::new(
@@ -396,6 +562,7 @@ impl LightningService {
             telemetry,
             events,
             active_transfers: Arc::new(AtomicUsize::new(0)),
+            presence: RwLock::new(HashMap::new()),
         });
 
         // P1: Immediately catch up on TTL expiration that elapsed while offline,
@@ -420,6 +587,34 @@ impl LightningService {
                 if let Err(err) = s.run_ttl_cleanup_once().await {
                     warn!(%err, "TTL cleanup tick encountered an error");
                 }
+            }
+        });
+
+        // Files pushed by trusted devices: download each accepted offer in the background.
+        let weak = Arc::downgrade(&svc);
+        tokio::spawn(async move {
+            while let Some(ticket_uri) = offers_rx.recv().await {
+                let Some(s) = weak.upgrade() else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if let Err(err) = s.receive_ticket(&ticket_uri, None, None).await {
+                        warn!(%err, "failed to receive files offered by a trusted device");
+                    }
+                });
+            }
+        });
+
+        // Keep trusted devices' online state fresh.
+        let weak = Arc::downgrade(&svc);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(PRESENCE_INTERVAL);
+            loop {
+                interval.tick().await;
+                let Some(s) = weak.upgrade() else {
+                    break;
+                };
+                s.refresh_presence().await;
             }
         });
 
@@ -683,7 +878,31 @@ impl LightningService {
         let started = Instant::now();
         self.active_transfers.fetch_add(1, Ordering::SeqCst);
 
-        let result = match ticket {
+        // Surface the transfer immediately, so Activity shows it while it is still running.
+        let display_name = match &ticket {
+            LightningTicket::P2p { name, .. } => name.clone(),
+            LightningTicket::OpenListE2ee { file_name, .. }
+            | LightningTicket::OpenListDirect { file_name, .. } => file_name.clone(),
+        };
+        let mut pending = TransferProgressEvent {
+            task_id,
+            direction: TransferDirection::Receive,
+            name: display_name,
+            bytes_done: 0,
+            total_bytes: 0,
+            speed_bps: 0,
+            channel: ChannelKind::Unknown,
+            rtt_ms: None,
+            state: TransferState::Connecting,
+            error: None,
+            updated_at: Utc::now(),
+        };
+        let _ = self.db.upsert_transfer(&pending);
+        let _ = self
+            .events
+            .send(AppEvent::TransferProgress(pending.clone()));
+
+        let result: anyhow::Result<Vec<PathBuf>> = match ticket {
             LightningTicket::P2p {
                 share_id,
                 blob_ticket,
@@ -799,6 +1018,13 @@ impl LightningService {
         };
 
         self.active_transfers.fetch_sub(1, Ordering::SeqCst);
+        if let Err(ref err) = result {
+            pending.state = TransferState::Failed;
+            pending.error = Some(err.to_string());
+            pending.updated_at = Utc::now();
+            let _ = self.db.upsert_transfer(&pending);
+            let _ = self.events.send(AppEvent::TransferProgress(pending));
+        }
         result
     }
 
@@ -920,6 +1146,10 @@ impl LightningService {
         text: String,
     ) -> anyhow::Result<Option<ClipboardItem>> {
         let hash = lightning_crypto::blake3_hex(text.as_bytes());
+        // Already the newest entry, e.g. typed text we put on the clipboard and then saw again.
+        if self.db.latest_clipboard_hash()?.as_deref() == Some(hash.as_str()) {
+            return Ok(None);
+        }
         let event_id = Uuid::new_v4();
         if !self.echo_guard.accept_outbound(event_id, &hash) {
             return Ok(None);
@@ -940,6 +1170,52 @@ impl LightningService {
         };
         self.db.insert_clipboard(&item, cfg.clipboard.max_history)?;
         Ok(Some(item))
+    }
+
+    /// A new local copy: add it to the history and, if sync is on, send it to trusted desktops.
+    pub async fn share_local_clipboard_text(
+        &self,
+        text: String,
+    ) -> anyhow::Result<Option<ClipboardItem>> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(item) = self.record_local_clipboard_text(text)? else {
+            return Ok(None);
+        };
+        let _ = self.events.send(AppEvent::ClipboardReceived(item.clone()));
+        if self.config().clipboard.sync_with_trusted_devices {
+            self.push_clipboard_to_devices(&item).await;
+        }
+        Ok(Some(item))
+    }
+
+    /// Send a clipboard item to every trusted desktop that has clipboard sync on.
+    /// Returns how many accepted it; unreachable devices are skipped after a short timeout.
+    pub async fn push_clipboard_to_devices(&self, item: &ClipboardItem) -> usize {
+        if item.kind != ClipboardKind::Text || item.size_bytes > MAX_SYNC_TEXT_BYTES {
+            return 0;
+        }
+        let Ok(devices) = self.db.list_devices() else {
+            return 0;
+        };
+        let msg = ControlMessage::ClipboardPush(item.clone());
+        let sends = devices
+            .iter()
+            .filter(|d| d.sync_clipboard)
+            .filter_map(|d| d.iroh_node_id.as_deref())
+            .map(|node_id| {
+                let msg = &msg;
+                async move {
+                    let reply = tokio::time::timeout(
+                        CLIPBOARD_PUSH_TIMEOUT,
+                        self.p2p.send_control_to_node(node_id, msg),
+                    )
+                    .await;
+                    matches!(reply, Ok(Ok(ControlMessage::ClipboardAck { .. })))
+                }
+            });
+        join_all(sends).await.into_iter().filter(|ok| *ok).count()
     }
 
     pub fn list_shares(&self) -> anyhow::Result<Vec<ShareRecord>> {
@@ -973,6 +1249,158 @@ impl LightningService {
             }
         }
         Ok(self.db.remove_device(id)?)
+    }
+
+    /// This device's code, for another desktop to add it as a trusted device.
+    pub fn device_code(&self) -> anyhow::Result<String> {
+        Ok(DeviceCode {
+            node_id: self.node_id(),
+            name: self.config().device_name,
+            platform: DevicePlatform::current(),
+        }
+        .encode_uri()?)
+    }
+
+    /// Trust the desktop behind a device code. Trust is one-way until the other side pastes ours.
+    pub fn pair_desktop(&self, code_uri: &str) -> anyhow::Result<TrustedDevice> {
+        let code = DeviceCode::decode_uri(code_uri)?;
+        if code.node_id == self.node_id() {
+            anyhow::bail!("this is this device's own code");
+        }
+        code.node_id
+            .parse::<lightning_net::PublicKey>()
+            .map_err(|e| anyhow::anyhow!("invalid device code: {e}"))?;
+        if let Some(mut existing) = self.db.find_device_by_node_id(&code.node_id)? {
+            existing.name = code.name;
+            existing.platform = code.platform;
+            self.db.upsert_device(&existing)?;
+            return Ok(existing);
+        }
+        self.add_trusted_desktop(code.name, code.platform, code.node_id)
+    }
+
+    pub fn set_device_options(
+        &self,
+        id: Uuid,
+        auto_accept_files: bool,
+        sync_clipboard: bool,
+    ) -> anyhow::Result<bool> {
+        let Some(mut device) = self.db.find_device_by_id(id)? else {
+            return Ok(false);
+        };
+        device.auto_accept_files = auto_accept_files;
+        device.sync_clipboard = sync_clipboard;
+        self.db.upsert_device(&device)?;
+        Ok(true)
+    }
+
+    /// Send files straight to a trusted desktop: seed them, then offer the ticket to that device,
+    /// which downloads it through the usual authorize + lease path. Revoked if the offer is refused.
+    pub async fn send_to_device(
+        &self,
+        device_id: Uuid,
+        paths: Vec<PathBuf>,
+    ) -> anyhow::Result<ShareRecord> {
+        let device = self
+            .db
+            .find_device_by_id(device_id)?
+            .ok_or_else(|| anyhow::anyhow!("unknown device"))?;
+        let Some(node_id) = device.iroh_node_id else {
+            anyhow::bail!(
+                "{} receives files through Shortcuts, not directly",
+                device.name
+            );
+        };
+        let policy = SharePolicy {
+            expires_at: Some(Utc::now() + DEVICE_SEND_TTL),
+            ..Default::default()
+        };
+        let share = self
+            .create_p2p_share(paths, ShareMode::P2pInstant, policy)
+            .await?;
+        let offer = ControlMessage::OfferShare {
+            ticket_uri: share.share_uri.clone(),
+        };
+        let refusal = match self.p2p.send_control_to_node(&node_id, &offer).await {
+            Ok(ControlMessage::OfferResponse { accepted: true, .. }) => None,
+            Ok(ControlMessage::OfferResponse { reason, .. }) => {
+                Some(reason.unwrap_or_else(|| "refused".into()))
+            }
+            Ok(_) => Some("unexpected reply".into()),
+            Err(err) => Some(format!("{} is not reachable: {err}", device.name)),
+        };
+        if let Some(reason) = refusal {
+            let _ = self.revoke_share(share.id).await;
+            anyhow::bail!(reason);
+        }
+        Ok(share)
+    }
+
+    pub fn device_presence(&self) -> Vec<DevicePresence> {
+        self.presence
+            .read()
+            .expect("presence lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Ping every trusted desktop, refresh iPhones from their last bridge call, and broadcast the
+    /// result. Devices that answer get their `last_seen_at` bumped.
+    pub async fn refresh_presence(&self) -> Vec<DevicePresence> {
+        let Ok(devices) = self.db.list_devices() else {
+            return self.device_presence();
+        };
+        let now = Utc::now();
+        let pings = devices.iter().map(|d| async move {
+            let probe = match d.iroh_node_id {
+                Some(ref node_id) => self
+                    .p2p
+                    .ping_node(node_id, PRESENCE_PING_TIMEOUT)
+                    .await
+                    .ok(),
+                None => None,
+            };
+            (d, probe)
+        });
+        let mut next = HashMap::new();
+        for (device, probe) in join_all(pings).await {
+            let presence = match probe {
+                Some((channel, rtt_ms)) => {
+                    let mut seen = device.clone();
+                    seen.last_seen_at = Some(now);
+                    let _ = self.db.upsert_device(&seen);
+                    DevicePresence {
+                        device_id: device.id,
+                        online: true,
+                        channel,
+                        rtt_ms,
+                        checked_at: now,
+                    }
+                }
+                None if device.iroh_node_id.is_none() => DevicePresence {
+                    device_id: device.id,
+                    online: device.last_seen_at.is_some_and(|t| now - t < BRIDGE_RECENT),
+                    channel: ChannelKind::LanBridge,
+                    rtt_ms: None,
+                    checked_at: now,
+                },
+                None => DevicePresence {
+                    device_id: device.id,
+                    online: false,
+                    channel: ChannelKind::Unknown,
+                    rtt_ms: None,
+                    checked_at: now,
+                },
+            };
+            next.insert(device.id, presence);
+        }
+        let list: Vec<DevicePresence> = next.values().cloned().collect();
+        *self.presence.write().expect("presence lock") = next;
+        let _ = self.events.send(AppEvent::DevicePresence {
+            devices: list.clone(),
+        });
+        list
     }
 
     pub async fn test_openlist(&self, cfg: &OpenListConfig) -> anyhow::Result<()> {
@@ -1020,6 +1448,206 @@ mod tests {
     use super::*;
     use lightning_net::MemoryLookup;
     use tempfile::tempdir;
+
+    async fn start_desktop(
+        lookup: &MemoryLookup,
+        dir: &std::path::Path,
+        name: &str,
+    ) -> Arc<LightningService> {
+        let mut cfg = AppConfig::default();
+        cfg.bridge.enabled = false;
+        cfg.device_name = name.into();
+        cfg.download_dir = dir.join("dl");
+        let svc = LightningService::start_with_options(
+            dir.to_path_buf(),
+            cfg,
+            StateDb::open_in_memory().unwrap(),
+            SecretKey::generate(),
+            StoreConfig::InMemory,
+            DiscoveryConfig::LocalLoopback(lookup.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        lookup.add_endpoint_info(svc.p2p().endpoint_addr());
+        svc
+    }
+
+    #[test]
+    fn device_presence_event_serializes_for_the_frontend() {
+        let ev = AppEvent::DevicePresence {
+            devices: vec![DevicePresence {
+                device_id: Uuid::nil(),
+                online: true,
+                channel: ChannelKind::LanDirect,
+                rtt_ms: Some(2),
+                checked_at: Utc::now(),
+            }],
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["event"], "device_presence");
+        assert_eq!(json["devices"][0]["channel"], "lan_direct");
+    }
+
+    #[tokio::test]
+    async fn clipboard_syncs_between_trusted_desktops_only_when_enabled() {
+        let lookup = MemoryLookup::new();
+        let (d1, d2, d3) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        let mac = start_desktop(&lookup, d1.path(), "Mac").await;
+        let pc = start_desktop(&lookup, d2.path(), "PC").await;
+        let stranger = start_desktop(&lookup, d3.path(), "Stranger").await;
+        mac.pair_desktop(&pc.device_code().unwrap()).unwrap();
+        let mac_on_pc = pc.pair_desktop(&mac.device_code().unwrap()).unwrap();
+        // The stranger trusts the Mac, but the Mac does not trust the stranger.
+        stranger.pair_desktop(&mac.device_code().unwrap()).unwrap();
+
+        let texts = |svc: &LightningService| -> Vec<String> {
+            svc.list_clipboard(10)
+                .unwrap()
+                .into_iter()
+                .filter_map(|i| i.text)
+                .collect()
+        };
+
+        // A copy on the Mac lands in both histories, attributed to the Mac.
+        let item = mac
+            .share_local_clipboard_text("hello from the mac".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(texts(&mac), ["hello from the mac"]);
+        assert_eq!(texts(&pc), ["hello from the mac"]);
+        assert_eq!(pc.list_clipboard(1).unwrap()[0].source_device_name, "Mac");
+
+        // Seeing the same content again (the echo after writing it) is not a new copy,
+        // and re-delivering the same item is harmless.
+        assert!(mac
+            .share_local_clipboard_text("hello from the mac".into())
+            .await
+            .unwrap()
+            .is_none());
+        mac.push_clipboard_to_devices(&item).await;
+        assert_eq!(texts(&pc).len(), 1);
+
+        // An untrusted sender is refused.
+        let stray = stranger
+            .share_local_clipboard_text("from a stranger".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stranger.push_clipboard_to_devices(&stray).await, 0);
+        assert!(!texts(&mac).contains(&"from a stranger".to_string()));
+
+        // The PC turns sync off for the Mac: further copies stay on the Mac.
+        pc.set_device_options(mac_on_pc.id, true, false).unwrap();
+        mac.share_local_clipboard_text("private".into())
+            .await
+            .unwrap();
+        assert!(!texts(&pc).contains(&"private".to_string()));
+
+        // Back on for the device, but the PC's global switch is off.
+        pc.set_device_options(mac_on_pc.id, true, true).unwrap();
+        let mut cfg = pc.config();
+        cfg.clipboard.sync_with_trusted_devices = false;
+        pc.update_config(cfg).unwrap();
+        mac.share_local_clipboard_text("still private".into())
+            .await
+            .unwrap();
+        assert!(!texts(&pc).contains(&"still private".to_string()));
+
+        for svc in [mac, pc, stranger] {
+            svc.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_desktops_pair_push_files_and_report_presence() {
+        let lookup = MemoryLookup::new();
+        let (d1, d2, d3) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        let mac = start_desktop(&lookup, d1.path(), "Mac").await;
+        let pc = start_desktop(&lookup, d2.path(), "PC").await;
+        let stranger = start_desktop(&lookup, d3.path(), "Stranger").await;
+
+        // Mutual pairing through device codes; a device cannot pair with itself.
+        assert!(mac.pair_desktop(&mac.device_code().unwrap()).is_err());
+        let pc_on_mac = mac.pair_desktop(&pc.device_code().unwrap()).unwrap();
+        let mac_on_pc = pc.pair_desktop(&mac.device_code().unwrap()).unwrap();
+        assert_eq!(pc_on_mac.name, "PC");
+
+        // Presence: the paired desktop answers a ping over a local path.
+        let presence = mac.refresh_presence().await;
+        assert_eq!(presence.len(), 1);
+        assert!(presence[0].online);
+        assert_eq!(presence[0].channel, ChannelKind::LanDirect);
+
+        // Push: the PC downloads the offered share on its own.
+        let src = d1.path().join("notes.txt");
+        std::fs::write(&src, b"pushed to a trusted device").unwrap();
+        mac.send_to_device(pc_on_mac.id, vec![src.clone()])
+            .await
+            .unwrap();
+        let received = d2.path().join("dl").join("notes.txt");
+        for _ in 0..100 {
+            if received.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            std::fs::read(&received).unwrap(),
+            b"pushed to a trusted device"
+        );
+
+        // An untrusted peer cannot push, even with a valid ticket of its own.
+        let stray = d3.path().join("stray.txt");
+        std::fs::write(&stray, b"x").unwrap();
+        let stray_share = stranger
+            .create_p2p_share(vec![stray], ShareMode::P2pInstant, SharePolicy::default())
+            .await
+            .unwrap();
+        let offer = ControlMessage::OfferShare {
+            ticket_uri: stray_share.share_uri.clone(),
+        };
+        let reply = stranger
+            .p2p()
+            .send_control_to_node(&pc.node_id(), &offer)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            ControlMessage::OfferResponse {
+                accepted: false,
+                ..
+            }
+        ));
+
+        // A trusted peer cannot make us download from a third party.
+        let reply = mac
+            .p2p()
+            .send_control_to_node(&pc.node_id(), &offer)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            ControlMessage::OfferResponse {
+                accepted: false,
+                ..
+            }
+        ));
+
+        // With auto-accept off, the push is refused and the sender revokes its share.
+        assert!(pc.set_device_options(mac_on_pc.id, false, true).unwrap());
+        assert!(mac.send_to_device(pc_on_mac.id, vec![src]).await.is_err());
+        assert!(mac
+            .list_shares()
+            .unwrap()
+            .iter()
+            .any(|s| s.status == ShareStatus::Revoked));
+
+        for svc in [mac, pc, stranger] {
+            svc.shutdown().await;
+        }
+    }
 
     #[tokio::test]
     async fn end_to_end_core_p2p_seeding_and_signed_ios_bridge() {
