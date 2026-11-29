@@ -257,22 +257,20 @@ jobs:
           npm run tauri -- "${args[@]}" -- --locked
 
       - name: Import the macOS signing certificate
+        id: macos_cert
         if: runner.os == 'macOS' && steps.plan.outputs.macos_signing == 'certificate'
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: |
-          keychain="$RUNNER_TEMP/lightning-signing.keychain-db"
-          keychain_password="$(openssl rand -hex 24)"
           certificate="$RUNNER_TEMP/lightning-signing.p12"
           trap 'rm -f "$certificate"' EXIT
           printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$certificate"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$certificate" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
-          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain"
+          hash="$(bash packaging/scripts/macos_signing_keychain.sh \
+            "$RUNNER_TEMP/lightning-signing.keychain-db" "$(openssl rand -hex 24)" \
+            "$certificate" "$MACOS_CERT_PASSWORD" "$SIGNING_IDENTITY")"
+          echo "identity=$hash" >> "$GITHUB_OUTPUT"
 
       # The only step that sees signing secrets. Each one is exported to Tauri under the name
       # it reads only when the plan calls for it; a rehearsal with a throwaway key gets none.
@@ -283,7 +281,8 @@ jobs:
           NOTARIZE: ${{ steps.plan.outputs.notarize }}
           UPDATER_KEY: ${{ env.SIGNING == 'release' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           UPDATER_KEY_PASSWORD: ${{ env.SIGNING == 'release' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-          SIGNING_IDENTITY: ${{ env.SIGNING == 'release' && secrets.MACOS_SIGNING_IDENTITY || '' }}
+          # The SHA-1 of the imported identity: unambiguous, and found once the certificate is trusted.
+          SIGNING_IDENTITY: ${{ steps.macos_cert.outputs.identity }}
           NOTARY_APPLE_ID: ${{ env.SIGNING == 'release' && secrets.APPLE_ID || '' }}
           NOTARY_PASSWORD: ${{ env.SIGNING == 'release' && secrets.APPLE_PASSWORD || '' }}
           NOTARY_TEAM_ID: ${{ env.SIGNING == 'release' && secrets.APPLE_TEAM_ID || '' }}
@@ -454,16 +453,13 @@ jobs:
         run: |
           if [ -z "$MACOS_CERT_P12" ]; then echo "::notice::No macOS certificate configured; builds would be ad-hoc signed."; exit 0; fi
           keychain="$RUNNER_TEMP/probe-signing.keychain-db"
-          keychain_password="$(openssl rand -hex 24)"
           certificate="$RUNNER_TEMP/probe-signing.p12"
           trap 'rm -f "$certificate"; security delete-keychain "$keychain" 2>/dev/null || true' EXIT
           printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$certificate"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$certificate" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
-          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" > /dev/null
+          hash="$(bash packaging/scripts/macos_signing_keychain.sh \
+            "$keychain" "$(openssl rand -hex 24)" "$certificate" "$MACOS_CERT_PASSWORD" "$SIGNING_IDENTITY")"
           cp /usr/bin/true "$RUNNER_TEMP/probe"
-          codesign --force --sign "$SIGNING_IDENTITY" --keychain "$keychain" "$RUNNER_TEMP/probe"
+          codesign --force --sign "$hash" --keychain "$keychain" "$RUNNER_TEMP/probe"
           codesign --verify --verbose "$RUNNER_TEMP/probe"
           echo "macOS certificate OK: '$SIGNING_IDENTITY' signs"
 
