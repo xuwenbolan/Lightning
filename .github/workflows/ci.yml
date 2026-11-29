@@ -99,7 +99,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   # The desktop shell is its own Cargo workspace (apps/desktop/src-tauri), so the job above
   # never compiles it. Its Windows and macOS code (Explorer menu, thumbnails, vibrancy) only

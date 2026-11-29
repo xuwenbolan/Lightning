@@ -785,6 +785,12 @@ mod tests {
         ];
         for raw in hostile {
             for rules in [Windows, Unix] {
+                // Unix rules leave a backslash as text, as a Unix file system does; parsed
+                // as a path on Windows it is a separator, so this check means nothing there.
+                // (Windows only ever applies Windows rules; see the host check below.)
+                if rules == Unix && cfg!(windows) {
+                    continue;
+                }
                 let Ok(clean) = sanitize_relative_path_for(raw, rules) else {
                     continue;
                 };
