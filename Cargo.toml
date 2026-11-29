@@ -107,7 +107,7 @@ anyhow = "1"
 
 # Desktop & CLI utilities
 arboard = "3"
-directories = "5"
+directories = "6"
 gethostname = "1"
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 clap = { version = "4", features = ["derive"] }
