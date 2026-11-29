@@ -5,9 +5,12 @@ Notable changes to Lightning, newest first. The format follows
 [Semantic Versioning](https://semver.org/). The section of a release is its release text on
 GitHub and what the in-app updater shows, so write it for the people who use the app.
 
-When releasing, rename `## [Unreleased]
+When releasing, rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and add a new
+empty `## [Unreleased]` above it (see CONTRIBUTING.md, Releasing).
 
-## [0.1.1]
+## [Unreleased]
+
+## [0.1.1] - 2026-11-29
 
 ### 新增
 
@@ -22,7 +25,8 @@ When releasing, rename `## [Unreleased]
 - Windows：资源管理器右键菜单的「用 Lightning 发送」现在默认开启，从 0.1.0 升级也会自动加上；
   在设置里移除后会被记住，不会再自动加回来。卸载 Lightning 时会一并移除这个菜单项。
   在 0.1.0 里移除过这个菜单项的用户，升级后会再看到它一次（0.1.0 没有记下这个选择），在设置里再移除一次即可。
-- Windows：一次选中超过 15 个文件或文件夹时，右键菜单里也会显示「用 Lightning 发送」，选多少个都行。
+- Windows：右键菜单的「用 Lightning 发送」一次最多可以发送 100 个文件或文件夹（以前超过 15 个菜单就不显示）。
+  超过 100 个时资源管理器只会交给 Lightning 其中一个，更多文件请直接拖进快速发送窗口。
 - 选择文件的对话框会从你上次选择文件的文件夹打开（那个文件夹不在了就从「下载」打开），第一次从
   「下载」文件夹打开，不再打开 Lightning 的安装目录。
 
