@@ -64,6 +64,18 @@ fn build_aad(header: &[u8; HEADER_LEN], chunk_index: u64, is_final: bool) -> [u8
     aad
 }
 
+/// The exact size of what [`encrypt_stream`] writes for `plain_len` bytes of input: the
+/// header, then one frame (flag, length, tag) per chunk around the data itself. An empty
+/// input still has one, empty, final chunk. Lets an upload declare its length up front.
+pub fn encrypted_len(plain_len: u64, chunk_size: u32) -> u64 {
+    let chunk = u64::from(chunk_size.max(1));
+    let chunks = plain_len.div_ceil(chunk).max(1);
+    let frame_overhead = (1 + 4 + POLY1305_TAG_LEN) as u64;
+    (HEADER_LEN as u64)
+        .saturating_add(chunks.saturating_mul(frame_overhead))
+        .saturating_add(plain_len)
+}
+
 /// Stream-encrypt plaintext into authenticated chunks using XChaCha20-Poly1305.
 /// Format:
 ///   Header (25 bytes): "LENC" | version(1) | chunk_size(u32 LE) | base_nonce(16)
@@ -279,6 +291,28 @@ mod tests {
         roundtrip(&exact_boundary, 1024).await;
         let multi = vec![0x5Au8; 1024 * 3 + 317];
         roundtrip(&multi, 1024).await;
+    }
+
+    #[tokio::test]
+    async fn encrypted_len_matches_what_is_written() {
+        let key = generate_key();
+        for chunk_size in [1u32, 7, 1024] {
+            for len in [0usize, 1, 6, 7, 8, 1023, 1024, 1025, 2048, 5000] {
+                let data = vec![0x33u8; len];
+                let mut encrypted = Vec::new();
+                let written = encrypt_stream(data.as_slice(), &mut encrypted, &key, chunk_size)
+                    .await
+                    .unwrap();
+                assert_eq!(written, encrypted.len() as u64);
+                assert_eq!(
+                    encrypted_len(len as u64, chunk_size),
+                    written,
+                    "len {len}, chunk {chunk_size}"
+                );
+            }
+        }
+        // Does not overflow on a size no file has.
+        assert_eq!(encrypted_len(u64::MAX, 1), u64::MAX);
     }
 
     #[tokio::test]

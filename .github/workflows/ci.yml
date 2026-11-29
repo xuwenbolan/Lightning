@@ -1,41 +1,197 @@
 name: CI
 
+# What must be green before a change lands, and before a release is published (the release
+# workflow calls this file for the tagged commit).
+#
+# Dependency advisories are checked in advisories.yml, not here: a new advisory against an
+# old dependency says nothing about the pull request that happens to be open that day.
+
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  workflow_call:
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces the run in flight. Everywhere else the group is one
+# commit on one ref (a release's checks never queue behind main's run of the same commit): GitHub cancels a *pending* run when another joins its group, so a group per branch
+# would silently drop the middle one of three quick pushes to main, and that commit would
+# never get a verdict.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'latest' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  rust-workspace:
-    name: Rust Core (${{ matrix.os }})
+  repo:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # To move to a newer actionlint: set the version, download that release's
+      # actionlint_<version>_linux_amd64.tar.gz and put its SHA-256 here (it is also listed in
+      # the release's checksums file).
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Every copy of the version agrees
+        run: python3 packaging/scripts/check_versions.py
+
+      # Report only: the updater key is the owner's to create, and until it exists this is
+      # true of every commit. The release workflow is where a placeholder is refused.
+      - name: Updater settings
+        run: python3 packaging/scripts/check_updater_config.py --allow-placeholder
+
+      - name: Release tooling and repository policy tests
+        run: python3 -m unittest discover -s packaging/scripts/tests
+
+      - name: The cask template is valid Ruby
+        run: ruby -c packaging/homebrew/Casks/lightning.rb
+
+      - name: Lint the workflows
+        run: |
+          packaging/scripts/fetch_tool.sh \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            "$ACTIONLINT_SHA256" "$RUNNER_TEMP/actionlint"
+          "$RUNNER_TEMP/actionlint/actionlint" -color
+
+  rust:
+    name: Rust workspace (${{ matrix.os }})
     strategy:
+      # One platform failing is no reason to hide what the others would have said.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Format check
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test workspace
-        run: cargo test --workspace
+          persist-credentials: false
 
-  desktop-frontend:
-    name: Desktop UI Typecheck & Build
+      # Installs exactly what rust-toolchain.toml names (toolchain, rustfmt, clippy).
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Pull requests read the cache main wrote and do not write their own: the cache
+          # budget is small, and a cache written from a pull request is one main must not trust.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  # The desktop shell is its own Cargo workspace (apps/desktop/src-tauri), so the job above
+  # never compiles it. Its Windows and macOS code (Explorer menu, thumbnails, vibrancy) only
+  # builds on those systems; without this job the first compiler to see it is the release.
+  desktop:
+    name: Desktop app (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install the Linux libraries Tauri links against
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      # Before any cargo command: the Tauri macros embed ../dist at compile time.
+      - name: Build the frontend
+        working-directory: apps/desktop
+        run: npm run build
+
+      - name: Format
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+
+      # What clippy and the tests do not cover: the Tauri CLI's own checks (npm and crate
+      # versions in step, tauri.conf.json, capabilities) and linking the real executable.
+      - name: Build the app as the Tauri CLI does (debug, no bundle)
+        working-directory: apps/desktop
+        run: npm run tauri -- build --debug --no-bundle -- --locked
+
+  frontend:
+    name: Frontend
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
+        shell: bash
         working-directory: apps/desktop
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: "22"
-      - run: npm install
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
       - run: npm run build
+      - run: npm test
+
+  # ANDROID BUILD JOB GOES HERE.
+  # Deliberately not written yet: the Android app has not landed, and a job for a project
+  # that does not exist cannot be checked. When apps/desktop/src-tauri/gen/android is in the
+  # tree, add a job `android` next to `desktop` (JDK 21, the NDK, the Android Rust targets,
+  # then `npm run tauri -- android build --debug --target aarch64 --apk --ci`), and give the
+  # release workflow a matching build leg. See CONTRIBUTING.md.

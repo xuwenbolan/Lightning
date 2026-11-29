@@ -68,10 +68,10 @@ npx @tauri-apps/cli signer generate -w ~/.tauri/lightning-updater.key
 ## 4. 配置自建 Homebrew Tap 自动同步
 
 1. 在 GitHub 上新建公开仓库（例如 `xuwenbolan/homebrew-tap`）。
-2. 生成有该仓库 `contents: write` 权限的 Fine-grained PAT，写入主仓库 Secrets：
+2. 给工作流该仓库的写权限，写入主仓库 `release` 环境的 Secrets：
    - `HOMEBREW_TAP_REPO`：`xuwenbolan/homebrew-tap`
-   - `HOMEBREW_TAP_TOKEN`：上述 PAT
-3. 推送 `v2.x.x` 标签触发 `.github/workflows/release.yml` 后，CI 将自动构建、签名、发布 GitHub Releases，并自动计算 `aarch64.dmg` 的 SHA256 推送更新至 `Casks/lightning.rb`。
+   - `HOMEBREW_TAP_DEPLOY_KEY`：在 tap 仓库添加一个有写权限的 Deploy key，这里填它的私钥（推送走 SSH）；
+3. 推送 `v*` 标签触发 `.github/workflows/release.yml` 后，CI 将自动构建、签名、发布 GitHub Releases，并自动计算 `aarch64.dmg` 的 SHA256 推送更新至 `Casks/lightning.rb`。
 
 用户安装方式：
 ```bash

@@ -1,0 +1,6 @@
+# A vulnerability reported in a public issue is public before it is fixed.
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/xuwenbolan/Lightning/security/advisories/new
+    about: Privately, through GitHub's vulnerability reporting. Please do not open a public issue (see SECURITY.md).

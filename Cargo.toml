@@ -16,10 +16,25 @@ exclude = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.91"
+# The minor of the toolchain pinned in rust-toolchain.toml: the only compiler CI builds with,
+# so the only one this can honestly promise. (1.91 was never built; the locked dependencies
+# need 1.95.) packaging/scripts/check_versions.py keeps the two in step.
+rust-version = "1.96"
 license = "MIT"
 repository = "https://github.com/xuwenbolan/Lightning"
 authors = ["Lightning Contributors"]
+# These crates are the app's internals, not libraries: a stray `cargo publish` must fail.
+publish = false
+
+# For the CLI. The desktop app is its own workspace (apps/desktop/src-tauri) and carries its
+# own copy of this profile.
+[profile.release]
+# One codegen unit and thin LTO let the hashing and cipher loops inline across crates.
+# opt-level stays 3: transfer speed matters more than installer size here.
+codegen-units = 1
+lto = "thin"
+strip = true
+# `panic` stays "unwind": a panicking task must not take a running transfer down with it.
 
 [workspace.dependencies]
 # Internal crates
@@ -48,11 +63,13 @@ if-addrs = "0.13"
 axum = { version = "0.8", features = ["multipart"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream", "json", "socks"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# SHA-256 (certificate pins) and randomness for the bridge certificate; already linked by rustls.
+ring = "0.17"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 
@@ -62,12 +79,15 @@ chacha20poly1305 = "0.10"
 argon2 = "0.5"
 rand = "0.8"
 subtle = "2.6"
+# Free disk space: checked before files are taken without asking and before archives are
+# downloaded or unpacked.
+fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 base64 = "0.22"
 hex = "0.4"
 
 # Storage & compression
 rusqlite = { version = "0.32", features = ["bundled"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 walkdir = "2"
 
 # Serialization & data types
@@ -88,8 +108,20 @@ anyhow = "1"
 # Desktop & CLI utilities
 arboard = "3"
 directories = "5"
+gethostname = "1"
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 clap = { version = "4", features = ["derive"] }
 
 # Dev / testing
 tempfile = "3"
+
+# Checksumming and (de)compression are hot loops that are unusably slow unoptimised: the
+# tests that move gigabytes through the zip code would take minutes instead of seconds.
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.zip]
+opt-level = 3

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 lightning-proto.workspace = true
@@ -12,6 +13,7 @@ lightning-storage.workspace = true
 lightning-net.workspace = true
 lightning-bridge.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -19,8 +21,8 @@ serde_json.workspace = true
 toml.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-arboard.workspace = true
 directories.workspace = true
+gethostname.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
@@ -31,6 +33,33 @@ walkdir.workspace = true
 hex.workspace = true
 if-addrs.workspace = true
 qrcode.workspace = true
+rand.workspace = true
+subtle.workspace = true
+fs4.workspace = true
+
+# The system clipboard. None of it on Android / iOS, where the shell owns the clipboard.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+arboard.workspace = true
+
+# Reading the clipboard with the markers password managers set (see clipboard/os).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios"))))'.dependencies]
+x11rb = { version = "0.13", features = ["xfixes"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+# The mock OpenList server.
+lightning-storage = { workspace = true, features = ["testing"] }
+# Paused clocks, for testing the background loops across simulated hours.
+tokio = { workspace = true, features = ["test-util"] }
+# A second connection to a test's database, to make its writes fail on purpose.
+rusqlite.workspace = true
+# The blobs ALPN dialled with a raw ticket, to prove it is refused without a lease.
+iroh-blobs.workspace = true

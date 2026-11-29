@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "quick-send",
+  "description": "The Quick Send window: read the lists, send the files it was handed or picked in the open dialog, offer the Explorer menu, be dragged.",
+  "windows": ["quick-send"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "dialog:allow-open",
+    "app-shared",
+    "app-send",
+    "app-quick-send",
+    "app-explorer-menu"
+  ]
+}

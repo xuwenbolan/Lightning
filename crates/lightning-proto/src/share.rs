@@ -1,3 +1,5 @@
+use crate::offer::ShareOrigin;
+use crate::share_link::CompactShareTicket;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,12 @@ pub enum TicketError {
     Base64(#[from] base64::DecodeError),
     #[error("failed to parse ticket JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// The link is cut short, has something glued to it, or was damaged on the way.
+    #[error("the link is damaged or incomplete")]
+    Malformed,
+    /// A link made by a newer version, in a form this one cannot read.
+    #[error("the link was made by a newer version of Lightning")]
+    UnsupportedVersion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +69,7 @@ pub enum ShareControlScope {
 
 /// Access & lifecycle policy inspired by diced/zipline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SharePolicy {
     pub expires_at: Option<DateTime<Utc>>,
     pub max_downloads: Option<u32>,
@@ -93,16 +102,23 @@ impl SharePolicy {
     }
 }
 
+/// Stored as JSON in the `shares` table, so every field added after 0.1.0 needs
+/// `#[serde(default)]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareRecord {
     pub id: Uuid,
     pub mode: ShareMode,
     pub control_scope: ShareControlScope,
     pub name: String,
+    #[serde(default)]
     pub source_paths: Vec<String>,
+    #[serde(default)]
     pub total_bytes: u64,
+    #[serde(default)]
     pub file_count: u32,
+    #[serde(default)]
     pub policy: SharePolicy,
+    #[serde(default)]
     pub downloads: u32,
     pub status: ShareStatus,
     /// Compact `lightning://v2/...` ticket or OpenList direct URL.
@@ -113,50 +129,105 @@ pub struct ShareRecord {
     pub remote_path: Option<String>,
     pub encryption: Option<ArchiveEncryption>,
     pub created_at: DateTime<Utc>,
+    /// A link, or a direct send to one peer (which is not listed or handed out as a link).
+    #[serde(default, skip_serializing_if = "ShareOrigin::is_link")]
+    pub origin: ShareOrigin,
+    /// The only node that may fetch this share. Anyone else is told it does not exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience_node_id: Option<String>,
+    /// How many entries of the selected folders are not part of the share: symbolic links
+    /// that are not followed, files that could not be read, sockets and the like. Zero for
+    /// most shares; when it is not, the sender should be told that the copy is incomplete.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_entries: u32,
+    /// The state of the copy on OpenList, for shares archived there by this version or later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openlist: Option<crate::openlist::OpenListShareState>,
 }
 
-/// Self-contained share ticket exchanged between sender and receiver.
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Self-contained share ticket exchanged between sender and receiver. Tickets outlive the
+/// version that made them (they sit in chats and in the `shares` table), so only the fields a
+/// download cannot do without are required; everything descriptive has a default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LightningTicket {
+    /// A P2P share as 0.1.0 linked it (`lightning://v2/`): the iroh blob ticket in it carries
+    /// all of the sender's addresses. Still read, and still what goes to a trusted device in
+    /// an offer, where the addresses help and no one else sees them.
     P2p {
         share_id: Uuid,
         blob_ticket: String,
+        #[serde(default)]
         name: String,
+        #[serde(default)]
         is_dir: bool,
+        #[serde(default)]
         requires_password: bool,
     },
     OpenListE2ee {
         share_id: Uuid,
         remote_path: String,
         key_b64: String,
+        #[serde(default)]
         file_name: String,
+        #[serde(default)]
         is_zip: bool,
+        #[serde(default)]
         total_bytes: u64,
+        /// A download address for the encrypted object, signed by the OpenList server, so
+        /// that a receiver without the sender's OpenList account can fetch it. Absent in
+        /// links made by 0.1.0 and when the server would not sign one; `remote_path` then
+        /// only helps a receiver that uses the same account. Untrusted on the receiving side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fetch_url: Option<String>,
     },
     OpenListDirect {
         share_id: Uuid,
         download_url: String,
+        #[serde(default)]
         file_name: String,
+        #[serde(default)]
         total_bytes: u64,
     },
+    /// A P2P share as links name it now (`lightning://v3/`): without network addresses.
+    /// Always encoded in the compact form, never as v2 JSON.
+    P2pCompact(CompactShareTicket),
 }
 
 impl LightningTicket {
     pub fn encode_uri(&self) -> Result<String, TicketError> {
+        if let LightningTicket::P2pCompact(compact) = self {
+            return compact.encode_uri();
+        }
         let json = serde_json::to_vec(self)?;
         let encoded = URL_SAFE_NO_PAD.encode(json);
         Ok(format!("{TICKET_URI_PREFIX}{encoded}"))
     }
 
-    pub fn decode_uri(uri: &str) -> Result<Self, TicketError> {
-        let trimmed = uri.trim();
-        let payload = trimmed
-            .strip_prefix(TICKET_URI_PREFIX)
-            .ok_or(TicketError::InvalidPrefix)?;
+    /// The part of a v2 link after its prefix. Decoding as a whole is in `share_link.rs`.
+    pub(crate) fn decode_v2_payload(payload: &str) -> Result<Self, TicketError> {
         let bytes = URL_SAFE_NO_PAD.decode(payload)?;
-        let ticket = serde_json::from_slice(&bytes)?;
+        let ticket: Self = serde_json::from_slice(&bytes)?;
+        // The JSON form was never written for compact tickets; one that claims to be is
+        // somebody's experiment, not a link.
+        if matches!(ticket, LightningTicket::P2pCompact(_)) {
+            return Err(TicketError::Malformed);
+        }
         Ok(ticket)
+    }
+
+    /// The share id, whatever kind of link it is.
+    pub fn share_id(&self) -> Uuid {
+        match self {
+            LightningTicket::P2p { share_id, .. }
+            | LightningTicket::OpenListE2ee { share_id, .. }
+            | LightningTicket::OpenListDirect { share_id, .. } => *share_id,
+            LightningTicket::P2pCompact(compact) => compact.share_id,
+        }
     }
 }
 

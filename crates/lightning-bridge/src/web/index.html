@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f4f4f5" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-title" content="Lightning" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Lightning</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icon-180.png" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+<main id="main">
+  <header class="top">
+    <img class="logo" src="/icon-192.png" alt="" width="40" height="40" />
+    <div class="top-text">
+      <h1>Lightning</h1>
+      <p class="peer" id="peer" role="status"><span class="dot" id="dot" aria-hidden="true"></span><span id="peerText"></span></p>
+    </div>
+  </header>
+
+  <section id="notice" class="card notice" hidden aria-labelledby="noticeTitle">
+    <h2 id="noticeTitle" class="notice-title"></h2>
+    <p id="noticeBody" class="notice-body"></p>
+    <p id="noticeHint" class="fine" hidden></p>
+    <div class="notice-actions">
+      <button type="button" id="noticeRetry" class="btn secondary" data-i18n="tryAgain" hidden></button>
+      <button type="button" id="noticeForget" class="btn secondary" data-i18n="forgetPairing" hidden></button>
+    </div>
+  </section>
+
+  <section id="pairing" hidden aria-labelledby="pairTitle">
+    <div class="card pair-card">
+      <h2 id="pairTitle" class="pair-title" data-i18n="pairTitle"></h2>
+      <ol class="steps">
+        <li data-i18n="pairStep1"></li>
+        <li data-i18n="pairStep2"></li>
+      </ol>
+      <p class="fine" data-i18n="pairCertNote"></p>
+    </div>
+    <details class="card disclosure" id="tokenBox">
+      <summary data-i18n="tokenSummary"></summary>
+      <div class="disclosure-body">
+        <label class="field-label" for="token" data-i18n="tokenLabel"></label>
+        <input id="token" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" />
+        <div class="actions">
+          <button type="button" id="saveToken" class="btn secondary" data-i18n="tokenSave"></button>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <div id="app" hidden>
+    <section id="installTip" class="card tip" hidden aria-labelledby="installTitle">
+      <h2 id="installTitle" class="row-title" data-i18n="installTitle"></h2>
+      <p id="installBody" class="fine"></p>
+      <div class="actions">
+        <button type="button" id="installDismiss" class="link" data-i18n="installDismiss"></button>
+        <button type="button" id="installNow" class="link" data-i18n="installNow" hidden></button>
+      </div>
+    </section>
+
+    <section id="sending" hidden aria-labelledby="sendingTitle">
+      <div class="section-head">
+        <h2 id="sendingTitle" data-i18n="sendingTitle"></h2>
+        <button type="button" id="clearDone" class="link" data-i18n="clearDone" hidden></button>
+      </div>
+      <div class="card">
+        <div class="total">
+          <p class="total-text" id="totalText"></p>
+          <div class="bar" id="totalBar" role="progressbar" aria-labelledby="totalText" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+        </div>
+        <ul class="rows" id="queue"></ul>
+      </div>
+      <p class="footnote" id="keepOpen" data-i18n="keepOpen" hidden></p>
+    </section>
+
+    <section aria-labelledby="outboxTitle">
+      <div class="section-head">
+        <h2 id="outboxTitle" data-i18n="outboxTitle"></h2>
+      </div>
+      <div class="card">
+        <ul class="rows" id="outbox"></ul>
+        <button type="button" id="showAll" class="row-more" hidden></button>
+      </div>
+    </section>
+
+    <section aria-labelledby="clipTitle">
+      <div class="section-head">
+        <h2 id="clipTitle" data-i18n="clipTitle"></h2>
+      </div>
+      <div class="card">
+        <label class="field-label" for="clip" data-i18n="clipLabel"></label>
+        <textarea id="clip" rows="3" enterkeyhint="enter"></textarea>
+        <div class="actions">
+          <button type="button" id="push" class="btn" data-i18n="clipSend" disabled></button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="clip-pull">
+          <div class="clip-pull-text">
+            <p class="row-title" data-i18n="pullTitle"></p>
+            <p class="fine" data-i18n="pullBody"></p>
+          </div>
+          <button type="button" id="pull" class="btn small secondary" data-i18n="pullCopy"></button>
+        </div>
+        <div id="pulled" class="pulled" hidden>
+          <p id="pulledText" class="pulled-text"></p>
+          <div class="actions">
+            <button type="button" id="copyAgain" class="btn small secondary" data-i18n="copyAgain" hidden></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="settingsTitle">
+      <div class="section-head">
+        <h2 id="settingsTitle" data-i18n="settingsTitle"></h2>
+      </div>
+      <div class="card settings">
+        <div class="setting">
+          <span class="row-title" id="langLabel" data-i18n="language"></span>
+          <div class="segmented" role="radiogroup" aria-labelledby="langLabel">
+            <button type="button" role="radio" data-lang="auto" data-i18n="langAuto"></button>
+            <button type="button" role="radio" data-lang="zh" lang="zh-CN">中文</button>
+            <button type="button" role="radio" data-lang="en" lang="en">English</button>
+          </div>
+        </div>
+        <div class="setting">
+          <button type="button" id="forget" class="link danger" data-i18n="forgetPairing"></button>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<nav class="dock" id="dock" hidden data-i18n-label="actions">
+  <button type="button" id="pasteSend" class="btn secondary" data-i18n="pasteSend"></button>
+  <label class="btn pick" id="pick">
+    <input id="files" type="file" multiple class="visually-hidden" />
+    <span data-i18n="sendFiles"></span>
+  </label>
+</nav>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

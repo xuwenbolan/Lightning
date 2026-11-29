@@ -4,15 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 lightning-proto.workspace = true
 lightning-crypto.workspace = true
+lightning-storage.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 futures.workspace = true
 iroh.workspace = true
 iroh-blobs.workspace = true
 iroh-tickets.workspace = true
+mdns-sd.workspace = true
+if-addrs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 walkdir.workspace = true

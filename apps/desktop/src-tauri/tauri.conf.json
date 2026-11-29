@@ -14,6 +14,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Lightning",
         "width": 1020,
         "height": 680,
@@ -24,10 +25,11 @@
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": { "x": 20, "y": 24 },
-        "visible": true
+        "visible": false
       },
       {
         "label": "quick-popup",
+        "create": false,
         "title": "Lightning Quick",
         "url": "/?view=quick-popup",
         "width": 360,
@@ -37,10 +39,12 @@
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
+        "visibleOnAllWorkspaces": true,
         "visible": false
       },
       {
         "label": "quick-send",
+        "create": false,
         "title": "Lightning Quick Send",
         "url": "/?view=quick-send",
         "width": 440,
@@ -53,7 +57,30 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self'",
+        "img-src": "'self' data: thumb: http://thumb.localhost",
+        "font-src": "'self'",
+        "connect-src": "'self' ipc: http://ipc.localhost",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "form-action": "'none'",
+        "frame-src": "'none'"
+      },
+      "devCsp": {
+        "default-src": "'self'",
+        "script-src": "'self' 'unsafe-inline'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' data: thumb: http://thumb.localhost",
+        "font-src": "'self' data:",
+        "connect-src": "'self' ipc: http://ipc.localhost ws://localhost:1420 http://localhost:1420",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "form-action": "'none'",
+        "frame-src": "'none'"
+      }
     }
   },
   "bundle": {
@@ -78,8 +105,8 @@
   },
   "plugins": {
     "updater": {
-      "active": true,
-      "pubkey": "REPLACE_WITH_TAURI_ED25519_PUBLIC_KEY",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYyQkExNzVDOTMyMkI5QTIKUldTaXVTS1RYQmU2WXY1eEJJcFpvYnBqSURHUFM0Ry9lbSs3WkpzTzRaS2pGRmRTcEpmQUhXZjAK",
+      "requireSignedVersion": true,
       "endpoints": [
         "https://github.com/xuwenbolan/Lightning/releases/latest/download/latest.json"
       ]

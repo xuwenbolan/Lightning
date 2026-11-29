@@ -64,39 +64,6 @@ pub fn derive_device_key(shared_secret: &str) -> [u8; 32] {
     )
 }
 
-/// Compute a keyed BLAKE3 MAC over HTTP request metadata + body hash for zero-trust LAN requests.
-pub fn sign_bridge_request(
-    key: &[u8; 32],
-    method: &str,
-    path: &str,
-    timestamp: i64,
-    nonce: &str,
-    body: &[u8],
-) -> String {
-    let body_hash = blake3::hash(body).to_hex();
-    let canonical = format!("{method}\n{path}\n{timestamp}\n{nonce}\n{body_hash}");
-    blake3::keyed_hash(key, canonical.as_bytes())
-        .to_hex()
-        .to_string()
-}
-
-/// Verify a keyed BLAKE3 request signature in constant time.
-pub fn verify_bridge_request(
-    key: &[u8; 32],
-    method: &str,
-    path: &str,
-    timestamp: i64,
-    nonce: &str,
-    body: &[u8],
-    provided_sig_hex: &str,
-) -> bool {
-    let expected = sign_bridge_request(key, method, path, timestamp, nonce, body);
-    if expected.len() != provided_sig_hex.len() {
-        return false;
-    }
-    bool::from(expected.as_bytes().ct_eq(provided_sig_hex.as_bytes()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,30 +81,5 @@ mod tests {
         let digest = hash_token(&token);
         assert!(verify_token(&token, &digest));
         assert!(!verify_token("invalid-token", &digest));
-    }
-
-    #[test]
-    fn bridge_request_signature_roundtrip() {
-        let secret = generate_pairing_token();
-        let key = derive_device_key(&secret);
-        let sig = sign_bridge_request(&key, "POST", "/api/v1/clipboard", 1700000000, "n1", b"hi");
-        assert!(verify_bridge_request(
-            &key,
-            "POST",
-            "/api/v1/clipboard",
-            1700000000,
-            "n1",
-            b"hi",
-            &sig
-        ));
-        assert!(!verify_bridge_request(
-            &key,
-            "POST",
-            "/api/v1/clipboard",
-            1700000000,
-            "n1",
-            b"tampered",
-            &sig
-        ));
     }
 }

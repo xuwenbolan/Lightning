@@ -1,0 +1,11 @@
+# The toolchain every build uses: local, CI and the release job. Without this pin CI ran
+# whatever "stable" meant that day, so a new clippy lint could turn main red without a code
+# change, and the release was built with a compiler nothing had been tested on.
+#
+# Bump on purpose, in its own change: set `channel` here and `rust-version` in Cargo.toml and
+# apps/desktop/src-tauri/Cargo.toml to the same minor (packaging/scripts/check_versions.py
+# enforces it), then fix what the new clippy reports.
+[toolchain]
+channel = "1.96.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

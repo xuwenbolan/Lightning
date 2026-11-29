@@ -2,16 +2,19 @@ import { useState } from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
-  Check,
   CheckCircle2,
   Cloud,
-  Copy,
+  FolderSearch,
   History,
   Link2,
   Radio,
+  X,
   XCircle,
 } from "lucide-react";
+import { CopyButton } from "@/components/CopyButton";
+import { ErrorText } from "@/components/ErrorText";
 import {
+  ConfirmButton,
   EmptyState,
   Group,
   IconButton,
@@ -19,13 +22,39 @@ import {
   PushButton,
   Row,
   Segmented,
+  tabId,
   Toolbar,
 } from "@/components/ui/primitives";
 import { FileThumb } from "@/components/FileThumb";
-import { api, type ShareRecord, type TransferProgressEvent } from "@/lib/tauri";
-import { dictionaries, type Dictionary, type SupportedLocale } from "@/lib/i18n";
-import { channelLabel, fileIcon, relativeTime } from "@/lib/present";
+import { announce } from "@/lib/announce";
+import {
+  fileGoneError,
+  toErrorCode,
+  transferProblem,
+  toProblem,
+  type Problem,
+} from "@/lib/errors";
+import { useAction } from "@/lib/hooks";
+import {
+  api,
+  isTauri,
+  type IncomingOffer,
+  type OutgoingOffer,
+  type ShareRecord,
+  type TransferProgressEvent,
+} from "@/lib/tauri";
+import { dictionaries, fmt, plural, type Dictionary, type SupportedLocale } from "@/lib/i18n";
+import {
+  channelLabel,
+  fileIcon,
+  hasPassword,
+  isExpired,
+  relativeTime,
+  revealLabel,
+} from "@/lib/present";
 import { formatBytes } from "@/lib/utils";
+
+const PANEL_ID = "activity-panel";
 
 const RUNNING: TransferProgressEvent["state"][] = [
   "queued",
@@ -58,36 +87,75 @@ function transferStateLabel(t: Dictionary, state: TransferProgressEvent["state"]
   return map[state];
 }
 
+/** Requests the user can still say yes to (`IncomingState::can_accept`). */
+const OPEN_REQUEST: IncomingOffer["state"][] = ["pending", "ignored", "failed"];
+/** Sends that are still under way (not `OutgoingState::is_final`). */
+const OPEN_SEND: OutgoingOffer["state"][] = ["queued", "waiting", "accepted", "failed"];
+
+function sendStateLabel(t: Dictionary, state: OutgoingOffer["state"]): string {
+  const map: Record<OutgoingOffer["state"], string> = {
+    queued: t.offerQueued,
+    waiting: t.offerWaiting,
+    accepted: t.offerAccepted,
+    failed: t.offerFailed,
+    delivered: t.stateCompleted,
+    refused: t.offerRefused,
+    cancelled: t.stateCancelled,
+    expired: t.statusExpired,
+  };
+  return map[state];
+}
+
 export function ActivityPage({
   locale,
+  platform,
   shares,
   transfers,
-  onRefresh,
+  incoming,
+  outgoing,
+  slowRelay,
+  onShareStopped,
 }: {
   locale: SupportedLocale;
+  platform: string;
   shares: ShareRecord[];
   transfers: TransferProgressEvent[];
-  onRefresh: () => void;
+  /** Requests others made to this device, and this device's direct sends. */
+  incoming: IncomingOffer[];
+  outgoing: OutgoingOffer[];
+  /** Transfers the core found to be on a slow relay, by task id. */
+  slowRelay: ReadonlySet<string>;
+  onShareStopped: () => void;
 }) {
   const t = dictionaries[locale];
   const [tab, setTab] = useState<"transfers" | "shares">("transfers");
   const [scrolled, setScrolled] = useState(false);
 
+  // Running transfers keep the order they started in (rows must not swap while two of them
+  // report progress in turn); finished ones are listed by when they ended.
   const running = transfers.filter((tr) => RUNNING.includes(tr.state));
-  const finished = transfers.filter((tr) => !RUNNING.includes(tr.state));
+  const finished = transfers
+    .filter((tr) => !RUNNING.includes(tr.state))
+    .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+  const requests = incoming.filter((offer) => OPEN_REQUEST.includes(offer.state));
+  const sends = outgoing.filter((offer) => OPEN_SEND.includes(offer.state));
+  const waiting = running.length + requests.length;
   const activeShares = shares.filter((s) => s.status === "active");
   const endedShares = shares.filter((s) => s.status !== "active");
 
   return (
     <div className="lt-page">
-      <Toolbar title={t.navActivity} scrolled={scrolled}>
+      <Toolbar title={t.navActivity} scrolled={scrolled} align="center">
         <Segmented
+          kind="tabs"
+          controls={PANEL_ID}
+          label={t.navActivity}
           value={tab}
           onChange={setTab}
           options={[
             {
               value: "transfers",
-              label: running.length ? `${t.tabTransfers} · ${running.length}` : t.tabTransfers,
+              label: waiting ? `${t.tabTransfers} · ${waiting}` : t.tabTransfers,
             },
             {
               value: "shares",
@@ -98,9 +166,14 @@ export function ActivityPage({
       </Toolbar>
 
       <div className="lt-scroll" onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}>
-        <div className="lt-column">
+        <div
+          id={PANEL_ID}
+          role="tabpanel"
+          aria-labelledby={tabId(PANEL_ID, tab)}
+          className="lt-column"
+        >
           {tab === "transfers" ? (
-            transfers.length === 0 ? (
+            transfers.length === 0 && requests.length === 0 && sends.length === 0 ? (
               <EmptyState
                 icon={History}
                 title={t.emptyTransfers}
@@ -108,6 +181,26 @@ export function ActivityPage({
               />
             ) : (
               <>
+                {requests.length > 0 && (
+                  <>
+                    <div className="lt-caption">{t.requestsTitle}</div>
+                    <Group>
+                      {requests.map((offer) => (
+                        <RequestRow key={offer.id} t={t} offer={offer} />
+                      ))}
+                    </Group>
+                  </>
+                )}
+                {sends.length > 0 && (
+                  <>
+                    <div className="lt-caption">{t.sendingTitle}</div>
+                    <Group>
+                      {sends.map((offer) => (
+                        <SendRow key={offer.id} t={t} offer={offer} />
+                      ))}
+                    </Group>
+                  </>
+                )}
                 {running.length > 0 && (
                   <>
                     <div className="lt-caption">{t.activityRunning}</div>
@@ -123,7 +216,14 @@ export function ActivityPage({
                     <div className="lt-caption">{t.activityRecent}</div>
                     <Group>
                       {finished.map((tr) => (
-                        <FinishedRow key={tr.task_id} t={t} locale={locale} tr={tr} />
+                        <FinishedRow
+                          key={tr.task_id}
+                          t={t}
+                          locale={locale}
+                          tr={tr}
+                          slowRelay={slowRelay.has(tr.task_id)}
+                          revealLabel={revealLabel(t, platform)}
+                        />
                       ))}
                     </Group>
                   </>
@@ -139,7 +239,14 @@ export function ActivityPage({
                   <div className="lt-caption">{t.activitySharing}</div>
                   <Group>
                     {activeShares.map((s) => (
-                      <ShareRow key={s.id} t={t} locale={locale} share={s} onRefresh={onRefresh} />
+                      <ShareRow
+                        key={s.id}
+                        t={t}
+                        locale={locale}
+                        share={s}
+                        revealLabel={revealLabel(t, platform)}
+                        onStopped={onShareStopped}
+                      />
                     ))}
                   </Group>
                 </>
@@ -149,7 +256,14 @@ export function ActivityPage({
                   <div className="lt-caption">{t.activityEnded}</div>
                   <Group>
                     {endedShares.map((s) => (
-                      <ShareRow key={s.id} t={t} locale={locale} share={s} onRefresh={onRefresh} />
+                      <ShareRow
+                        key={s.id}
+                        t={t}
+                        locale={locale}
+                        share={s}
+                        revealLabel={revealLabel(t, platform)}
+                        onStopped={onShareStopped}
+                      />
                     ))}
                   </Group>
                 </>
@@ -162,12 +276,169 @@ export function ActivityPage({
   );
 }
 
-function RunningRow({ t, tr }: { t: Dictionary; tr: TransferProgressEvent }) {
-  const fraction = tr.total_bytes > 0 ? tr.bytes_done / tr.total_bytes : undefined;
+/**
+ * Which way a transfer goes, as the first thing on its detail line: an arrow to scan by and a
+ * word to read, so sent and received are told apart without hunting for a glyph. The word
+ * only claims what is true: "sent" / "received" once completed, "sending" / "receiving" while
+ * data is moving; in every other state (waiting, connecting, failed, cancelled) the transfer
+ * is named by its direction alone and the state follows on the same line.
+ */
+function Direction({ t, tr }: { t: Dictionary; tr: TransferProgressEvent }) {
+  const sending = tr.direction === "send";
+  const Arrow = sending ? ArrowUpRight : ArrowDownLeft;
+  const word =
+    tr.state === "completed"
+      ? sending
+        ? t.directionSent
+        : t.directionReceived
+      : tr.state === "transferring"
+        ? sending
+          ? t.directionSending
+          : t.directionReceiving
+        : sending
+          ? t.directionOutgoing
+          : t.directionIncoming;
+  return (
+    <span className="lt-direction">
+      <Arrow aria-hidden strokeWidth={2} />
+      {word}
+    </span>
+  );
+}
+
+/** Something someone offered to send here: what it is, who it is from, take it or not. */
+function RequestRow({ t, offer }: { t: Dictionary; offer: IncomingOffer }) {
+  const accept = useAction(async () => {
+    await api.acceptOffer(offer.id);
+  });
+  const ignore = useAction(async () => {
+    await api.ignoreOffer(offer.id);
+  });
+  const { summary } = offer;
+  const failed = offer.state === "failed" && offer.error_code;
   const meta = [
-    tr.total_bytes > 0
-      ? `${formatBytes(tr.bytes_done)} / ${formatBytes(tr.total_bytes)}`
-      : transferStateLabel(t, tr.state),
+    fmt(t.requestFrom, { name: offer.shown_name }),
+    // The sender's word for what it holds; the content is checked against it on download.
+    summary.total_bytes > 0 ? formatBytes(summary.total_bytes) : null,
+    offer.not_in_people ? t.requestNotInPeople : null,
+    offer.state === "ignored" ? t.requestIgnored : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const problem = accept.problem ?? ignore.problem;
+  return (
+    <Row
+      leading={<FileThumb path={null} icon={fileIcon(summary.name, summary.is_dir)} />}
+      label={summary.name}
+      title={summary.name}
+      description={
+        <>
+          {meta}
+          {failed && (
+            <ErrorText
+              t={t}
+              problem={{ code: toErrorCode(offer.error_code), detail: "" }}
+              live={false}
+              className="lt-row-status"
+            />
+          )}
+          {problem && <ErrorText t={t} problem={problem} className="lt-row-status" />}
+        </>
+      }
+    >
+      {offer.state === "pending" && (
+        <PushButton disabled={ignore.pending || accept.pending} onClick={() => ignore.run()}>
+          {t.requestIgnore}
+        </PushButton>
+      )}
+      <PushButton
+        variant="primary"
+        disabled={accept.pending || ignore.pending}
+        onClick={() => accept.run()}
+      >
+        {t.requestAccept}
+      </PushButton>
+    </Row>
+  );
+}
+
+/** A direct send that has not reached its end yet. */
+function SendRow({ t, offer }: { t: Dictionary; offer: OutgoingOffer }) {
+  const [problem, setProblem] = useState<Problem | null>(null);
+  const meta = [
+    fmt(t.sendTo, { name: offer.peer_name }),
+    sendStateLabel(t, offer.state),
+    offer.total_bytes > 0 ? formatBytes(offer.total_bytes) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <Row
+      leading={<FileThumb path={offer.local_path} icon={fileIcon(offer.name)} />}
+      label={offer.name}
+      title={offer.name}
+      description={
+        <>
+          <span className="lt-direction">
+            <ArrowUpRight aria-hidden strokeWidth={2} />
+            {meta}
+          </span>
+          {offer.state === "failed" && offer.error_code && (
+            <ErrorText
+              t={t}
+              problem={{ code: toErrorCode(offer.error_code), detail: "" }}
+              live={false}
+              className="lt-row-status"
+            />
+          )}
+          {problem && <ErrorText t={t} problem={problem} className="lt-row-status" />}
+        </>
+      }
+    >
+      <ConfirmButton
+        label={t.cancelSend}
+        cancelLabel={t.pairKeep}
+        confirmLabel={t.confirmCancelSend}
+        onConfirm={async () => {
+          setProblem(null);
+          try {
+            await api.cancelOffer(offer.id);
+          } catch (error) {
+            setProblem(toProblem(error));
+          }
+        }}
+      />
+    </Row>
+  );
+}
+
+/**
+ * A receive of a compact link has no name until the share's list of contents arrives (and
+ * never gets one if it fails before that).
+ */
+function withName(t: Dictionary, tr: TransferProgressEvent): TransferProgressEvent {
+  return tr.name ? tr : { ...tr, name: t.unnamedReceive };
+}
+
+function RunningRow({ t, tr: row }: { t: Dictionary; tr: TransferProgressEvent }) {
+  const tr = withName(t, row);
+  // What `cancel_transfer` can stop: a receive, a send while its files are read, an
+  // OpenList upload (the core deletes what the server kept), and either direction over the
+  // LAN bridge (the bridge stops the phone's upload or download and removes a partial file).
+  const cancellable =
+    tr.direction === "receive" ||
+    tr.phase === "preparing" ||
+    tr.channel === "open_list" ||
+    tr.channel === "lan_bridge";
+  const cancel = useAction(async () => {
+    await api.cancelTransfer(tr.task_id);
+  });
+  const fraction = tr.total_bytes > 0 ? tr.bytes_done / tr.total_bytes : undefined;
+  const sized = tr.total_bytes > 0;
+  const meta = [
+    // The byte count speaks for a transfer that is moving; any other state is spelled out.
+    sized && tr.state === "transferring" ? null : transferStateLabel(t, tr.state),
+    sized ? `${formatBytes(tr.bytes_done)} / ${formatBytes(tr.total_bytes)}` : null,
     tr.speed_bps > 0 ? `${formatBytes(tr.speed_bps)}/s` : null,
     tr.channel !== "unknown" ? channelLabel(t, tr.channel) : null,
   ]
@@ -177,28 +448,75 @@ function RunningRow({ t, tr }: { t: Dictionary; tr: TransferProgressEvent }) {
     <Row
       leading={<FileThumb path={tr.local_path} icon={fileIcon(tr.name)} />}
       label={tr.name}
+      title={tr.name}
       description={
-        <span className="flex flex-col gap-1.5" style={{ paddingTop: 3 }}>
-          <Progress value={tr.state === "transferring" ? fraction : undefined} label={tr.name} />
-          <span>{meta}</span>
+        <span className="lt-progress-block">
+          {/* Moving or paused, the bar shows how far it got; before that it only says "busy". */}
+          <Progress
+            value={tr.state === "transferring" || tr.state === "paused" ? fraction : undefined}
+            label={tr.name}
+          />
+          <span>
+            <Direction t={t} tr={tr} /> · {meta}
+          </span>
+          {cancel.problem && (
+            <ErrorText t={t} problem={cancel.problem} className="lt-row-status" />
+          )}
         </span>
       }
-    />
+    >
+      {cancellable && isTauri() && (
+        <IconButton
+          aria-label={fmt(t.stopTransfer, { name: tr.name })}
+          title={fmt(t.stopTransfer, { name: tr.name })}
+          disabled={cancel.pending}
+          onClick={() => void cancel.run()}
+        >
+          <X className="h-3.5 w-3.5" />
+        </IconButton>
+      )}
+    </Row>
   );
 }
 
 function FinishedRow({
   t,
   locale,
-  tr,
+  tr: row,
+  slowRelay,
+  revealLabel,
 }: {
   t: Dictionary;
   locale: SupportedLocale;
   tr: TransferProgressEvent;
+  slowRelay: boolean;
+  /** Name of the "show in file manager" action. */
+  revealLabel: string;
 }) {
+  const tr = withName(t, row);
   const ok = tr.state === "completed";
-  const Direction = tr.direction === "send" ? ArrowUpRight : ArrowDownLeft;
+  // Rust finds the file by the transfer's id; a record without a local path (still running,
+  // failed, an old record, a file sent from elsewhere) has nothing to show.
+  const hasFile = ok && !!tr.local_path && isTauri();
+  const reveal = useAction(async () => {
+    try {
+      await api.revealTransfer(tr.task_id);
+    } catch (error) {
+      throw fileGoneError(error);
+    }
+  });
+  const open = useAction(async () => {
+    try {
+      // Programs, scripts and unknown types are revealed instead of run: say so, since the
+      // user asked for something else.
+      if ((await api.openTransfer(tr.task_id)) === "revealed") announce(t.openRevealedInstead);
+    } catch (error) {
+      throw fileGoneError(error);
+    }
+  });
+  const problem = reveal.problem ?? open.problem;
   const meta = [
+    ok ? null : transferStateLabel(t, tr.state),
     tr.total_bytes > 0 ? formatBytes(tr.total_bytes) : null,
     tr.channel !== "unknown" ? channelLabel(t, tr.channel) : null,
     relativeTime(locale, tr.updated_at),
@@ -209,29 +527,58 @@ function FinishedRow({
     <Row
       leading={<FileThumb path={tr.local_path} icon={fileIcon(tr.name)} />}
       label={
-        <span className="inline-flex max-w-full items-center gap-1.5">
-          <span className="lt-truncate">{tr.name}</span>
-          <Direction
-            className="h-3.5 w-3.5 shrink-0"
-            style={{ color: "var(--label-3)" }}
-            aria-label={tr.direction === "send" ? t.directionSent : t.directionReceived}
-          />
-        </span>
+        hasFile ? (
+          <button
+            type="button"
+            className="lt-row-open"
+            title={fmt(t.openFile, { name: tr.name })}
+            disabled={open.pending}
+            onClick={() => {
+              reveal.clearProblem();
+              void open.run();
+            }}
+          >
+            {tr.name}
+          </button>
+        ) : (
+          tr.name
+        )
       }
-      description={ok ? meta : (tr.error ?? transferStateLabel(t, tr.state))}
+      title={hasFile ? undefined : tr.name}
+      description={
+        <>
+          <Direction t={t} tr={tr} /> · {meta}
+          {slowRelay && <span className="lt-row-status">{t.slowRelayHint}</span>}
+          {tr.state === "failed" && (tr.error || tr.error_code) && (
+            <ErrorText
+              t={t}
+              problem={transferProblem(tr)}
+              live={false}
+              className="lt-row-status"
+            />
+          )}
+          {problem && <ErrorText t={t} problem={problem} className="lt-row-status" />}
+        </>
+      }
+      onDoubleClick={hasFile ? () => void open.run() : undefined}
     >
+      {hasFile && (
+        <IconButton
+          aria-label={revealLabel}
+          title={revealLabel}
+          disabled={reveal.pending}
+          onClick={() => {
+            open.clearProblem();
+            void reveal.run();
+          }}
+        >
+          <FolderSearch className="h-3.5 w-3.5" />
+        </IconButton>
+      )}
       {ok ? (
-        <CheckCircle2
-          className="h-4 w-4"
-          style={{ color: "var(--ok)" }}
-          aria-label={t.stateCompleted}
-        />
+        <CheckCircle2 className="lt-ok-text h-4 w-4" aria-label={t.stateCompleted} />
       ) : (
-        <XCircle
-          className="h-4 w-4"
-          style={{ color: "var(--danger)" }}
-          aria-label={transferStateLabel(t, tr.state)}
-        />
+        <XCircle className="lt-danger-text h-4 w-4" aria-label={transferStateLabel(t, tr.state)} />
       )}
     </Row>
   );
@@ -241,29 +588,42 @@ function ShareRow({
   t,
   locale,
   share,
-  onRefresh,
+  revealLabel,
+  onStopped,
 }: {
   t: Dictionary;
   locale: SupportedLocale;
   share: ShareRecord;
-  onRefresh: () => void;
+  revealLabel: string;
+  onStopped: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [stopProblem, setStopProblem] = useState<Problem | null>(null);
+  const reveal = useAction(async () => {
+    try {
+      await api.revealShare(share.id);
+    } catch (error) {
+      throw fileGoneError(error);
+    }
+  });
   const active = share.status === "active";
   const viaOpenList = share.mode === "open_list_archive";
   const downloads = share.policy.max_downloads
-    ? t.shareDownloadsOf
-        .replace("{n}", String(share.downloads))
-        .replace("{max}", String(share.policy.max_downloads))
-    : t.shareDownloads.replace("{n}", String(share.downloads));
+    ? fmt(t.shareDownloadsOf, { n: share.downloads, max: share.policy.max_downloads })
+    : plural(locale, t.shareDownloads, share.downloads);
+  // A share whose time has passed is over, even in the minute before the core sweeps it;
+  // "expires 2 minutes ago" would be nonsense.
+  const expired = isExpired(share);
   const meta = active
     ? [
         viaOpenList ? t.methodOpenList : t.methodDirect,
         formatBytes(share.total_bytes),
+        hasPassword(share) ? t.limitsSummaryPassword : null,
         !viaOpenList ? downloads : null,
-        share.policy.expires_at
-          ? t.shareExpiresRel.replace("{t}", relativeTime(locale, share.policy.expires_at))
-          : t.limitsSummaryNever,
+        expired
+          ? t.statusExpired
+          : share.policy.expires_at
+            ? fmt(t.shareExpiresRel, { t: relativeTime(locale, share.policy.expires_at) })
+            : t.limitsSummaryNever,
       ]
     : [
         shareStatusLabel(t, share.status),
@@ -279,31 +639,45 @@ function ShareRow({
           icon={viaOpenList ? Cloud : Radio}
         />
       }
-      label={<span style={active ? undefined : { color: "var(--label-2)" }}>{share.name}</span>}
-      description={meta.filter(Boolean).join(" · ")}
+      label={<span className={active ? undefined : "lt-secondary"}>{share.name}</span>}
+      title={share.name}
+      description={
+        <>
+          {meta.filter(Boolean).join(" · ")}
+          {stopProblem && <ErrorText t={t} problem={stopProblem} className="lt-row-status" />}
+          {reveal.problem && (
+            <ErrorText t={t} problem={reveal.problem} className="lt-row-status" />
+          )}
+        </>
+      }
     >
+      {isTauri() && share.source_paths.length > 0 && (
+        <IconButton
+          aria-label={revealLabel}
+          title={revealLabel}
+          disabled={reveal.pending}
+          onClick={() => void reveal.run()}
+        >
+          <FolderSearch className="h-3.5 w-3.5" />
+        </IconButton>
+      )}
       {active && (
         <>
-          <IconButton
-            aria-label={t.copyLink}
-            title={copied ? t.copied : t.copyLink}
-            onClick={async () => {
-              await navigator.clipboard.writeText(share.share_uri);
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1400);
+          {!expired && <CopyButton t={t} value={share.share_uri} label={t.copyLink} />}
+          <ConfirmButton
+            label={t.stopShare}
+            cancelLabel={t.cancel}
+            confirmLabel={t.confirmStopShare}
+            onConfirm={async () => {
+              setStopProblem(null);
+              try {
+                await api.revokeShare(share.id);
+                onStopped();
+              } catch (e) {
+                setStopProblem(toProblem(e));
+              }
             }}
-          >
-            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-          </IconButton>
-          <PushButton
-            className="lt-btn-danger"
-            onClick={async () => {
-              await api.revokeShare(share.id);
-              onRefresh();
-            }}
-          >
-            {t.stopShare}
-          </PushButton>
+          />
         </>
       )}
     </Row>

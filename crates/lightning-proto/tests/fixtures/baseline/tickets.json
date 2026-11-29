@@ -1,0 +1,26 @@
+[
+  {
+    "kind": "p2p",
+    "share_id": "10000000-0000-4000-8000-000000000003",
+    "blob_ticket": "blobaaaa1234",
+    "name": "report.pdf",
+    "is_dir": false,
+    "requires_password": true
+  },
+  {
+    "kind": "open_list_e2ee",
+    "share_id": "10000000-0000-4000-8000-000000000004",
+    "remote_path": "lightning-drop/abc/photos.zip.lightning-e2ee",
+    "key_b64": "a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2U",
+    "file_name": "photos.zip",
+    "is_zip": true,
+    "total_bytes": 987654321
+  },
+  {
+    "kind": "open_list_direct",
+    "share_id": "10000000-0000-4000-8000-00000000000b",
+    "download_url": "https://alist.example.com/d/lightning-drop/abc/a.txt?sign=xyz",
+    "file_name": "a.txt",
+    "total_bytes": 12
+  }
+]

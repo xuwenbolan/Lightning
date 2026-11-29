@@ -2,10 +2,16 @@
   "name": "Lightning (Rust + Tauri 2)",
   "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
   "features": {
+    // Keep in step with .node-version, which CI and the release job read.
     "ghcr.io/devcontainers/features/node:1": { "version": "24" }
   },
-  "hostRequirements": { "cpus": 8 },
-  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf && rustup component add rustfmt clippy && (cd apps/desktop && npm install)",
+  // 4 cores is what a default Codespace has; asking for more makes it refuse to start.
+  "hostRequirements": { "cpus": 4 },
+  // Vite dev server (`npm run dev`).
+  "forwardPorts": [1420],
+  // The Rust toolchain itself comes from rust-toolchain.toml; `npm ci` installs exactly what
+  // package-lock.json says, like CI does.
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf && rustup toolchain install --no-self-update && (cd apps/desktop && npm ci)",
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer", "tauri-apps.tauri-vscode"]

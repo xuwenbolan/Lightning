@@ -12,6 +12,7 @@ use std::{
     time::SystemTime,
 };
 
+use crate::files::KnownFiles;
 use lightning_core::LightningService;
 use percent_encoding::percent_decode_str;
 use tauri::http::{header, Request, Response, StatusCode};
@@ -21,33 +22,60 @@ pub const SCHEME: &str = "thumb";
 const DEFAULT_SIZE: u32 = 96;
 const MAX_SIZE: u32 = 512;
 const CACHE_ENTRIES: usize = 256;
+/// The Shell may hand back a larger bitmap than asked for, so the entry count alone does not
+/// bound the memory.
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 type CacheKey = (PathBuf, u32, Option<SystemTime>, u64);
-type CacheState = (HashMap<CacheKey, Arc<Vec<u8>>>, VecDeque<CacheKey>);
 
-/// Small in-memory LRU of encoded PNGs. The OS keeps its own on-disk caches, so this only saves
-/// re-rendering while the user scrolls the same list.
 #[derive(Default)]
+struct CacheState {
+    images: HashMap<CacheKey, Arc<Vec<u8>>>,
+    /// Oldest first.
+    order: VecDeque<CacheKey>,
+    bytes: usize,
+}
+
+/// Small in-memory cache of encoded PNGs, oldest out first. The OS keeps its own on-disk
+/// caches, so this only saves re-rendering while the user scrolls the same list.
 struct ThumbnailCache {
-    inner: Mutex<CacheState>,
+    max_entries: usize,
+    max_bytes: usize,
+    state: Mutex<CacheState>,
 }
 
 impl ThumbnailCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            state: Mutex::default(),
+        }
+    }
+
     fn get(&self, key: &CacheKey) -> Option<Arc<Vec<u8>>> {
-        self.inner.lock().ok()?.0.get(key).cloned()
+        self.state.lock().ok()?.images.get(key).cloned()
     }
 
     fn put(&self, key: CacheKey, png: Arc<Vec<u8>>) {
-        let Ok(mut guard) = self.inner.lock() else {
+        // One huge image is not worth emptying the cache for.
+        if png.len() > self.max_bytes / 4 {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let (map, order) = &mut *guard;
-        if map.insert(key.clone(), png).is_none() {
-            order.push_back(key);
+        state.bytes += png.len();
+        match state.images.insert(key.clone(), png) {
+            Some(replaced) => state.bytes -= replaced.len(),
+            None => state.order.push_back(key),
         }
-        while order.len() > CACHE_ENTRIES {
-            if let Some(old) = order.pop_front() {
-                map.remove(&old);
+        while state.order.len() > self.max_entries || state.bytes > self.max_bytes {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = state.images.remove(&oldest) {
+                state.bytes -= evicted.len();
             }
         }
     }
@@ -55,8 +83,13 @@ impl ThumbnailCache {
 
 /// Handle one `thumb://localhost/<percent-encoded path>?size=<px>` request.
 /// Blocking: call it from a blocking thread.
-pub fn serve(service: &LightningService, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
-    static CACHE: LazyLock<ThumbnailCache> = LazyLock::new(ThumbnailCache::default);
+pub fn serve(
+    known: &KnownFiles,
+    service: &LightningService,
+    request: &Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    static CACHE: LazyLock<ThumbnailCache> =
+        LazyLock::new(|| ThumbnailCache::new(CACHE_ENTRIES, CACHE_BYTES));
     let cache = &*CACHE;
     let uri = request.uri();
     let raw = uri.path().trim_start_matches('/');
@@ -71,8 +104,9 @@ pub fn serve(service: &LightningService, request: &Request<Vec<u8>>) -> Response
         .unwrap_or(DEFAULT_SIZE)
         .clamp(16, MAX_SIZE);
 
-    // The webview may only preview files the app itself sent or received, never arbitrary paths.
-    if !is_known_path(service, &path) {
+    // The webview may only preview files the app itself sent or received, never arbitrary
+    // paths. Answered from memory: a list of rows asks once per row.
+    if !known.contains(service, &path) {
         return status(StatusCode::FORBIDDEN);
     }
     let Ok(meta) = std::fs::metadata(&path) else {
@@ -90,11 +124,12 @@ pub fn serve(service: &LightningService, request: &Request<Vec<u8>>) -> Response
             None => return status(StatusCode::NOT_FOUND),
         },
     };
+    // No CORS header: the previews are for `<img>` in the app's own pages, and no other
+    // origin has any business reading them.
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/png")
         .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(png.as_ref().clone())
         .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR))
 }
@@ -105,16 +140,16 @@ fn status(code: StatusCode) -> Response<Vec<u8>> {
     res
 }
 
-fn is_known_path(service: &LightningService, path: &Path) -> bool {
-    let in_transfers = service
-        .list_transfers(500)
-        .is_ok_and(|list| list.iter().any(|t| t.local_path.as_deref() == Some(path)));
-    in_transfers
-        || service.list_shares().is_ok_and(|list| {
-            list.iter()
-                .flat_map(|s| s.source_paths.iter())
-                .any(|p| Path::new(p) == path)
-        })
+/// What became of a Quick Look request, shared between the thread that waits for it and the
+/// completion handler Quick Look calls on a thread of its own.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuickLook {
+    Pending,
+    /// The handler ran; `true` when the image was written.
+    Finished(bool),
+    /// The waiter gave up. An image written from now on is the handler's to delete.
+    Abandoned,
 }
 
 #[cfg(target_os = "macos")]
@@ -128,14 +163,16 @@ fn render_png(path: &Path, size: u32) -> Option<Vec<u8>> {
         QLThumbnailGenerator,
     };
     use objc2_uniform_type_identifiers::UTType;
+    use std::sync::{Condvar, PoisonError};
     use std::time::Duration;
 
     let out = std::env::temp_dir().join(format!("lightning-thumb-{}.png", uuid::Uuid::new_v4()));
-    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let shared = Arc::new((Mutex::new(QuickLook::Pending), Condvar::new()));
 
     // SAFETY: plain Foundation / QuickLookThumbnailing calls with valid, retained arguments. The
-    // completion block only sends on a channel, and is retained by the generator until called.
-    unsafe {
+    // completion block only touches the shared state and the output file, and is retained by
+    // the generator until called.
+    let (generator, request) = unsafe {
         let file_url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
         let out_url = NSURL::fileURLWithPath(&NSString::from_str(out.to_str()?));
         let png_type = UTType::typeWithIdentifier(&NSString::from_str("public.png"))?;
@@ -149,17 +186,54 @@ fn render_png(path: &Path, size: u32) -> Option<Vec<u8>> {
                 // Content previews only; no generic file-type icons.
                 QLThumbnailGenerationRequestRepresentationTypes::Thumbnail,
             );
-        let done = RcBlock::new(move |err: *mut NSError| {
-            let _ = tx.send(err.is_null());
+        let done = RcBlock::new({
+            let (shared, out) = (shared.clone(), out.clone());
+            move |err: *mut NSError| {
+                let (state, finished) = &*shared;
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if *state == QuickLook::Pending {
+                    *state = QuickLook::Finished(err.is_null());
+                    finished.notify_one();
+                } else {
+                    // Nobody is waiting any more: without this a late result would stay in
+                    // the temporary folder for good.
+                    let _ = std::fs::remove_file(&out);
+                }
+            }
         });
-        QLThumbnailGenerator::sharedGenerator()
-            .saveBestRepresentationForRequest_toFileAtURL_asContentType_completionHandler(
-                &request, &out_url, &png_type, &done,
-            );
-    }
+        let generator = QLThumbnailGenerator::sharedGenerator();
+        generator.saveBestRepresentationForRequest_toFileAtURL_asContentType_completionHandler(
+            &request, &out_url, &png_type, &done,
+        );
+        (generator, request)
+    };
 
-    let ok = rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false);
-    let bytes = if ok { std::fs::read(&out).ok() } else { None };
+    let (state, finished) = &*shared;
+    let waiting = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut state, _) = finished
+        .wait_timeout_while(waiting, Duration::from_secs(10), |state| {
+            *state == QuickLook::Pending
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+    let written = match *state {
+        QuickLook::Finished(written) => written,
+        _ => {
+            *state = QuickLook::Abandoned;
+            false
+        }
+    };
+    let abandoned = *state == QuickLook::Abandoned;
+    drop(state);
+    if abandoned {
+        // Stop the work instead of letting it run on for a result nobody will read.
+        // SAFETY: `generator` and `request` are alive; the call only withdraws the request.
+        unsafe { generator.cancelRequest(&request) };
+    }
+    let bytes = if written {
+        std::fs::read(&out).ok()
+    } else {
+        None
+    };
     let _ = std::fs::remove_file(&out);
     bytes
 }
@@ -288,6 +362,52 @@ fn encode_png(width: u32, height: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(name: &str) -> CacheKey {
+        (PathBuf::from(name), 96, None, 0)
+    }
+
+    #[test]
+    fn the_cache_is_bounded_by_bytes_as_well_as_by_entries() {
+        let cache = ThumbnailCache::new(3, 100);
+        cache.put(key("a"), Arc::new(vec![0; 20]));
+        cache.put(key("b"), Arc::new(vec![0; 20]));
+        cache.put(key("c"), Arc::new(vec![0; 20]));
+        // A fourth entry pushes the oldest out.
+        cache.put(key("d"), Arc::new(vec![0; 20]));
+        assert!(cache.get(&key("a")).is_none());
+        assert!(cache.get(&key("d")).is_some());
+
+        // Three entries fit by count, but not by size: the oldest go until they do.
+        let cache = ThumbnailCache::new(8, 100);
+        for name in ["a", "b", "c", "d", "e"] {
+            cache.put(key(name), Arc::new(vec![0; 25]));
+        }
+        assert!(cache.get(&key("a")).is_none());
+        for name in ["b", "c", "d", "e"] {
+            assert!(cache.get(&key(name)).is_some(), "{name}");
+        }
+        assert_eq!(cache.state.lock().unwrap().bytes, 100);
+    }
+
+    #[test]
+    fn an_oversized_image_is_served_but_not_kept() {
+        let cache = ThumbnailCache::new(8, 100);
+        cache.put(key("small"), Arc::new(vec![0; 10]));
+        cache.put(key("huge"), Arc::new(vec![0; 60]));
+        assert!(cache.get(&key("huge")).is_none());
+        assert!(cache.get(&key("small")).is_some());
+    }
+
+    #[test]
+    fn replacing_an_entry_keeps_the_byte_count_right() {
+        let cache = ThumbnailCache::new(8, 100);
+        cache.put(key("a"), Arc::new(vec![0; 20]));
+        cache.put(key("a"), Arc::new(vec![0; 10]));
+        let state = cache.state.lock().unwrap();
+        assert_eq!(state.bytes, 10);
+        assert_eq!(state.order.len(), 1);
+    }
 
     #[test]
     fn opaque_bitmap_without_alpha_becomes_opaque_rgba() {

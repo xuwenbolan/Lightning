@@ -10,6 +10,8 @@ pub enum ClipboardKind {
     FileRef,
 }
 
+/// Stored as JSON in the `clipboard_history` table and sent between devices, so every field
+/// added after 0.1.0 needs `#[serde(default)]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardItem {
     pub id: Uuid,
@@ -20,9 +22,13 @@ pub struct ClipboardItem {
     /// Optional base64-encoded PNG data for image clipboard sync.
     pub image_b64: Option<String>,
     pub file_name: Option<String>,
+    #[serde(default)]
     pub size_bytes: u64,
+    #[serde(default)]
     pub source_device_id: String,
+    #[serde(default)]
     pub source_device_name: String,
+    #[serde(default)]
     pub pinned: bool,
     pub created_at: DateTime<Utc>,
 }

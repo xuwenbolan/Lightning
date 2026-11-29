@@ -1,14 +1,27 @@
 // Search-first clipboard history, Raycast-style: type to filter, ↑↓ to move, ↩ to copy.
 // Used full-size on the Clipboard page (with a preview pane) and compact in the tray popup.
-import { useEffect, useMemo, useRef, useState } from "react";
+//
+// Keyboard focus never leaves the search field: the list is driven from it (the combobox
+// pattern), and a click on a row selects without taking focus, so mouse and keys can be mixed.
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlignLeft, Clipboard, File, Image, Link2, Pin, Search } from "lucide-react";
-import { Action, EmptyState, SearchField } from "@/components/ui/primitives";
-import { api, type ClipboardItem } from "@/lib/tauri";
-import { dictionaries, type Dictionary, type SupportedLocale } from "@/lib/i18n";
+import { ErrorText } from "@/components/ErrorText";
+import { Action, EmptyState, SearchField, StatusText } from "@/components/ui/primitives";
+import { copyText } from "@/lib/copy";
+import { toProblem, type Problem } from "@/lib/errors";
+import { useLatest } from "@/lib/hooks";
+import { dictionaries, plural, type Dictionary, type SupportedLocale } from "@/lib/i18n";
 import { relativeTime } from "@/lib/present";
-import { formatBytes, isMod, shortcut } from "@/lib/utils";
+import { api, type ClipboardItem } from "@/lib/tauri";
+import { formatBytes, isImeEnter, isMod, keyLabel, shortcut } from "@/lib/utils";
+import type { CoreData } from "@/state/core-data";
 
 const isUrl = (text: string) => /^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(text.trim());
+
+/** How long a deleted entry can be brought back before it is removed for good. */
+const UNDO_MS = 5000;
+/** The preview pane shows this much of an entry; copying always takes all of it. */
+const PREVIEW_CHARS = 20_000;
 
 function itemIcon(item: ClipboardItem) {
   if (item.kind === "image_png") return Image;
@@ -17,9 +30,8 @@ function itemIcon(item: ClipboardItem) {
 }
 
 function itemTitle(t: Dictionary, item: ClipboardItem): string {
-  if (item.text) return item.text.trim().split("\n")[0] || item.text;
-  if (item.kind === "image_png") return item.file_name ?? t.clipboardImage;
-  return item.file_name ?? t.clipboardFile;
+  if (item.text) return item.text.trim().split("\n")[0].slice(0, 400) || item.text.slice(0, 400);
+  return item.file_name ?? itemKind(t, item);
 }
 
 function itemKind(t: Dictionary, item: ClipboardItem): string {
@@ -28,37 +40,51 @@ function itemKind(t: Dictionary, item: ClipboardItem): string {
   return item.text && isUrl(item.text) ? t.clipboardKindLink : t.clipboardKindText;
 }
 
+/** What the action bar says about the last action: a confirmation, or why it failed. */
+type Flash = { text: string; failed?: boolean } | { problem: Problem };
+
 export function ClipboardBrowser({
   locale,
   items,
-  onRefresh,
+  data,
   compact,
   onCopied,
+  resetKey = 0,
 }: {
   locale: SupportedLocale;
   items: ClipboardItem[];
-  onRefresh: () => void;
-  /** Tray popup: no preview pane, no "send typed text" action. */
+  data: Pick<CoreData, "clipboardPinned" | "clipboardRemoved" | "refreshClipboard">;
+  /** Tray popup: no preview pane, no "send typed text" action, no deleting. */
   compact?: boolean;
   onCopied?: () => void;
+  /** Changes when the popup is shown again: start over with an empty search. */
+  resetKey?: number;
 }) {
   const t = dictionaries[locale];
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [flash, setFlash] = useState<string | null>(null);
+  const [flash, setFlash] = useState<Flash | null>(null);
+  /** Deleted, but still within the time it can be undone: hidden from the list, not yet gone. */
+  const [trashed, setTrashed] = useState<ClipboardItem | null>(null);
+  /** A pinned entry the user asked to delete; it takes a second, explicit step. */
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const listId = useId();
+  const optionId = (id: string) => `${listId}-${id}`;
 
-  // Pinned first, then newest first (the core returns newest first already).
+  // Pinned first, then newest first (the core returns them in that order already).
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const matches = items.filter((i) =>
-      [i.text, i.file_name, i.source_device_name].some((v) => v?.toLowerCase().includes(q)),
+    return items.filter(
+      (i) =>
+        i.id !== trashed?.id &&
+        [i.text, i.file_name, i.source_device_name].some((v) => v?.toLowerCase().includes(q)),
     );
-    return [...matches.filter((i) => i.pinned), ...matches.filter((i) => !i.pinned)];
-  }, [items, query]);
+  }, [items, query, trashed]);
 
   const selected = filtered.find((i) => i.id === selectedId) ?? filtered[0] ?? null;
+  const confirming = confirmingId !== null && confirmingId === selected?.id;
 
   useEffect(() => {
     listRef.current
@@ -66,39 +92,117 @@ export function ClipboardBrowser({
       ?.scrollIntoView({ block: "nearest" });
   }, [selected?.id]);
 
-  function notify(text: string) {
-    setFlash(text);
-    setTimeout(() => setFlash(null), 1400);
+  useEffect(() => {
+    if (resetKey === 0) return;
+    setQuery("");
+    setSelectedId(null);
+    setConfirmingId(null);
+    setFlash(null);
+    searchRef.current?.focus();
+  }, [resetKey]);
+
+  const flashTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(flashTimer.current), []);
+  function notify(next: Flash) {
+    setFlash(next);
+    window.clearTimeout(flashTimer.current);
+    // A failure stays until the next message; a confirmation is gone after a moment.
+    const failure = "problem" in next || next.failed;
+    if (!failure) flashTimer.current = window.setTimeout(() => setFlash(null), 1600);
   }
 
   async function copy(item: ClipboardItem | null) {
     if (!item?.text) return;
-    await navigator.clipboard.writeText(item.text);
-    notify(t.copied);
-    onCopied?.();
+    // An entry of the history itself: recording it again is harmless, so the web APIs may
+    // stand in when the native write fails.
+    if (await copyText(item.text, { sensitive: false })) {
+      notify({ text: t.copied });
+      onCopied?.();
+    } else {
+      notify({ text: t.copyFailed, failed: true });
+    }
   }
 
   async function togglePin(item: ClipboardItem | null) {
     if (!item) return;
-    await api.setClipboardPinned(item.id, !item.pinned);
-    onRefresh();
+    try {
+      await api.setClipboardPinned(item.id, !item.pinned);
+      data.clipboardPinned(item.id, !item.pinned);
+    } catch (error) {
+      notify({ problem: toProblem(error) });
+    }
   }
 
-  async function remove(item: ClipboardItem | null) {
+  // Deleting is deferred for a few seconds so it can be undone: the entry leaves the list at
+  // once and the core is told when the time is up, or when the list goes away first.
+  const undoTimer = useRef<number | undefined>(undefined);
+  const finishDelete = useLatest(async (item: ClipboardItem) => {
+    try {
+      await api.deleteClipboard(item.id);
+      data.clipboardRemoved(item.id);
+    } catch (error) {
+      notify({ problem: toProblem(error) });
+    }
+  });
+  const trashedRef = useLatest(trashed);
+  function flushTrash() {
+    window.clearTimeout(undoTimer.current);
+    const item = trashedRef.current;
     if (!item) return;
+    trashedRef.current = null;
+    setTrashed(null);
+    void finishDelete.current(item);
+  }
+  const flush = useLatest(flushTrash);
+  useEffect(() => {
+    const now = () => flush.current();
+    const whenHidden = () => document.visibilityState === "hidden" && now();
+    // Leaving the page, hiding the window or quitting must not bring the entry back.
+    window.addEventListener("pagehide", now);
+    document.addEventListener("visibilitychange", whenHidden);
+    return () => {
+      window.removeEventListener("pagehide", now);
+      document.removeEventListener("visibilitychange", whenHidden);
+      now();
+    };
+  }, [flush]);
+
+  function remove(item: ClipboardItem | null) {
+    if (!item) return;
+    if (item.pinned && confirmingId !== item.id) {
+      setConfirmingId(item.id);
+      return;
+    }
+    setConfirmingId(null);
+    flushTrash();
     const idx = filtered.findIndex((i) => i.id === item.id);
     setSelectedId(filtered[idx + 1]?.id ?? filtered[idx - 1]?.id ?? null);
-    await api.deleteClipboard(item.id);
-    onRefresh();
+    setFlash(null);
+    trashedRef.current = item;
+    setTrashed(item);
+    undoTimer.current = window.setTimeout(flushTrash, UNDO_MS);
+  }
+
+  function undoDelete() {
+    if (!trashed) return;
+    window.clearTimeout(undoTimer.current);
+    trashedRef.current = null;
+    setTrashed(null);
+    setSelectedId(trashed.id);
   }
 
   async function shareTyped() {
     const text = query.trim();
     if (!text) return;
-    await api.pushLocalClipboard(text);
-    setQuery("");
-    notify(t.clipboardShared);
-    onRefresh();
+    try {
+      // The new entry arrives as a `clipboard_received` event; `null` means it was already
+      // the latest entry, so the list is as it should be.
+      await api.pushLocalClipboard(text);
+      setQuery("");
+      notify({ text: t.clipboardShared });
+    } catch (error) {
+      notify({ problem: toProblem(error) });
+    }
   }
 
   function onKeyDown(e: React.KeyboardEvent) {
@@ -111,18 +215,34 @@ export function ClipboardBrowser({
           Math.min(filtered.length - 1, Math.max(0, idx + (e.key === "ArrowDown" ? 1 : -1)))
         ];
       if (next) setSelectedId(next.id);
-    } else if (e.key === "Enter" && isMod(e) && !compact) {
-      e.preventDefault();
-      shareTyped();
+      setConfirmingId(null);
     } else if (e.key === "Enter") {
+      if (isImeEnter(e)) return;
       e.preventDefault();
-      copy(selected);
+      if (isMod(e)) {
+        if (!compact) void shareTyped();
+      } else if (confirming) {
+        remove(selected);
+      } else {
+        void copy(selected);
+      }
     } else if (isMod(e) && e.key.toLowerCase() === "p") {
       e.preventDefault();
-      togglePin(selected);
+      void togglePin(selected);
     } else if (isMod(e) && e.key === "Backspace") {
+      // In a field with text this chord edits the text (delete to the start of the line): it
+      // deletes an entry only when there is nothing to edit, and never in the popup, which
+      // has no Delete action.
+      if (compact || query !== "") return;
       e.preventDefault();
       remove(selected);
+    } else if (isMod(e) && e.key.toLowerCase() === "z" && trashed && query === "") {
+      e.preventDefault();
+      undoDelete();
+    } else if (e.key === "Escape" && confirming) {
+      e.preventDefault();
+      e.stopPropagation();
+      setConfirmingId(null);
     }
   }
 
@@ -140,49 +260,72 @@ export function ClipboardBrowser({
 
   const list = (
     <div ref={listRef} className={compact ? "flex-1 overflow-y-auto px-2 pb-2" : "lt-split-list"}>
-      {filtered.length === 0 ? (
+      {filtered.length === 0 && (
         <EmptyState
           icon={items.length === 0 ? Clipboard : Search}
           title={items.length === 0 ? t.clipboardEmpty : t.clipboardNoMatch}
           description={items.length === 0 ? t.clipboardEmptyDesc : undefined}
         />
-      ) : (
-        <div role="listbox" aria-label={t.clipboardTitle}>
-          {filtered.map((item) => {
-            const Icon = itemIcon(item);
-            return (
-              <div
-                key={item.id}
-                data-id={item.id}
-                role="option"
-                aria-selected={item.id === selected?.id}
-                className="lt-list-item"
-                onClick={() => setSelectedId(item.id)}
-                onDoubleClick={() => copy(item)}
-              >
-                <Icon strokeWidth={1.75} />
-                <div className="lt-list-item-main">
-                  <div className="lt-truncate">{itemTitle(t, item)}</div>
-                  <div className="lt-list-item-sub">
-                    <span className="lt-truncate">
-                      {item.source_device_name} · {relativeTime(locale, item.created_at)}
-                    </span>
-                  </div>
-                </div>
-                {item.pinned && (
-                  <Pin
-                    className="h-3 w-3 shrink-0"
-                    style={{ color: "var(--label-3)" }}
-                    aria-label={t.clipboardPinned}
-                  />
-                )}
-              </div>
-            );
-          })}
-        </div>
       )}
+      {/* Always in the tree: the search field refers to it by id. */}
+      <div id={listId} role="listbox" aria-label={t.clipboardTitle}>
+        {filtered.map((item) => {
+          const Icon = itemIcon(item);
+          return (
+            <div
+              key={item.id}
+              id={optionId(item.id)}
+              data-id={item.id}
+              role="option"
+              aria-selected={item.id === selected?.id}
+              className="lt-list-item"
+              // Keep focus in the search field, so the keys keep working after a click.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setSelectedId(item.id);
+                setConfirmingId(null);
+              }}
+              onDoubleClick={() => copy(item)}
+            >
+              <Icon strokeWidth={1.75} aria-hidden />
+              <div className="lt-list-item-main">
+                <div className="lt-truncate">{itemTitle(t, item)}</div>
+                <div className="lt-list-item-sub">
+                  <span className="lt-truncate">
+                    {item.source_device_name} · {relativeTime(locale, item.created_at)}
+                  </span>
+                </div>
+              </div>
+              {item.kind === "image_png" && item.image_b64 && (
+                <img
+                  className="lt-clip-thumb"
+                  src={`data:image/png;base64,${item.image_b64}`}
+                  alt=""
+                  draggable={false}
+                  loading="lazy"
+                  decoding="async"
+                />
+              )}
+              {item.pinned && <Pin className="lt-pin" aria-label={t.clipboardPinned} />}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
+
+  let status: React.ReactNode;
+  if (confirming) {
+    status = <StatusText>{t.clipboardDeletePinned}</StatusText>;
+  } else if (flash && "problem" in flash) {
+    status = <ErrorText t={t} problem={flash.problem} />;
+  } else if (flash) {
+    status = <StatusText tone={flash.failed ? "danger" : undefined}>{flash.text}</StatusText>;
+  } else if (trashed) {
+    status = <StatusText>{t.clipboardDeleted}</StatusText>;
+  } else {
+    status = <span className="lt-truncate">{plural(locale, t.clipboardCount, items.length)}</span>;
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" onKeyDown={onKeyDown}>
@@ -190,52 +333,89 @@ export function ClipboardBrowser({
         <SearchField
           ref={searchRef}
           autoFocus
-          icon={<Search />}
+          icon={<Search aria-hidden />}
+          role="combobox"
+          aria-label={compact ? t.clipboardSearch : t.clipboardSearchOrType}
+          aria-expanded
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={selected ? optionId(selected.id) : undefined}
           placeholder={compact ? t.clipboardSearch : t.clipboardSearchOrType}
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setConfirmingId(null);
+          }}
         />
       </div>
 
       {compact ? (
         list
       ) : (
-        <div className="lt-split" style={{ borderTop: "var(--hl) solid var(--hair)" }}>
+        <div className="lt-split">
           {list}
-          <div className="lt-split-detail" style={{ paddingTop: 18 }}>
+          <div className="lt-split-detail">
             {selected && <Preview t={t} locale={locale} item={selected} />}
           </div>
         </div>
       )}
 
       <div className="lt-actionbar">
-        <span className="lt-truncate">
-          {flash ?? t.clipboardCount.replace("{n}", String(items.length))}
-        </span>
+        {status}
         <div className="lt-actionbar-actions">
-          {!compact && query.trim() && (
-            <Action label={t.clipboardShareTyped} keys={shortcut("Enter")} onClick={shareTyped} />
+          {confirming ? (
+            <>
+              <Action
+                label={t.cancel}
+                keys={keyLabel("Escape")}
+                onClick={() => setConfirmingId(null)}
+              />
+              <Action
+                label={t.clipboardDelete}
+                keys={keyLabel("Enter")}
+                data-tone="danger"
+                onClick={() => remove(selected)}
+              />
+            </>
+          ) : (
+            <>
+              {trashed && !flash && (
+                <Action
+                  label={t.undo}
+                  keys={query === "" ? shortcut("Z") : undefined}
+                  onClick={undoDelete}
+                />
+              )}
+              {!compact && query.trim() && (
+                <Action
+                  label={t.clipboardShareTyped}
+                  keys={shortcut("Enter")}
+                  onClick={shareTyped}
+                />
+              )}
+              <Action
+                label={selected?.pinned ? t.clipboardUnpin : t.clipboardPin}
+                keys={shortcut("P")}
+                disabled={!selected}
+                onClick={() => togglePin(selected)}
+              />
+              {!compact && (
+                <Action
+                  label={t.clipboardDelete}
+                  // With text in the field the chord edits the text; the button still deletes.
+                  keys={query === "" ? shortcut("Backspace") : undefined}
+                  disabled={!selected}
+                  onClick={() => remove(selected)}
+                />
+              )}
+              <Action
+                label={t.clipboardCopy}
+                keys={keyLabel("Enter")}
+                disabled={!selected?.text}
+                onClick={() => copy(selected)}
+              />
+            </>
           )}
-          <Action
-            label={selected?.pinned ? t.clipboardUnpin : t.clipboardPin}
-            keys={shortcut("P")}
-            disabled={!selected}
-            onClick={() => togglePin(selected)}
-          />
-          {!compact && (
-            <Action
-              label={t.clipboardDelete}
-              keys={shortcut("Backspace")}
-              disabled={!selected}
-              onClick={() => remove(selected)}
-            />
-          )}
-          <Action
-            label={t.clipboardCopy}
-            keys="↩"
-            disabled={!selected?.text}
-            onClick={() => copy(selected)}
-          />
         </div>
       </div>
     </div>
@@ -251,19 +431,21 @@ function Preview({
   locale: SupportedLocale;
   item: ClipboardItem;
 }) {
+  const text = item.text ?? item.file_name ?? "";
+  const cut = text.length > PREVIEW_CHARS;
   return (
     <div className="flex flex-col gap-5">
       {item.kind === "image_png" && item.image_b64 ? (
         <img
           src={`data:image/png;base64,${item.image_b64}`}
-          alt={item.file_name ?? t.clipboardImage}
-          className="max-h-72 max-w-full self-start rounded-md"
-          style={{ border: "var(--hl) solid var(--hair)" }}
+          alt={item.file_name ?? t.clipboardKindImage}
+          className="lt-preview-image"
         />
       ) : (
-        <div className="lt-preview lt-selectable">{item.text ?? item.file_name ?? ""}</div>
+        <div className="lt-preview lt-selectable">{cut ? text.slice(0, PREVIEW_CHARS) : text}</div>
       )}
-      <dl className="lt-meta" style={{ paddingTop: 12, borderTop: "var(--hl) solid var(--hair)" }}>
+      {cut && <p className="lt-note">{t.clipboardPreviewCut}</p>}
+      <dl className="lt-meta">
         <dt>{t.clipboardFrom}</dt>
         <dd>{item.source_device_name}</dd>
         <dt>{t.clipboardCopiedAt}</dt>

@@ -1,118 +1,6 @@
-import React, { useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronsUpDown } from "lucide-react";
 import { cn, comboFromEvent, displayCombo } from "@/lib/utils";
-
-export function Button({
-  className,
-  variant = "default",
-  size = "default",
-  ...props
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
-  variant?: "default" | "secondary" | "outline" | "ghost" | "destructive";
-  size?: "default" | "sm" | "icon";
-}) {
-  const variants = {
-    default: "bg-primary text-primary-foreground hover:opacity-90 shadow-sm",
-    secondary: "bg-secondary text-secondary-foreground hover:bg-secondary/80",
-    outline: "border border-input bg-transparent hover:bg-accent/60",
-    ghost: "hover:bg-accent/60",
-    destructive: "bg-destructive text-destructive-foreground hover:opacity-90",
-  };
-  const sizes = {
-    default: "h-9 px-4 py-2 text-sm",
-    sm: "h-8 px-3 text-xs",
-    icon: "h-8 w-8",
-  };
-  return (
-    <button
-      className={cn(
-        "inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-all disabled:pointer-events-none disabled:opacity-50",
-        variants[variant],
-        sizes[size],
-        className,
-      )}
-      {...props}
-    />
-  );
-}
-
-export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return (
-    <div
-      className={cn("native-card rounded-xl border border-border/70 p-4 shadow-sm", className)}
-      {...props}
-    />
-  );
-}
-
-export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
-  return (
-    <input
-      className={cn(
-        "flex h-9 w-full rounded-lg border border-input bg-background/70 px-3 py-1 text-sm shadow-sm transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        className,
-      )}
-      {...props}
-    />
-  );
-}
-
-export function Badge({
-  className,
-  variant = "secondary",
-  ...props
-}: React.HTMLAttributes<HTMLSpanElement> & {
-  variant?: "default" | "secondary" | "success" | "warning" | "destructive";
-}) {
-  const styles = {
-    default: "bg-primary/15 text-primary border-primary/30",
-    secondary: "bg-secondary text-secondary-foreground border-border",
-    success: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30",
-    warning: "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30",
-    destructive: "bg-destructive/15 text-destructive border-destructive/30",
-  };
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
-        styles[variant],
-        className,
-      )}
-      {...props}
-    />
-  );
-}
-
-export function Switch({
-  checked,
-  onCheckedChange,
-  disabled,
-}: {
-  checked: boolean;
-  onCheckedChange: (checked: boolean) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => onCheckedChange(!checked)}
-      className={cn(
-        "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
-        checked ? "bg-primary" : "bg-muted-foreground/30",
-      )}
-    >
-      <span
-        className={cn(
-          "pointer-events-none block h-4 w-4 rounded-full bg-white shadow transition-transform",
-          checked ? "translate-x-4" : "translate-x-0",
-        )}
-      />
-    </button>
-  );
-}
 
 /* ---- Native-style building blocks (styled by the .lt-* classes in index.css) ---- */
 
@@ -180,10 +68,6 @@ export function Row({
   );
 }
 
-export function RadioDot({ checked }: { checked: boolean }) {
-  return <span aria-hidden className="lt-radio" data-checked={checked} />;
-}
-
 export function Toggle({
   checked,
   onChange,
@@ -208,73 +92,159 @@ export function Toggle({
   );
 }
 
-/** Global shortcut field: click it, then press the new combination. Esc cancels. */
+/**
+ * Global shortcut field: click it, then press the new combination. Esc cancels, ⌫ turns the
+ * shortcut off. `check` may refuse a combination (it returns the reason, which the caller
+ * shows); the field then keeps listening.
+ */
 export function ShortcutRecorder({
   value,
   onChange,
   label,
   prompt,
+  offLabel,
+  check,
+  onRecordingChange,
 }: {
+  /** The stored combo; "" when the shortcut is turned off. */
   value: string;
   onChange: (combo: string) => void;
   label: string;
   /** Shown while waiting for the key press. */
   prompt: string;
+  /** Shown when no shortcut is set. */
+  offLabel: string;
+  check?: (combo: string) => boolean;
+  /** The app's global shortcuts must be off while a combo is captured, or the OS eats it. */
+  onRecordingChange?: (recording: boolean) => void;
 }) {
   const [recording, setRecording] = useState(false);
+  const valueId = useId();
+  const notify = useRef(onRecordingChange);
+  notify.current = onRecordingChange;
+  useEffect(() => {
+    if (!recording) return;
+    notify.current?.(true);
+    // Also runs when the field goes away mid-recording, so the shortcuts always come back.
+    return () => notify.current?.(false);
+  }, [recording]);
+
   return (
     <button
       type="button"
       className="lt-recorder"
+      // The name stays the setting's name; the combo (or the prompt) is read as its value.
       aria-label={label}
+      aria-describedby={valueId}
       data-recording={recording || undefined}
+      data-empty={(!recording && value === "") || undefined}
       onClick={() => setRecording(true)}
       onBlur={() => setRecording(false)}
       onKeyDown={(e) => {
         if (!recording) return;
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          setRecording(false);
-          return;
-        }
         if (e.key === "Tab") return;
         e.preventDefault();
         e.stopPropagation();
-        const combo = comboFromEvent(e);
-        if (combo) {
-          onChange(combo);
+        const bare = !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+        if (e.key === "Escape" && bare) {
           setRecording(false);
+        } else if ((e.key === "Backspace" || e.key === "Delete") && bare) {
+          onChange("");
+          setRecording(false);
+        } else {
+          const combo = comboFromEvent(e);
+          if (combo && (check?.(combo) ?? true)) {
+            onChange(combo);
+            setRecording(false);
+          }
         }
       }}
     >
-      {recording ? prompt : displayCombo(value)}
+      <span id={valueId} aria-live="polite">
+        {recording ? prompt : value === "" ? offLabel : displayCombo(value)}
+      </span>
     </button>
   );
 }
 
+/** The id of the tab for `value` in a `Segmented kind="tabs"` that controls `panelId`. */
+export const tabId = (panelId: string, value: string) => `${panelId}-tab-${value}`;
+
+/**
+ * Segmented control. As `kind="radio"` (the default) it picks one option of a setting; as
+ * `kind="tabs"` it switches the view below it, whose element carries `id={controls}`,
+ * `role="tabpanel"` and `aria-labelledby={tabId(controls, value)}`. Either way it is one stop in
+ * the Tab order and the arrow keys move the selection, as in the native controls.
+ */
 export function Segmented<T extends string>({
   value,
   options,
   onChange,
+  label,
+  kind = "radio",
+  controls,
 }: {
   value: T;
-  options: { value: T; label: React.ReactNode }[];
+  options: { value: T; label: React.ReactNode; disabled?: boolean; title?: string }[];
   onChange: (value: T) => void;
+  /** What is being chosen, for assistive technology. */
+  label: string;
+  kind?: "radio" | "tabs";
+  /** `kind="tabs"`: id of the panel the tabs switch. */
+  controls?: string;
 }) {
+  const tabs = kind === "tabs";
+  const group = useRef<HTMLDivElement>(null);
+
+  function onKeyDown(e: React.KeyboardEvent) {
+    const enabled = options.filter((o) => !o.disabled);
+    const index = enabled.findIndex((o) => o.value === value);
+    let next: number;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (index + 1) % enabled.length;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp")
+      next = (index - 1 + enabled.length) % enabled.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = enabled.length - 1;
+    else return;
+    e.preventDefault();
+    const target = enabled[next];
+    if (!target || target.value === value) return;
+    onChange(target.value);
+    // Focus follows the selection: only the selected segment is in the Tab order.
+    group.current?.querySelector<HTMLElement>(`[data-value="${target.value}"]`)?.focus();
+  }
+
   return (
-    <div role="tablist" className="lt-seg">
-      {options.map((o) => (
-        <button
-          key={o.value}
-          role="tab"
-          aria-selected={value === o.value}
-          className="lt-seg-item"
-          onClick={() => onChange(o.value)}
-        >
-          {o.label}
-        </button>
-      ))}
+    <div
+      ref={group}
+      role={tabs ? "tablist" : "radiogroup"}
+      aria-label={label}
+      className="lt-seg"
+      onKeyDown={onKeyDown}
+    >
+      {options.map((o) => {
+        const selected = value === o.value;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            role={tabs ? "tab" : "radio"}
+            id={tabs && controls ? tabId(controls, o.value) : undefined}
+            aria-selected={tabs ? selected : undefined}
+            aria-checked={tabs ? undefined : selected}
+            aria-controls={tabs ? controls : undefined}
+            data-value={o.value}
+            data-selected={selected}
+            tabIndex={selected ? 0 : -1}
+            disabled={o.disabled}
+            title={o.title}
+            className="lt-seg-item"
+            onClick={() => onChange(o.value)}
+          >
+            {o.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -284,7 +254,7 @@ export function PushButton({
   size = "default",
   className,
   ...props
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+}: React.ComponentProps<"button"> & {
   variant?: "default" | "primary";
   size?: "default" | "lg";
 }) {
@@ -302,13 +272,91 @@ export function PushButton({
   );
 }
 
-export function IconButton({ className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+export function IconButton({ className, ...props }: React.ComponentProps<"button">) {
   return <button type="button" className={cn("lt-icon-btn", className)} {...props} />;
 }
 
-/** Text field sized for a Row. */
-export function Field({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
-  return <input className={cn("lt-field", className)} spellCheck={false} {...props} />;
+/**
+ * Destructive action in two steps: a neutral trigger, then Cancel and Confirm in its place. Only
+ * the confirming button is red, so a list of rows is not a column of warnings, and an
+ * irreversible action is never one stray click away. Esc cancels.
+ *
+ * `onConfirm` reports its own failure (next to the row); this button only waits for it.
+ */
+export function ConfirmButton({
+  label,
+  confirmLabel,
+  cancelLabel,
+  onConfirm,
+}: {
+  label: React.ReactNode;
+  confirmLabel: React.ReactNode;
+  cancelLabel: React.ReactNode;
+  onConfirm: () => void | Promise<void>;
+}) {
+  // "refocus" is "idle" that takes focus back, so keyboard focus survives the button swap.
+  const [phase, setPhase] = useState<"idle" | "armed" | "busy" | "refocus">("idle");
+  const group = useRef<HTMLSpanElement>(null);
+  if (phase === "idle" || phase === "refocus") {
+    return (
+      <PushButton autoFocus={phase === "refocus"} onClick={() => setPhase("armed")}>
+        {label}
+      </PushButton>
+    );
+  }
+  const busy = phase === "busy";
+  return (
+    <span
+      ref={group}
+      className="lt-confirm"
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || busy) return;
+        e.stopPropagation();
+        setPhase("refocus");
+      }}
+    >
+      {/* Focus lands on the safe choice. */}
+      <PushButton autoFocus disabled={busy} onClick={() => setPhase("refocus")}>
+        {cancelLabel}
+      </PushButton>
+      <PushButton
+        className="lt-btn-danger"
+        disabled={busy}
+        onClick={async () => {
+          setPhase("busy");
+          try {
+            await onConfirm();
+          } finally {
+            // Still mounted means the action failed or its row has not gone yet. The disabled
+            // buttons dropped focus to the page; hand it to the trigger unless the user has
+            // moved on to another control in the meantime.
+            const active = document.activeElement;
+            const adrift =
+              !active || active === document.body || !!group.current?.contains(active);
+            setPhase(adrift ? "refocus" : "idle");
+          }
+        }}
+      >
+        {confirmLabel}
+      </PushButton>
+    </span>
+  );
+}
+
+export type FieldWidth = "xs" | "sm" | "md" | "lg" | "xl";
+
+/**
+ * Text field sized for a Row. `width` is the preferred width by what the field holds (a number,
+ * a short name, text, a URL, a share link); a narrow row may still shrink it.
+ */
+export function Field({
+  className,
+  width,
+  ...props
+}: Omit<React.ComponentProps<"input">, "width"> & { width?: FieldWidth }) {
+  return (
+    <input className={cn("lt-field", className)} data-width={width} spellCheck={false} {...props} />
+  );
 }
 
 /** Pop-up button. Keeps the native <select> so the menu itself is the platform's own. */
@@ -324,20 +372,32 @@ export function Select({ children, ...props }: React.SelectHTMLAttributes<HTMLSe
 
 /* ---- Page scaffolding shared by every section ---- */
 
-/** Title bar of a page, left-aligned on every page. Doubles as the window drag region on macOS. */
+/**
+ * Title bar of a page, left-aligned on every page. Doubles as the window drag region on macOS.
+ * `align="center"` puts the controls on the axis of a centred content column (Send, Activity);
+ * by default they sit at the trailing edge.
+ */
 export function Toolbar({
   title,
   scrolled,
+  align,
   children,
 }: {
   title: React.ReactNode;
   scrolled?: boolean;
+  align?: "center";
   children?: React.ReactNode;
 }) {
   return (
-    <header className="lt-toolbar" data-scrolled={scrolled} data-tauri-drag-region>
+    <header
+      className="lt-toolbar"
+      data-scrolled={scrolled}
+      data-align={align}
+      data-tauri-drag-region
+    >
       <div className="lt-toolbar-wide" data-tauri-drag-region>
-        <h2 className="lt-title" data-tauri-drag-region>
+        {/* Focusable from code only: a shortcut that switches the page lands here. */}
+        <h2 className="lt-title" tabIndex={-1} data-tauri-drag-region>
           {title}
         </h2>
         {children}
@@ -361,8 +421,36 @@ export function SectionHead({
   );
 }
 
-export function StatusDot({ tone }: { tone: "ok" | "off" | "warn" | "danger" }) {
+export function StatusDot({ tone }: { tone: "ok" | "off" }) {
   return <span aria-hidden className="lt-dot" data-tone={tone} />;
+}
+
+/**
+ * Feedback next to the thing it is about: a result, a count, an error. It wraps and can be
+ * selected, so an error is readable in full. By default it is a live region, announced to
+ * assistive technology when it changes (politely, or at once when it is an error); pass
+ * `live={false}` for text that describes the past, such as the error of an old transfer.
+ */
+export function StatusText({
+  tone,
+  live = true,
+  className,
+  children,
+}: {
+  tone?: "ok" | "danger";
+  live?: boolean;
+  className?: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <span
+      className={cn("lt-status", className)}
+      data-tone={tone}
+      role={live ? (tone === "danger" ? "alert" : "status") : undefined}
+    >
+      {children}
+    </span>
+  );
 }
 
 export function IconTile({
@@ -434,15 +522,13 @@ export const SearchField = React.forwardRef<
 export function Action({
   label,
   keys,
-  tone,
   ...props
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
   label: React.ReactNode;
   keys?: string;
-  tone?: "danger";
 }) {
   return (
-    <button type="button" className="lt-action" data-tone={tone} {...props}>
+    <button type="button" className="lt-action" {...props}>
       {label}
       {keys && <span className="lt-kbd">{keys}</span>}
     </button>

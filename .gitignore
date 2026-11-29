@@ -1,13 +1,24 @@
 # Rust
 /target/
 **/target/
-Cargo.lock.bak
 
 # Node / Frontend / Tauri
 node_modules/
 apps/desktop/dist/
-apps/desktop/src-tauri/gen/
+# Only the schemas under gen/ are build output. gen/android (the Android project: manifest,
+# MainActivity, Gradle files) is source and must be committable; it carries its own .gitignore
+# for Gradle output.
+apps/desktop/src-tauri/gen/schemas/
 apps/desktop/src-tauri/target/
+
+# Android build output and machine-local settings, wherever a Gradle project sits
+.gradle/
+local.properties
+*.apk
+*.aab
+
+# Python (the release scripts under packaging/scripts)
+__pycache__/
 
 # Local data & logs
 *.log
@@ -16,6 +27,24 @@ apps/desktop/src-tauri/target/
 *.db-wal
 .env
 .env.local
+# Where the app keeps its state and downloads when the OS reports no user directories
+.lightning-data/
+/downloads/
+
+# Signing material. The release guide has maintainers create these files next to the checkout;
+# none of them may ever be committed. (Public keys are fine: `*.pub` is not ignored.)
+*.key
+*.pem
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.keychain
+*.keychain-db
+*.mobileprovision
+key.properties
+keystore.properties
 
 # OS & Editors
 .DS_Store
@@ -25,3 +54,8 @@ Thumbs.db
 
 # Claude Code（项目本地技能、代理与钩子）
 .claude/
+
+# 本地设计草稿，不提交
+docs/proxy-and-routes.md
+docs/relay-and-speed.md
+docs/storage-backends.md

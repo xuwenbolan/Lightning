@@ -1,8 +1,12 @@
 <!doctype html>
+<!-- `lang` here is only the fallback: src/main.tsx sets the real language (and the theme class)
+     before the first render, and App keeps it in step with the language setting. -->
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Both schemes are supported; the stylesheet's `color-scheme` picks the one in use. -->
+    <meta name="color-scheme" content="light dark" />
     <title>Lightning</title>
   </head>
   <body class="bg-transparent antialiased select-none">

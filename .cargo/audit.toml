@@ -1,0 +1,24 @@
+# Configuration for `cargo audit` (the Advisories workflow, and `cargo audit` run by hand).
+#
+# A vulnerability advisory against any locked dependency fails the workflow unless it is
+# listed here. An entry is a reviewed decision, not a mute button: it says why the vulnerable
+# code cannot be reached in this project and what will remove the entry. The reasons are
+# checked on every change (packaging/scripts/tests/test_repo_policy.py), so code that starts
+# to use an affected API fails CI until the entry is gone.
+#
+# "unmaintained" and "unsound" notices stay warnings: they are printed in the job log and do
+# not fail it. Most concern transitive dependencies with no release to move to.
+#
+# Reviewed 2026-11-29 against Cargo.lock and apps/desktop/src-tauri/Cargo.lock.
+
+[advisories]
+ignore = [
+    # --- libsqlite3-sys 0.30.1 (bundled SQLite < 3.54, via rusqlite 0.32). Remove by moving to
+    # rusqlite >= 0.41.
+    #
+    # A crafted database file together with a crafted `-wal` file makes queries return stale
+    # process memory. The only database Lightning opens is its own state database in the
+    # per-user data folder; it never opens one that came from a peer, a share or a download.
+    # Planting that pair of files takes write access to the user's own data folder.
+    "RUSTSEC-2026-0459",
+]

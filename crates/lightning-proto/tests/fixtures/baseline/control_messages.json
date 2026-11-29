@@ -1,0 +1,54 @@
+[
+  {
+    "type": "authorize_share",
+    "share_id": "10000000-0000-4000-8000-000000000003",
+    "password": "pw123"
+  },
+  {
+    "type": "authorize_response",
+    "allowed": false,
+    "reason": "invalid password",
+    "remaining_downloads": null
+  },
+  {
+    "type": "authorize_response",
+    "allowed": true,
+    "reason": null,
+    "remaining_downloads": 2
+  },
+  {
+    "type": "clipboard_push",
+    "id": "10000000-0000-4000-8000-000000000008",
+    "kind": "text",
+    "content_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    "text": "hello from the mac",
+    "image_b64": null,
+    "file_name": null,
+    "size_bytes": 18,
+    "source_device_id": "10000000-0000-4000-8000-000000000009",
+    "source_device_name": "MacBook Pro",
+    "pinned": true,
+    "created_at": "2026-11-13T07:00:00Z"
+  },
+  {
+    "type": "clipboard_ack",
+    "item_id": "10000000-0000-4000-8000-000000000008"
+  },
+  {
+    "type": "offer_share",
+    "ticket_uri": "lightning://v2/abc"
+  },
+  {
+    "type": "offer_response",
+    "accepted": false,
+    "reason": "not a trusted device"
+  },
+  {
+    "type": "ping",
+    "ts_ms": 1700000000000
+  },
+  {
+    "type": "pong",
+    "ts_ms": 1700000000000
+  }
+]

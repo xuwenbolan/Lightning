@@ -1,0 +1,95 @@
+[
+  {
+    "event": "transfer_progress",
+    "task_id": "10000000-0000-4000-8000-000000000005",
+    "direction": "receive",
+    "name": "report.pdf",
+    "bytes_done": 123456,
+    "total_bytes": 123456,
+    "speed_bps": 4000000,
+    "channel": "lan_direct",
+    "rtt_ms": 2,
+    "state": "completed",
+    "error": null,
+    "updated_at": "2026-11-12T09:00:00Z",
+    "local_path": "/home/u/Downloads/Lightning/report.pdf"
+  },
+  {
+    "event": "share_updated",
+    "id": "10000000-0000-4000-8000-000000000003",
+    "mode": "p2p_seeding",
+    "control_scope": "lightning_enforced",
+    "name": "report.pdf",
+    "source_paths": [
+      "/home/u/report.pdf"
+    ],
+    "total_bytes": 123456,
+    "file_count": 1,
+    "policy": {
+      "expires_at": "2026-12-01T00:00:00Z",
+      "max_downloads": 3,
+      "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+      "burn_after_read": false
+    },
+    "downloads": 1,
+    "status": "active",
+    "share_uri": "lightning://v2/eyJraW5kIjoicDJwIn0",
+    "blob_hash": "b3hashb3hashb3hashb3hashb3hashb3hashb3hashb3hashb3ha",
+    "remote_path": null,
+    "encryption": null,
+    "created_at": "2026-11-10T12:00:00Z"
+  },
+  {
+    "event": "clipboard_received",
+    "id": "10000000-0000-4000-8000-000000000008",
+    "kind": "text",
+    "content_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    "text": "hello from the mac",
+    "image_b64": null,
+    "file_name": null,
+    "size_bytes": 18,
+    "source_device_id": "10000000-0000-4000-8000-000000000009",
+    "source_device_name": "MacBook Pro",
+    "pinned": true,
+    "created_at": "2026-11-13T07:00:00Z"
+  },
+  {
+    "event": "channel_advice",
+    "task_id": "10000000-0000-4000-8000-000000000005",
+    "channel": "relay",
+    "rtt_ms": 300,
+    "suggest_openlist": true
+  },
+  {
+    "event": "update_ready",
+    "version": "0.2.0"
+  },
+  {
+    "event": "device_presence",
+    "devices": [
+      {
+        "device_id": "10000000-0000-4000-8000-000000000001",
+        "online": true,
+        "channel": "relay",
+        "rtt_ms": 180,
+        "checked_at": "2026-11-15T07:00:00Z"
+      }
+    ]
+  },
+  {
+    "event": "outbox_updated",
+    "items": [
+      {
+        "id": "10000000-0000-4000-8000-00000000000a",
+        "target_device_id": "10000000-0000-4000-8000-000000000002",
+        "name": "album.zip",
+        "size_bytes": 4096,
+        "path": "/home/u/.local/share/Lightning/outbox/album.zip",
+        "is_temp_archive": true,
+        "downloads": 2,
+        "last_downloaded_at": "2026-11-14T07:00:00Z",
+        "created_at": "2026-11-14T06:00:00Z"
+      }
+    ]
+  }
+]

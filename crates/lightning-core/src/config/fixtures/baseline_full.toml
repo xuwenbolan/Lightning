@@ -1,0 +1,42 @@
+device_id = "10000000-0000-4000-8000-000000000009"
+device_name = "Alice-PC"
+locale = "zh-CN"
+onboarding_completed = true
+theme = "dark"
+native_vibrancy = true
+autostart = false
+download_dir = "/home/alice/Downloads/Lightning"
+
+[shortcuts]
+clipboard_popup = "Ctrl+Shift+V"
+quick_send = "Ctrl+Shift+L"
+
+[bridge]
+enabled = true
+port = 53318
+enable_mdns = true
+enable_tls = true
+allow_insecure_http_bearer = false
+
+[network]
+custom_relay_url = "https://relay.example.com"
+
+[openlist]
+endpoint_url = "https://alist.example.com/dav"
+username = "alice"
+password = "s3cret"
+base_dir = "lightning-drop"
+public_base_url = "https://alist.example.com"
+
+[telemetry]
+enabled = true
+install_id = "10000000-0000-4000-8000-00000000000c"
+
+[updater]
+auto_check_and_download = true
+
+[clipboard]
+enabled = true
+sync_with_trusted_devices = false
+sync_via_openlist = false
+max_history = 50

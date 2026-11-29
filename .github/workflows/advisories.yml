@@ -1,0 +1,119 @@
+name: Advisories
+
+# Known vulnerabilities in the locked dependencies (Rust and npm).
+#
+# This is its own workflow because of when it has to run. A new advisory is news about a
+# dependency, not about whatever pull request is open: checked in CI, it would turn every
+# pull request red until someone triaged it. So it runs
+#   - every day, on main: the run that fails is the one that tells the maintainer;
+#   - on changes that touch dependencies or the ignore list: these are the changes that can
+#     introduce or accept a vulnerable version, and they are held to it;
+#   - before a release is published (the release workflow calls this file).
+# Do not make it a required status check: it does not run for most pull requests.
+#
+# Accepted advisories are listed, each with its reason, in .cargo/audit.toml.
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - "apps/desktop/package.json"
+      - "apps/desktop/package-lock.json"
+      - ".cargo/audit.toml"
+      - ".github/workflows/advisories.yml"
+  pull_request:
+    paths:
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - "apps/desktop/package.json"
+      - "apps/desktop/package-lock.json"
+      - ".cargo/audit.toml"
+      - ".github/workflows/advisories.yml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cargo:
+    name: Rust dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # To move to a newer cargo-audit: set the version, download that release's
+      # cargo-audit-x86_64-unknown-linux-musl-v<version>.tgz from the rustsec/rustsec releases
+      # and put its SHA-256 here.
+      CARGO_AUDIT_VERSION: 0.23.0
+      CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # cargo-audit asks cargo for its version to read the crates.io index (yanked crates).
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Install cargo-audit
+        run: |
+          packaging/scripts/fetch_tool.sh \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz" \
+            "$CARGO_AUDIT_SHA256" "$RUNNER_TEMP/cargo-audit" 1
+          echo "$RUNNER_TEMP/cargo-audit" >> "$GITHUB_PATH"
+
+      - name: Workspace (core, CLI)
+        run: cargo-audit audit --file Cargo.lock
+
+      # The desktop app has its own lock file. Report on it even when the first one failed.
+      - name: Desktop app
+        if: ${{ !cancelled() }}
+        run: cargo-audit audit --file apps/desktop/src-tauri/Cargo.lock
+
+  npm:
+    name: npm dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+
+      # What ships inside the app's webview: anything rated high or worse fails.
+      - name: Runtime dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      # Build tools (Vite, the TypeScript compiler, the Tauri CLI) only run on developer and
+      # CI machines, and most advisories against them are about their dev servers. Only a
+      # critical one fails; the rest are listed in the log.
+      - name: Build tools
+        if: ${{ !cancelled() }}
+        run: npm audit --audit-level=critical
+
+      # Every installed package must carry the registry's signature: a lock file edited to
+      # fetch a package from somewhere else does not pass.
+      - name: Registry signatures
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci
+          npm audit signatures

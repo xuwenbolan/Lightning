@@ -1,0 +1,40 @@
+device_id = "10000000-0000-4000-8000-00000000000d"
+device_name = "Lightning-Device"
+locale = "auto"
+onboarding_completed = false
+theme = "system"
+native_vibrancy = true
+autostart = false
+download_dir = "/home/alice/Downloads/Lightning"
+
+[shortcuts]
+clipboard_popup = "Ctrl+Shift+V"
+quick_send = "Ctrl+Shift+L"
+
+[bridge]
+enabled = true
+port = 53318
+enable_mdns = true
+enable_tls = true
+allow_insecure_http_bearer = false
+
+[network]
+
+[openlist]
+endpoint_url = ""
+username = ""
+password = ""
+base_dir = "lightning-drop"
+
+[telemetry]
+enabled = false
+install_id = "10000000-0000-4000-8000-00000000000e"
+
+[updater]
+auto_check_and_download = true
+
+[clipboard]
+enabled = true
+sync_with_trusted_devices = true
+sync_via_openlist = false
+max_history = 100

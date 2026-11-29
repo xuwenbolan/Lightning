@@ -13,8 +13,8 @@ import {
   Smartphone,
   type LucideIcon,
 } from "lucide-react";
-import type { ChannelKind, DevicePresence, TrustedDevice } from "@/lib/tauri";
-import type { Dictionary, SupportedLocale } from "@/lib/i18n";
+import type { ChannelKind, DevicePresence, ShareRecord, TrustedDevice } from "@/lib/tauri";
+import { fmt, type Dictionary, type SupportedLocale } from "@/lib/i18n";
 
 export function channelLabel(t: Dictionary, channel: ChannelKind): string {
   const map: Record<ChannelKind, string> = {
@@ -46,6 +46,14 @@ export function platformLabel(t: Dictionary, platform: TrustedDevice["platform"]
   return map[platform] ?? t.platformUnknown;
 }
 
+/** Name of the OS this app runs on, from the bootstrap state's `platform` ("macos", "windows", …). */
+export function hostPlatformLabel(t: Dictionary, platform: string): string {
+  if (platform === "macos") return t.platformMac;
+  if (platform === "windows") return t.platformWindows;
+  if (platform === "linux") return t.platformLinux;
+  return t.platformUnknown;
+}
+
 /** Desktops run a P2P node, so files can be pushed to them directly. */
 export const canPushTo = (device: TrustedDevice) => !!device.iroh_node_id;
 
@@ -54,6 +62,29 @@ export const canPushTo = (device: TrustedDevice) => !!device.iroh_node_id;
  * to one queues the files; the phone downloads them when the user taps Download.
  */
 export const isPhone = (device: TrustedDevice) => !device.iroh_node_id;
+
+/**
+ * Whether files can go to the device this moment: a phone always (its files wait in a queue),
+ * a desktop only while it is online.
+ */
+export const canReceiveNow = (device: TrustedDevice, presence: DevicePresence | undefined) =>
+  isPhone(device) || !!presence?.online;
+
+/** Whether a share asks for a password. The hash itself is never shown or compared here. */
+export const hasPassword = (share: ShareRecord) => share.policy.has_password === true;
+
+/** Whether a share's expiry time has passed, even if the core has not swept it yet. */
+export const isExpired = (share: ShareRecord, now = Date.now()) =>
+  share.policy.expires_at !== null && Date.parse(share.policy.expires_at) <= now;
+
+/**
+ * "Show in Finder" / "Show in File Explorer": the file manager by its own name. `platform` is
+ * the bootstrap state's ("macos", "windows", …), not the skin, which Linux shares with Windows.
+ */
+export function revealLabel(t: Dictionary, platform: string): string {
+  if (platform === "macos") return t.revealMac;
+  return platform === "windows" ? t.revealWindows : t.revealOther;
+}
 
 export type DeviceStatus = { tone: "ok" | "off"; text: string };
 
@@ -67,10 +98,12 @@ export function deviceStatus(
     return { tone: "ok", text: channelLabel(t, presence.channel) };
   }
   if (!presence) return { tone: "off", text: t.deviceChecking };
+  // It answered, but no longer has this device as one of its own: nothing can be sent to it.
+  if (presence.not_trusted_back) return { tone: "off", text: t.deviceNotTrustedBack };
   return {
     tone: "off",
     text: device.last_seen_at
-      ? t.deviceLastSeen.replace("{t}", relativeTime(locale, device.last_seen_at))
+      ? fmt(t.deviceLastSeen, { t: relativeTime(locale, device.last_seen_at) })
       : t.deviceOffline,
   };
 }

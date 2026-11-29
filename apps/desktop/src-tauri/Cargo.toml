@@ -6,29 +6,43 @@ version = "0.1.0"
 description = "Lightning v2 — Cross-ecosystem P2P & OpenList transfer desktop app"
 authors = ["Lightning Contributors"]
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.96"
 
 [lib]
 name = "lightning_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+# Same minor as `tauri` below: the CLI refuses to build when the crates and the
+# `@tauri-apps/*` npm packages (apps/desktop/package.json) are on different minors.
+tauri-build = { version = "~2.7", features = [] }
 
 [dependencies]
 lightning-core = { path = "../../../crates/lightning-core" }
-lightning-crypto = { path = "../../../crates/lightning-crypto" }
 lightning-proto = { path = "../../../crates/lightning-proto" }
 lightning-storage = { path = "../../../crates/lightning-storage" }
 
-tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+# Pinned to the minor of `@tauri-apps/api` / `@tauri-apps/cli` in apps/desktop/package.json;
+# bump all of them together.
+tauri = { version = "~2.12", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-autostart = "2"
-tauri-plugin-dialog = "2"
+# Its npm twin `@tauri-apps/plugin-dialog` is checked against this minor too.
+tauri-plugin-dialog = "~2.8"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-notification = "2"
+# Used as a library only (reveal in the file manager / open with the default app). The plugin
+# itself is not registered, so none of its commands exist for the webviews.
+tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
+# The updater's own key and encoding crates, to tell at startup whether the configured public
+# key is one it could verify a package with (see `updater::signing_key_is_usable`).
+minisign-verify = "0.3"
+base64 = "0.23"
 window-vibrancy = "0.6"
+# Native message box for startup failures, when no webview may exist yet. Already in the tree
+# through tauri-plugin-dialog, which also picks its Linux backend; no features of our own.
+rfd = { version = "0.17", default-features = false }
 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

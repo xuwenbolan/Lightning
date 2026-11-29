@@ -19,20 +19,31 @@ export const isMac = () => document.documentElement.dataset.platform === "macos"
 /** The platform's primary command modifier is down (⌘ on macOS, Ctrl elsewhere). */
 export const isMod = (e: KeyboardEvent | React.KeyboardEvent) => (isMac() ? e.metaKey : e.ctrlKey);
 
+const MAC_KEY_GLYPHS: Record<string, string> = {
+  Enter: "↩",
+  Escape: "⎋",
+  Backspace: "⌫",
+};
+const WIN_KEY_NAMES: Record<string, string> = {
+  Escape: "Esc",
+};
+
+/**
+ * A single key in the platform's own notation:
+ * `keyLabel("Enter")` → "↩" on macOS, "Enter" on Windows.
+ */
+export function keyLabel(key: string): string {
+  if (key.length === 1) return key.toUpperCase();
+  return isMac() ? (MAC_KEY_GLYPHS[key] ?? key) : (WIN_KEY_NAMES[key] ?? key);
+}
+
 /**
  * Human-readable shortcut in the platform's own notation:
  * `shortcut("Enter")` → "⌘↩" on macOS, "Ctrl+Enter" on Windows.
  */
 export function shortcut(key: string, { shift = false } = {}): string {
-  if (isMac()) {
-    const glyph: Record<string, string> = {
-      Enter: "↩",
-      Escape: "⎋",
-      Backspace: "⌫",
-    };
-    return `${shift ? "⇧" : ""}⌘${glyph[key] ?? key.toUpperCase()}`;
-  }
-  return `Ctrl+${shift ? "Shift+" : ""}${key.length === 1 ? key.toUpperCase() : key}`;
+  if (isMac()) return `${shift ? "⇧" : ""}⌘${keyLabel(key)}`;
+  return `Ctrl+${shift ? "Shift+" : ""}${keyLabel(key)}`;
 }
 
 const MAC_MODS: Record<string, string> = {
@@ -70,15 +81,17 @@ export function displayCombo(combo: string): string {
   return [...parts.map((p) => WIN_MODS[p] ?? p), key].join("+");
 }
 
-/** Turn a key press into a global shortcut string, or null while only modifiers are held. */
+/**
+ * Turn a key press into a global shortcut string ("Cmd+Shift+V", "F5"), or null while only
+ * modifiers are held. Whether the combination is acceptable is `comboProblem`'s business.
+ */
 export function comboFromEvent(e: React.KeyboardEvent): string | null {
+  if (["Control", "Shift", "Alt", "Meta", "OS"].includes(e.key)) return null;
   const mods: string[] = [];
   if (e.ctrlKey) mods.push("Ctrl");
   if (e.altKey) mods.push("Alt");
   if (e.shiftKey) mods.push("Shift");
   if (e.metaKey) mods.push(isMac() ? "Cmd" : "Super");
-  if (mods.length === 0) return null;
-  if (["Control", "Shift", "Alt", "Meta", "OS"].includes(e.key)) return null;
   // Use the physical key: with ⌥ held, macOS turns "V" into "√".
   const key =
     /^Key([A-Z])$/.exec(e.code)?.[1] ??
@@ -86,4 +99,14 @@ export function comboFromEvent(e: React.KeyboardEvent): string | null {
     (/^F\d{1,2}$/.test(e.code) ? e.code : null) ??
     e.code;
   return [...mods, key].join("+");
+}
+
+/**
+ * The Enter that commits an IME composition, not one meant for the app. `isComposing` covers
+ * Chromium; WebKit sends that key after `compositionend`, with `isComposing` already false,
+ * and only the legacy key code 229 gives it away.
+ */
+export function isImeEnter(e: KeyboardEvent | React.KeyboardEvent): boolean {
+  const native = "nativeEvent" in e ? e.nativeEvent : e;
+  return native.isComposing || native.keyCode === 229;
 }
