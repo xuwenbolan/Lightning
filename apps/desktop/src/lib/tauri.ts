@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type ShareMode = "p2p_instant" | "p2p_seeding" | "open_list_archive";
@@ -106,6 +106,13 @@ export interface TransferProgressEvent {
   state: "queued" | "connecting" | "transferring" | "paused" | "completed" | "failed" | "cancelled";
   error: string | null;
   updated_at: string;
+  /** Local file or top-level folder; absent while receiving and on old records. */
+  local_path?: string | null;
+}
+
+/** URL of the OS-rendered preview for a file the app sent or received (`thumb` scheme). */
+export function thumbnailSrc(path: string, sizePx: number): string {
+  return `${convertFileSrc(path, "thumb")}?size=${sizePx}`;
 }
 
 export interface ClipboardItem {

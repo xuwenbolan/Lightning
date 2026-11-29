@@ -347,7 +347,7 @@ impl BridgeDelegate for CoreBridgeDelegate {
         &self,
         _device: &TrustedDevice,
         file_name: String,
-        _saved_path: PathBuf,
+        saved_path: PathBuf,
         bytes: u64,
     ) {
         let ev = TransferProgressEvent {
@@ -362,6 +362,7 @@ impl BridgeDelegate for CoreBridgeDelegate {
             state: TransferState::Completed,
             error: None,
             updated_at: Utc::now(),
+            local_path: Some(saved_path),
         };
         let _ = self.db.upsert_transfer(&ev);
         let _ = self.events.send(AppEvent::TransferProgress(ev));
@@ -896,6 +897,7 @@ impl LightningService {
             state: TransferState::Connecting,
             error: None,
             updated_at: Utc::now(),
+            local_path: None,
         };
         let _ = self.db.upsert_transfer(&pending);
         let _ = self
@@ -938,6 +940,7 @@ impl LightningService {
                             state: TransferState::Completed,
                             error: None,
                             updated_at: Utc::now(),
+                            local_path: primary_local_path(&out_dir, &dl.exported_paths),
                         };
                         let _ = self.db.upsert_transfer(&ev);
                         let _ = self.events.send(AppEvent::TransferProgress(ev));
@@ -997,6 +1000,7 @@ impl LightningService {
                     state: TransferState::Completed,
                     error: None,
                     updated_at: Utc::now(),
+                    local_path: primary_local_path(&out_dir, &extracted),
                 };
                 let _ = self.db.upsert_transfer(&ev);
                 let _ = self.events.send(AppEvent::TransferProgress(ev));
@@ -1436,6 +1440,19 @@ impl LightningService {
     }
 }
 
+/// The one path that stands for a received item: the file itself, or the top-level folder the
+/// files were unpacked into (all paths share it, since they come from one named share).
+fn primary_local_path(out_dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
+    match paths {
+        [] => None,
+        [only] => Some(only.clone()),
+        [first, ..] => {
+            let top = first.strip_prefix(out_dir).ok()?.components().next()?;
+            Some(out_dir.join(top))
+        }
+    }
+}
+
 fn calc_bps(bytes: u64, duration_ms: u64) -> u64 {
     bytes
         .saturating_mul(1000)
@@ -1448,6 +1465,20 @@ mod tests {
     use super::*;
     use lightning_net::MemoryLookup;
     use tempfile::tempdir;
+
+    #[test]
+    fn primary_local_path_picks_file_or_top_folder() {
+        let out = Path::new("/dl");
+        assert_eq!(primary_local_path(out, &[]), None);
+        assert_eq!(
+            primary_local_path(out, &[out.join("a.png")]),
+            Some(out.join("a.png"))
+        );
+        assert_eq!(
+            primary_local_path(out, &[out.join("proj/x.rs"), out.join("proj/sub/y.rs")]),
+            Some(out.join("proj"))
+        );
+    }
 
     async fn start_desktop(
         lookup: &MemoryLookup,

@@ -1,5 +1,6 @@
 mod commands;
 mod i18n;
+mod thumbnail;
 mod updater;
 mod win_context_menu;
 
@@ -70,6 +71,21 @@ pub fn run() {
             Some(vec![AUTOSTART_ARG]),
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .register_asynchronous_uri_scheme_protocol(thumbnail::SCHEME, |ctx, request, responder| {
+            let Some(state) = ctx.app_handle().try_state::<DesktopState>() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(tauri::http::StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Vec::new())
+                        .expect("static response"),
+                );
+                return;
+            };
+            let service = state.service.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(thumbnail::serve(&service, &request));
+            });
+        })
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // Forward Explorer right-click file paths to the running resident tray instance.
             let paths: Vec<String> = argv

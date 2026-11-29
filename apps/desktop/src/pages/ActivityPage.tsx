@@ -15,13 +15,13 @@ import {
   EmptyState,
   Group,
   IconButton,
-  IconTile,
   Progress,
   PushButton,
   Row,
   Segmented,
   Toolbar,
 } from "@/components/ui/primitives";
+import { FileThumb } from "@/components/FileThumb";
 import { api, type ShareRecord, type TransferProgressEvent } from "@/lib/tauri";
 import { dictionaries, type Dictionary, type SupportedLocale } from "@/lib/i18n";
 import { channelLabel, fileIcon, relativeTime } from "@/lib/present";
@@ -175,7 +175,7 @@ function RunningRow({ t, tr }: { t: Dictionary; tr: TransferProgressEvent }) {
     .join(" · ");
   return (
     <Row
-      leading={<IconTile icon={fileIcon(tr.name)} />}
+      leading={<FileThumb path={tr.local_path} icon={fileIcon(tr.name)} />}
       label={tr.name}
       description={
         <span className="flex flex-col gap-1.5" style={{ paddingTop: 3 }}>
@@ -207,7 +207,7 @@ function FinishedRow({
     .join(" · ");
   return (
     <Row
-      leading={<IconTile icon={fileIcon(tr.name)} />}
+      leading={<FileThumb path={tr.local_path} icon={fileIcon(tr.name)} />}
       label={
         <span className="inline-flex max-w-full items-center gap-1.5">
           <span className="lt-truncate">{tr.name}</span>
@@ -273,7 +273,12 @@ function ShareRow({
 
   return (
     <Row
-      leading={<IconTile icon={viaOpenList ? Cloud : Radio} />}
+      leading={
+        <FileThumb
+          path={share.source_paths.length === 1 ? share.source_paths[0] : null}
+          icon={viaOpenList ? Cloud : Radio}
+        />
+      }
       label={<span style={active ? undefined : { color: "var(--label-2)" }}>{share.name}</span>}
       description={meta.filter(Boolean).join(" · ")}
     >

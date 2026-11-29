@@ -1167,6 +1167,41 @@
     width: 16px;
     height: 16px;
   }
+  .lt-icon-tile[data-size="md"] {
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+  }
+  .lt-icon-tile[data-size="md"] svg {
+    width: 18px;
+    height: 18px;
+  }
+  /* Real file preview: drawn at its own aspect ratio like a Finder icon, a little "print" with a
+     hairline edge and soft shadow, sitting on no tile once it has loaded. */
+  .lt-thumb {
+    position: relative;
+    transition: background-color var(--dur) var(--ease-out);
+  }
+  .lt-thumb[data-loaded="true"] {
+    background: transparent;
+  }
+  .lt-thumb > svg {
+    position: absolute;
+  }
+  .lt-thumb > img {
+    max-width: 100%;
+    max-height: 100%;
+    border-radius: 3px;
+    box-shadow:
+      0 0 0 0.5px var(--hair),
+      0 1px 2px rgb(0 0 0 / 0.16);
+    opacity: 0;
+    transition: opacity var(--dur) var(--ease-out);
+    user-select: none;
+  }
+  .lt-thumb[data-loaded="true"] > img {
+    opacity: 1;
+  }
   .lt-icon-tile[data-size="lg"] {
     width: 56px;
     height: 56px;

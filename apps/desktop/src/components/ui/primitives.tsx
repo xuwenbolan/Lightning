@@ -370,7 +370,7 @@ export function IconTile({
   size,
 }: {
   icon: React.ComponentType<{ strokeWidth?: number }>;
-  size?: "lg";
+  size?: "md" | "lg";
 }) {
   return (
     <span className="lt-icon-tile" data-size={size}>

@@ -1,6 +1,7 @@
 use crate::clipboard::ClipboardItem;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 pub const CONTROL_ALPN: &[u8] = b"lightning/ctrl/1";
@@ -48,6 +49,11 @@ pub struct TransferProgressEvent {
     pub state: TransferState,
     pub error: Option<String>,
     pub updated_at: DateTime<Utc>,
+    /// Where the content lives on this machine (the source file when sending, the saved file or
+    /// top-level folder when receiving). Local-only: used for thumbnails and "show in Finder",
+    /// never sent to peers. Missing on records written by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<PathBuf>,
 }
 
 /// Messages exchanged over the `lightning/ctrl/1` ALPN control stream.

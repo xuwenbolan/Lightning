@@ -70,6 +70,7 @@ lightning-cli / apps/desktop/src-tauri   基于 LightningService 的薄前端
 ### 桌面端
 - `src-tauri/src/lib.rs` 启动 `LightningService`，把 `service.subscribe()` 收到的每个 `AppEvent` 以 Tauri 事件 `lightning://event` 转发给前端，并注册 `commands.rs` 中的命令。
 - `src/lib/tauri.ts` 中是**手写的** Rust serde 类型的 TypeScript 镜像（`ShareMode`、`ChannelKind` 等 snake_case 枚举，`AppConfig` 等）以及 `invoke` 封装。修改 `lightning-proto`、`lightning-core`（`AppEvent`、`AppConfig`）中的 serde 类型或命令签名时，要同步更新 `tauri.ts` 和 `generate_handler!` 列表。
+- 文件缩略图：`src-tauri/src/thumbnail.rs` 注册 `thumb` URI scheme，用系统能力渲染（macOS `QLThumbnailGenerator`，Windows `IShellItemImageFactory`，只要内容预览、不要类型图标），前端用 `FileThumb` + `thumbnailSrc()`。只允许预览出现在传输记录 `local_path` 或分享 `source_paths` 中的路径。`local_path` 只在本机使用，不得发给对端。
 - 窗口：`main` 主窗口和 `quick-popup` 浮窗（`/?view=quick-popup`），在 `App.tsx` 中按路由区分。中英文案在 `src/lib/i18n.ts`。
 
 ### 遥测
