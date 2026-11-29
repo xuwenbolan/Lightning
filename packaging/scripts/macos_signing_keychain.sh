@@ -36,7 +36,14 @@ identity_hash() {
 security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$keychain.search-list"
 
 security create-keychain -p "$keychain_password" "$keychain"
-security set-keychain-settings -lut 21600 "$keychain"
+if [ "$self_hosted" = true ]; then
+  # No settings: never locks by itself. A Mac that sleeps or locks its screen while the job
+  # waits would otherwise lock it, and codesign then asks for a password nobody knows (it is
+  # random). The keychain is deleted when the job ends.
+  security set-keychain-settings "$keychain"
+else
+  security set-keychain-settings -lut 21600 "$keychain"
+fi
 security unlock-keychain -p "$keychain_password" "$keychain"
 security import "$p12" -P "$p12_password" -A -t cert -f pkcs12 -k "$keychain" >&2
 security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" > /dev/null

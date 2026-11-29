@@ -30,6 +30,8 @@ fi
 if [ -e "$keychain" ]; then
   security delete-keychain "$keychain" || status=1
 fi
+# Written by the workflow's import step, if it got that far.
+rm -f "$keychain.password"
 
 if [ "$status" -ne 0 ]; then
   echo "::warning::cleaning up the signing keychain did not fully succeed (see above)" >&2

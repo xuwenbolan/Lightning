@@ -306,8 +306,15 @@ jobs:
           certificate="$RUNNER_TEMP/lightning-signing.p12"
           trap 'rm -f "$certificate"' EXIT
           printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$certificate"
+          # Random, and kept (owner-only, next to the keychain, removed by the cleanup) only
+          # so that the bundle step can unlock the keychain again: a self-hosted Mac may have
+          # slept or locked its screen in between.
+          keychain="$RUNNER_TEMP/lightning-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          (umask 077 && printf '%s' "$password" > "$keychain.password")
           hash="$(bash packaging/scripts/macos_signing_keychain.sh \
-            "$RUNNER_TEMP/lightning-signing.keychain-db" "$(openssl rand -hex 24)" \
+            "$keychain" "$password" \
             "$certificate" "$MACOS_CERT_PASSWORD" "$SIGNING_IDENTITY")"
           echo "identity=$hash" >> "$GITHUB_OUTPUT"
 
@@ -337,7 +344,11 @@ jobs:
           fi
           export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
           case "$MACOS_SIGNING" in
-            certificate) export APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" ;;
+            certificate)
+              keychain="$RUNNER_TEMP/lightning-signing.keychain-db"
+              # Locked in the meantime, codesign would ask for the password in a dialog.
+              security unlock-keychain -p "$(cat "$keychain.password")" "$keychain"
+              export APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" ;;
             # "-" is codesign's ad-hoc identity. An Apple silicon app needs at least that to start.
             adhoc) export APPLE_SIGNING_IDENTITY="-" ;;
           esac
