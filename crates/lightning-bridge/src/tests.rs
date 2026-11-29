@@ -347,9 +347,8 @@ impl Fixture {
         // No pooled connections: the tests' short idle timeouts would close them under
         // the client.
         let mut client = reqwest::Client::builder().pool_max_idle_per_host(0);
-        // Trusting the bridge's root, as an iPhone with the profile does: the names in the
-        // certificate and the root's constraints are checked like there.
-        let base = match &handle.ca_certificate_der() {
+        // By address (no SNI): the self-signed certificate, trusted as itself.
+        let base = match &handle.certificate_der() {
             Some(cert) => {
                 client = client.add_root_certificate(reqwest::Certificate::from_der(cert).unwrap());
                 format!("https://127.0.0.1:{}", addr.port())
@@ -2909,6 +2908,7 @@ async fn a_connection_on_a_new_local_address_gets_a_certificate_for_it() {
         app: axum::Router::new(),
         delegate,
         desktop_id: "".into(),
+        mdns: None,
     };
     assert!(!certificate.covers(new_lease));
     crate::listener::cover_local_address(&tls, new_lease, &config).await;
@@ -2933,16 +2933,27 @@ async fn a_setup_download_exists_only_while_offered_and_works_once() {
         assert_eq!(get("abc").await.status(), 404);
     }
 
+    let handle = fx.handle.as_ref().unwrap();
     *fx.delegate.setup.lock().unwrap() = Some((
         "the-token".into(),
         SetupDownload {
             file_name: "Lightning.mobileconfig".into(),
             content_type: "application/x-apple-aspen-config".into(),
             body: b"<plist/>".to_vec(),
+            installs_root: handle.ca_fingerprint(),
         },
     ));
     assert_eq!(get("wrong").await.status(), 404);
     assert_eq!(get("bad%20token").await.status(), 404);
+    // A probe does not spend it.
+    let head = fx
+        .client
+        .head(fx.url("/api/v1/setup/the-token"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 405);
+    assert!(!handle.ios_profile_outdated());
     let response = get("the-token").await;
     assert_eq!(response.status(), 200);
     assert_eq!(
@@ -2957,6 +2968,13 @@ async fn a_setup_download_exists_only_while_offered_and_works_once() {
     assert_eq!(response.bytes().await.unwrap().as_ref(), b"<plist/>");
     // Used.
     assert_eq!(get("the-token").await.status(), 404);
+    // And recorded: a later change of the root (a rename) means that iPhone needs a new one.
+    assert!(!handle.ios_profile_outdated());
+    handle
+        .cover_addresses("Renamed Desk", Vec::new())
+        .await
+        .unwrap();
+    assert!(handle.ios_profile_outdated());
 
     // Unknown tokens from one address: refused for a while, without asking the delegate.
     // Three failures so far (the used token among them); five per minute are allowed.
@@ -2977,6 +2995,7 @@ async fn setup_downloads_need_tls() {
             file_name: "x".into(),
             content_type: "text/plain".into(),
             body: Vec::new(),
+            installs_root: None,
         },
     ));
     let response = fx
@@ -2986,4 +3005,43 @@ async fn setup_downloads_need_tls() {
         .await
         .unwrap();
     assert_eq!(response.status(), 426);
+}
+
+/// A client that connects by the desktop's `.local` name sends SNI and gets the certificate
+/// signed by the root: trusting only the root (an iPhone with the profile) is enough. By
+/// address it gets the self-signed one, which the root does not vouch for.
+#[tokio::test]
+async fn by_name_the_root_vouches_for_the_bridge_and_by_address_it_does_not() {
+    let fx = Fixture::start(Mode::Tls).await;
+    let handle = fx.handle.as_ref().unwrap();
+    let root = reqwest::Certificate::from_der(&handle.ca_certificate_der().unwrap()).unwrap();
+    let host = format!(
+        "{}.local",
+        crate::mdns::host_label(DESKTOP_NAME, DESKTOP_ID)
+    );
+    let client = reqwest::Client::builder()
+        .add_root_certificate(root.clone())
+        .resolve(&host, fx.addr)
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://{host}:{}/api/v1/health", fx.addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let by_address = reqwest::Client::builder()
+        .add_root_certificate(root)
+        .tls_built_in_root_certs(false)
+        .build()
+        .unwrap();
+    assert!(by_address
+        .get(format!(
+            "https://127.0.0.1:{}/api/v1/health",
+            fx.addr.port()
+        ))
+        .send()
+        .await
+        .is_err());
 }

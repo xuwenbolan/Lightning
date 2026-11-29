@@ -111,6 +111,11 @@ pub struct SetupDownload {
     pub file_name: String,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// It is the setup profile, carrying the root whose SHA-256 (colon hex, as
+    /// `BridgeHandle::ca_fingerprint`) this is: once it has gone out, a later change of the
+    /// root means that iPhone has to install a new one. Recorded only if it is still the
+    /// current root when the profile is downloaded.
+    pub installs_root: Option<String>,
 }
 
 /// What a phone sends to claim a pairing code.

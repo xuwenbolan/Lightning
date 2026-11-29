@@ -93,7 +93,9 @@ use transfers::TransfersState;
 pub struct LightningService {
     state: Arc<CoreState>,
     p2p: Arc<P2pNode>,
-    bridge: Mutex<Option<BridgeHandle>>,
+    /// Shared with the task that moves the bridge to a new device name
+    /// ([`follow_device_name`](Self::follow_device_name)).
+    bridge: Arc<Mutex<Option<BridgeHandle>>>,
     /// Held by services started on a real data directory, released when the service is
     /// dropped (see `instance.rs`).
     _instance: Option<InstanceLock>,
@@ -182,6 +184,15 @@ impl LightningService {
         })
         .await?;
         notices.extend(svc.blob_store_notice());
+        if svc
+            .bridge
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|handle| handle.ios_profile_outdated())
+        {
+            notices.push(StartupNotice::IosProfileOutdated);
+        }
         // The node key and the bridge's TLS key are written by crates that use the
         // default mode.
         crate::private_files::restrict_after_start(&svc.state.data_dir);
@@ -294,7 +305,7 @@ impl LightningService {
         let svc = Arc::new(Self {
             state,
             p2p,
-            bridge: Mutex::new(None),
+            bridge: Arc::new(Mutex::new(None)),
             _instance: instance,
         });
         svc.start_bridge_at_launch().await;
@@ -383,8 +394,33 @@ impl LightningService {
         new_cfg.validate_change(current)?;
         new_cfg.save(&self.state.data_dir)?;
         self.state.telemetry.configure(&new_cfg.telemetry);
+        let renamed = new_cfg.device_name != current.device_name;
         *current = new_cfg;
+        if renamed {
+            self.follow_device_name();
+        }
         Ok(())
+    }
+
+    /// The device was renamed: a running bridge answers as `<new label>.local` from now on,
+    /// over mDNS and in its certificates, rather than only once the next link is handed out
+    /// (when the certificates would name a host that mDNS does not announce). In the
+    /// background, after the config lock is released; it reads the name then, so of two
+    /// quick renames the last one wins. Without a runtime (nothing is running) there is
+    /// nothing to move: the next start uses the new name.
+    fn follow_device_name(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let slot = self.bridge.clone();
+        let state = self.state.clone();
+        runtime.spawn(async move {
+            let slot = slot.lock().await;
+            if slot.is_some() {
+                let addresses = crate::lan::lan_ipv4_addresses();
+                bridge::cover_addresses(&state, slot.as_ref(), &addresses).await;
+            }
+        });
     }
 
     /// Gracefully stop the LAN bridge (incl. mDNS) and close the iroh endpoint and blob store.

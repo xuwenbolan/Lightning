@@ -335,19 +335,35 @@ impl LightningService {
     /// the history any more: so a phone asking for "the latest copy" then gets nothing, not
     /// an older entry passed off as the latest (as after `copy_for_user`).
     pub fn delete_clipboard(&self, id: Uuid) -> anyhow::Result<bool> {
-        let was_latest = self
-            .state
-            .db
-            .latest_clipboard()?
-            .is_some_and(|latest| latest.id == id);
-        let deleted = self.state.db.delete_clipboard(id)?;
-        if deleted && was_latest {
+        // Whether it was the latest is read in the deleting transaction: a copy recorded
+        // meanwhile is the latest one then, and stays so.
+        let removal = self.state.db.delete_clipboard(id)?;
+        if removal.latest_removed {
             self.state
                 .clipboard
                 .unrecorded
                 .store(true, Ordering::SeqCst);
         }
-        Ok(deleted)
+        Ok(!removal.removed.is_empty())
+    }
+
+    /// Delete every history entry that is not pinned; pinned ones stay. The system clipboard
+    /// is not touched. Returns the ids of the deleted entries.
+    ///
+    /// When the latest copy was among them, its text is still on the system clipboard but no
+    /// longer in the history, as after [`delete_clipboard`](Self::delete_clipboard): a phone
+    /// asking for the latest copy then gets nothing, not a pinned entry passed off as the
+    /// latest. Copying that text again records it again, since it is no longer the newest
+    /// entry.
+    pub fn clear_clipboard_history(&self) -> anyhow::Result<Vec<Uuid>> {
+        let removal = self.state.db.clear_clipboard_history()?;
+        if removal.latest_removed {
+            self.state
+                .clipboard
+                .unrecorded
+                .store(true, Ordering::SeqCst);
+        }
+        Ok(removal.removed)
     }
 }
 

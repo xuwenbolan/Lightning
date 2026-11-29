@@ -90,6 +90,11 @@ error_codes! {
     Interrupted => "interrupted",
     /// The transfer is still running: cancel it before removing its record.
     TransferRunning => "transfer_running",
+    /// The share is still being shared, or someone it counted may still download it: it has
+    /// to end before its record can be removed.
+    ShareActive => "share_active",
+    /// The share's OpenList copy is still being deleted; its record stays until that is done.
+    ShareCleanupPending => "share_cleanup_pending",
 
     // --- Trusted devices ---
     DeviceNotFound => "device_not_found",

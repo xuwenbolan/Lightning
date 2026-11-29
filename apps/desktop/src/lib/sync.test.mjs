@@ -11,6 +11,7 @@ import {
   upsertShare,
   upsertTransfer,
   withoutEndedTransfers,
+  withoutShares,
 } from "./sync.ts";
 
 /** A promise resolved from outside, to hold a fetch in flight. */
@@ -245,4 +246,13 @@ test("removing records takes ended transfers only", () => {
     withoutEndedTransfers(list, ["ok", "run"]).map((r) => r.task_id),
     ["run", "wait", "bad", "stop"],
   );
+});
+
+test("removed share records leave the list, the others stay in order", () => {
+  const list = [{ id: "s1" }, { id: "s2" }, { id: "s3" }];
+  assert.deepEqual(
+    withoutShares(list, ["s2", "gone"]).map((s) => s.id),
+    ["s1", "s3"],
+  );
+  assert.deepEqual(withoutShares(list, []), list);
 });

@@ -3,7 +3,12 @@ lists that do what the desktop's bridge expects, and the signed copies the app e
 either signed or absent."""
 
 import importlib.util
+import os
 import plistlib
+import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -66,6 +71,43 @@ class IosShortcutsTest(unittest.TestCase):
             # No import questions: the token is never typed in.
             self.assertEqual(workflow["WFWorkflowImportQuestions"], [])
 
+    def test_header_items_are_text_token_strings(self):
+        for name, workflow in self.built.items():
+            (request,) = requests(workflow)
+            for item in request["WFHTTPHeaders"]["Value"]["WFDictionaryFieldValueItems"]:
+                self.assertEqual(item["WFItemType"], 0, name)
+                self.assertEqual(item["WFKey"]["WFSerializationType"], "WFTextTokenString", name)
+                self.assertEqual(item["WFValue"]["WFSerializationType"], "WFTextTokenString", name)
+
+    def test_setup_codes_are_checked_before_saving_and_after_reading(self):
+        builder = load_builder()
+        pattern = re.compile(builder.SETUP_PATTERN)
+        for good in ("1|https://desk-ab12.local:53318", "1|https://x.local:1"):
+            self.assertTrue(pattern.search(good), good)
+        for bad in (
+            "2|https://desk-ab12.local:53318",
+            "1|http://desk-ab12.local:53318",
+            "1|https://evil.example:53318",
+            "1|https://desk.local.evil.example:443",
+            "1|https://192.168.1.2:53318",
+            "1|https://desk.local:53318/x",
+            "1|https://DESK.local:53318",
+            "1|https://desk.local:123456",
+            "|https://desk.local:53318",
+        ):
+            self.assertFalse(pattern.search(bad), bad)
+        for name, workflow in self.built.items():
+            ids = identifiers(workflow)
+            matches = [i for i, a in enumerate(ids) if a == "text.match"]
+            self.assertEqual(len(matches), 2, name)
+            # The scanned code is checked before it is saved; the stored one after reading.
+            self.assertLess(matches[0], ids.index("documentpicker.save"), name)
+            self.assertGreater(matches[1], ids.index("documentpicker.save"), name)
+            self.assertLess(matches[1], ids.index("downloadurl"), name)
+            for i in matches:
+                params = workflow["WFWorkflowActions"][i]["WFWorkflowActionParameters"]
+                self.assertEqual(params["WFMatchTextPattern"], builder.SETUP_PATTERN)
+
     def test_control_flow_is_balanced(self):
         for name, workflow in self.built.items():
             open_groups = {}
@@ -103,9 +145,28 @@ class IosShortcutsTest(unittest.TestCase):
         self.assertIn("repeat.each", identifiers(workflow))
         (request,) = requests(workflow)
         self.assertEqual(request["WFHTTPBodyType"], "Form")
-        (field,) = request["WFFormValues"]["Value"]["WFDictionaryFieldValueItems"]
-        self.assertEqual(field["WFKey"]["Value"]["string"], "file")
-        self.assertEqual(field["WFItemType"], 5)
+        form = request["WFFormValues"]
+        self.assertEqual(form["WFSerializationType"], "WFDictionaryFieldValue")
+        (field,) = form["Value"]["WFDictionaryFieldValueItems"]
+        # Exactly what Shortcuts writes for a "File" row of a form body; anything else made
+        # `shortcuts sign` crash.
+        self.assertEqual(
+            field,
+            {
+                "WFItemType": 5,
+                "WFKey": {
+                    "Value": {"string": "file", "attachmentsByRange": {}},
+                    "WFSerializationType": "WFTextTokenString",
+                },
+                "WFValue": {
+                    "Value": {
+                        "Value": {"Type": "Variable", "VariableName": "Repeat Item"},
+                        "WFSerializationType": "WFTextTokenAttachment",
+                    },
+                    "WFSerializationType": "WFTokenAttachmentParameterState",
+                },
+            },
+        )
         for name in ("send-clipboard", "pull-clipboard"):
             self.assertEqual(self.built[name]["WFWorkflowTypes"], [])
 
@@ -113,6 +174,47 @@ class IosShortcutsTest(unittest.TestCase):
         for name in ("send-clipboard", "pull-clipboard", "send-files"):
             data = (FOLDER / "signed" / f"{name}.shortcut").read_bytes()
             self.assertTrue(data == b"" or data.startswith(b"AEA1"), name)
+
+
+
+@unittest.skipIf(sys.platform == "win32" or shutil.which("bash") is None, "needs bash")
+class SignScriptTest(unittest.TestCase):
+    """sign.sh against a fake `shortcuts` tool, in a copy of the folder."""
+
+    def run_sign(self, fake: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "ios-shortcuts"
+            shutil.copytree(FOLDER, folder, ignore=shutil.ignore_patterns("unsigned"))
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            tool = bin_dir / "shortcuts"
+            tool.write_text("#!/usr/bin/env bash\n" + fake)
+            tool.chmod(0o755)
+            before = (folder / "signed" / "send-files.shortcut").read_bytes()
+            env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+            result = subprocess.run(
+                ["bash", str(folder / "sign.sh")], env=env, capture_output=True, text=True
+            )
+            signed = {p.name: p.read_bytes() for p in (folder / "signed").iterdir()}
+            unsigned = sorted(p.name for p in (folder / "unsigned").iterdir())
+            return result, before, signed, unsigned
+
+    def test_an_empty_or_crashed_signing_leaves_no_empty_signed_file(self):
+        # Like the real crash: the file for the form upload is left empty.
+        fake = 'out="${@: -1}"\ncase "$*" in *send-files*) : > "$out"; exit 139;; esac\nprintf AEA1x > "$out"\n'
+        result, before, signed, unsigned = self.run_sign(fake)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("send-files", result.stderr)
+        self.assertEqual(signed["send-files.shortcut"], before, "left as it was")
+        self.assertEqual(signed["send-clipboard.shortcut"], b"AEA1x")
+        self.assertFalse([n for n in signed if n.startswith(".")], "no temporary files")
+        self.assertIn("send-files.shortcut", unsigned, "the unsigned file is kept")
+
+    def test_a_successful_signing_replaces_all_three(self):
+        result, _, signed, _ = self.run_sign('printf AEA1ok > "${@: -1}"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("send-clipboard", "pull-clipboard", "send-files"):
+            self.assertEqual(signed[f"{name}.shortcut"], b"AEA1ok")
 
 
 if __name__ == "__main__":

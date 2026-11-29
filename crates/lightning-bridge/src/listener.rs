@@ -36,6 +36,8 @@ pub(crate) struct ListenerConfig {
     pub(crate) delegate: Arc<dyn BridgeDelegate>,
     /// For the host label in the certificate ([`crate::mdns::host_label`]).
     pub(crate) desktop_id: Arc<str>,
+    /// The mDNS announcement, if on: it moves with the certificate when the name changed.
+    pub(crate) mdns: Option<crate::mdns::SharedMdns>,
 }
 
 pub(crate) struct Tls {
@@ -181,7 +183,10 @@ pub(crate) async fn cover_local_address(tls: &Tls, local: IpAddr, config: &Liste
         return;
     }
     let certificate = tls.certificate.clone();
-    let label = crate::mdns::host_label(&config.delegate.device_name(), &config.desktop_id);
+    let device_name = config.delegate.device_name();
+    // If the name changed, the certificate below is issued for the new one: announce that.
+    crate::mdns::follow(config.mdns.as_ref(), &device_name);
+    let label = crate::mdns::host_label(&device_name, &config.desktop_id);
     let mut addresses = config.delegate.lan_addresses();
     addresses.push(local);
     let reissued =

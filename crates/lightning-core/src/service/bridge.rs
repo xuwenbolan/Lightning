@@ -143,20 +143,30 @@ impl RunningBridge {
     }
 }
 
-/// Make the bridge's certificate name `addresses` before links to them are handed out. A
-/// failure only costs a name mismatch in browsers, which warn about the certificate anyway,
-/// so it is logged rather than refusing to pair.
+/// Make the bridge's certificate name `addresses` and the device's current name before links
+/// to them are handed out (the mDNS announcement follows the name too). A failure only costs
+/// a name mismatch in browsers, which warn about the certificate anyway, so it is logged
+/// rather than refusing to pair.
+///
+/// When this re-issues the root (the device was renamed) after an iPhone setup profile went
+/// out, the frontend is told at once ([`AppEvent::IosProfileOutdated`]), not only at the
+/// next start.
 pub(super) async fn cover_addresses(
+    state: &CoreState,
     handle: Option<&BridgeHandle>,
-    device_name: &str,
     addresses: &[Ipv4Addr],
 ) {
     let Some(handle) = handle else {
         return;
     };
+    let device_name = state.config.read().expect("cfg lock").device_name.clone();
     let addresses = addresses.iter().copied().map(IpAddr::V4).collect();
-    if let Err(err) = handle.cover_addresses(device_name, addresses).await {
+    let was_outdated = handle.ios_profile_outdated();
+    if let Err(err) = handle.cover_addresses(&device_name, addresses).await {
         warn!(%err, "could not re-issue the bridge certificate for the current addresses");
+    }
+    if !was_outdated && handle.ios_profile_outdated() {
+        let _ = state.events.send(AppEvent::IosProfileOutdated);
     }
 }
 

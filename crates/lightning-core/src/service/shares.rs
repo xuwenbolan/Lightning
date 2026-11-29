@@ -1,5 +1,6 @@
 use super::transfers::ActiveTransfer;
 use super::LightningService;
+use crate::error::{AppError, ErrorCode};
 use crate::events::StartupNotice;
 use chrono::Utc;
 use lightning_net::{ProgressSink, SeedStream, SeededContent};
@@ -7,6 +8,7 @@ use lightning_proto::{
     LightningTicket, ShareControlScope, ShareMode, ShareOrigin, SharePolicy, ShareRecord,
     ShareStatus,
 };
+use lightning_storage::ShareRemoval;
 use std::path::PathBuf;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -349,6 +351,93 @@ impl LightningService {
             .into_iter()
             .filter(|share| share.origin.is_link())
             .collect())
+    }
+
+    /// Remove an ended link from the share list. Only the record goes: the share already
+    /// stopped serving when it ended (`end_share`), and its files stay where they are.
+    /// Returns whether there was such a record; a direct send never is one.
+    ///
+    /// A share whose time has passed but that the expiry sweep has not reached yet is ended
+    /// first, exactly as the sweep would end it (for an OpenList share that is when its copy
+    /// is deleted). An OpenList share that ended earlier had its copy deleted then: removing
+    /// its record never contacts the server. While that deletion is still being retried the
+    /// record stays (`share_cleanup_pending`); one whose deletion was given up on (OpenList
+    /// no longer set up, or another account) may be removed, and nothing retries it after.
+    ///
+    /// Refused with `share_active` while the share is active, or a node it counted may still
+    /// download it.
+    pub async fn delete_share_record(&self, share_id: Uuid) -> anyhow::Result<bool> {
+        if let Some(share) = self.state.db.get_share(share_id)? {
+            self.end_if_past_expiry(share).await?;
+        }
+        match self.state.forget_ended_share(share_id, Utc::now())? {
+            ShareRemoval::Removed => {
+                self.after_forgetting(share_id).await;
+                Ok(true)
+            }
+            ShareRemoval::NotFound => Ok(false),
+            ShareRemoval::Active | ShareRemoval::InUse => Err(AppError::new(
+                ErrorCode::ShareActive,
+                "the share is still active or being downloaded; stop it first",
+            )
+            .into()),
+            ShareRemoval::CleanupPending => Err(AppError::new(
+                ErrorCode::ShareCleanupPending,
+                "the share's OpenList copy is still being deleted",
+            )
+            .into()),
+        }
+    }
+
+    /// Remove every ended link that can go from the share list (see
+    /// [`delete_share_record`](Self::delete_share_record)); the others stay. Returns the ids
+    /// of the removed records.
+    pub async fn clear_ended_shares(&self) -> anyhow::Result<Vec<Uuid>> {
+        for share in self.state.db.list_active_shares()? {
+            self.end_if_past_expiry(share).await?;
+        }
+        let removed = self.state.forget_ended_shares(Utc::now())?;
+        for id in &removed {
+            self.after_forgetting(*id).await;
+        }
+        Ok(removed)
+    }
+
+    /// End `share` now if it is an active link whose expiry has passed, as the TTL sweep
+    /// would.
+    async fn end_if_past_expiry(&self, share: ShareRecord) -> anyhow::Result<()> {
+        if share.status != ShareStatus::Active
+            || !share.origin.is_link()
+            || !share.policy.is_expired(Utc::now())
+        {
+            return Ok(());
+        }
+        self.mark_remote_cleanup(&share)?;
+        let Some(share) = self.state.end_share(share.id, ShareStatus::Expired)? else {
+            return Ok(());
+        };
+        self.release_share_content(share.id).await;
+        if share.remote_path.is_some() {
+            let share = self.remove_openlist_copy_now(share).await;
+            self.state.announce_share(&share);
+        }
+        Ok(())
+    }
+
+    /// A forgotten share's content was let go when it ended. Should a hold on it be left
+    /// anyway (letting go failed then), it goes now: with the row gone, no cleanup round
+    /// would find it before the next start. Only the share's own tag, never content by hash.
+    async fn after_forgetting(&self, share_id: Uuid) {
+        match self.p2p.release_share_content(share_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                debug!(share = %short_id(share_id), "a forgotten share still held its content")
+            }
+            Err(err) => {
+                warn!(share = %short_id(share_id), %err, "could not release a forgotten share's content")
+            }
+        }
+        debug!(share = %short_id(share_id), "forgot an ended share");
     }
 }
 

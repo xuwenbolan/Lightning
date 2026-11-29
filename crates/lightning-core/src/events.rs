@@ -33,6 +33,12 @@ pub enum StartupNotice {
     /// `backup_path` and the app started with an empty one: history, shares and paired
     /// devices are gone from the app (phones and desktops need pairing again).
     StateDbRecovered { backup_path: PathBuf },
+    /// The LAN bridge's root certificate changed (this computer was renamed, the root's key
+    /// was damaged, or the root neared its end) after an iPhone setup profile with the old
+    /// one was handed out: that iPhone has to install the profile again (and the Shortcuts
+    /// scan their setup code again after a rename). Shown on every start until a new
+    /// profile is handed out.
+    IosProfileOutdated,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +95,10 @@ pub enum AppEvent {
     PhoneFirstSeen {
         device_id: Uuid,
     },
+    /// The LAN bridge's root certificate changed while the app runs (this computer was
+    /// renamed) after an iPhone setup profile with the old one was handed out: the same as
+    /// [`StartupNotice::IosProfileOutdated`], which says so at every start after this.
+    IosProfileOutdated,
 }
 
 #[cfg(test)]

@@ -69,6 +69,8 @@ export function ClipboardBrowser({
   const [trashed, setTrashed] = useState<ClipboardItem | null>(null);
   /** A pinned entry the user asked to delete; it takes a second, explicit step. */
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  /** The user asked to clear the history; it takes a second, explicit step. */
+  const [clearing, setClearing] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const listId = useId();
@@ -86,6 +88,8 @@ export function ClipboardBrowser({
 
   const selected = filtered.find((i) => i.id === selectedId) ?? filtered[0] ?? null;
   const confirming = confirmingId !== null && confirmingId === selected?.id;
+  /** Clearing deletes what is not pinned; with nothing of that kind there is nothing to do. */
+  const clearable = items.some((i) => !i.pinned);
 
   useEffect(() => {
     listRef.current
@@ -98,6 +102,7 @@ export function ClipboardBrowser({
     setQuery("");
     setSelectedId(null);
     setConfirmingId(null);
+    setClearing(false);
     setFlash(null);
     searchRef.current?.focus();
   }, [resetKey]);
@@ -184,6 +189,32 @@ export function ClipboardBrowser({
     undoTimer.current = window.setTimeout(flushTrash, UNDO_MS);
   }
 
+  function startClear() {
+    setConfirmingId(null);
+    if (!clearable) {
+      notify({ text: t.clipboardNothingToClear });
+      return;
+    }
+    setFlash(null);
+    setClearing(true);
+    // The keys answer the question (↩ / Esc), also after a click on the button.
+    searchRef.current?.focus();
+  }
+
+  async function confirmClear() {
+    setClearing(false);
+    // An entry waiting to be deleted goes now; the clear would take it anyway unless pinned.
+    flushTrash();
+    try {
+      const cleared = await api.clearClipboardHistory();
+      setSelectedId(null);
+      notify({ text: plural(locale, t.clipboardCleared, cleared.length) });
+      await data.refreshClipboard();
+    } catch (error) {
+      notify({ problem: toProblem(error) });
+    }
+  }
+
   function undoDelete() {
     if (!trashed) return;
     window.clearTimeout(undoTimer.current);
@@ -208,6 +239,21 @@ export function ClipboardBrowser({
 
   function onKeyDown(e: React.KeyboardEvent) {
     if (e.nativeEvent.isComposing) return;
+    if (clearing) {
+      if (e.key === "Enter" && !isImeEnter(e)) {
+        e.preventDefault();
+        void confirmClear();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setClearing(false);
+        return;
+      }
+      // Any other key (typing, moving) leaves the question unanswered: it goes away.
+      if (!["Shift", "Meta", "Control", "Alt"].includes(e.key)) setClearing(false);
+    }
     const idx = selected ? filtered.findIndex((i) => i.id === selected.id) : -1;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -230,6 +276,11 @@ export function ClipboardBrowser({
     } else if (isMod(e) && e.key.toLowerCase() === "p") {
       e.preventDefault();
       void togglePin(selected);
+    } else if (isMod(e) && e.shiftKey && e.key === "Backspace") {
+      // ⇧⌘⌫ / Ctrl+Shift+Backspace: clear the history (asks first).
+      if (query !== "") return;
+      e.preventDefault();
+      startClear();
     } else if (isMod(e) && e.key === "Backspace") {
       // In a field with text this chord edits the text (delete to the start of the line): it
       // deletes an entry only when there is nothing to edit.
@@ -284,6 +335,7 @@ export function ClipboardBrowser({
               onClick={() => {
                 setSelectedId(item.id);
                 setConfirmingId(null);
+                setClearing(false);
               }}
               onDoubleClick={() => copy(item)}
             >
@@ -315,7 +367,9 @@ export function ClipboardBrowser({
   );
 
   let status: React.ReactNode;
-  if (confirming) {
+  if (clearing) {
+    status = <StatusText>{t.clipboardConfirmClear}</StatusText>;
+  } else if (confirming) {
     status = <StatusText>{t.clipboardDeletePinned}</StatusText>;
   } else if (flash && "problem" in flash) {
     status = <ErrorText t={t} problem={flash.problem} />;
@@ -345,6 +399,7 @@ export function ClipboardBrowser({
           onChange={(e) => {
             setQuery(e.target.value);
             setConfirmingId(null);
+            setClearing(false);
           }}
         />
       </div>
@@ -363,7 +418,21 @@ export function ClipboardBrowser({
       <div className="lt-actionbar">
         {status}
         <div className="lt-actionbar-actions">
-          {confirming ? (
+          {clearing ? (
+            <>
+              <Action
+                label={t.cancel}
+                keys={keyLabel("Escape")}
+                onClick={() => setClearing(false)}
+              />
+              <Action
+                label={t.clipboardClearConfirm}
+                keys={keyLabel("Enter")}
+                data-tone="danger"
+                onClick={() => void confirmClear()}
+              />
+            </>
+          ) : confirming ? (
             <>
               <Action
                 label={t.cancel}
@@ -393,7 +462,15 @@ export function ClipboardBrowser({
                   onClick={shareTyped}
                 />
               )}
-              {/* The popup is narrow: there Pin and Delete show no key hints (the keys work). */}
+              {/* The popup is narrow: there Clear, Pin and Delete show no key hints (the keys
+                  work), and Clear goes by its short name. */}
+              <Action
+                label={compact ? t.clipboardClearShort : t.clipboardClear}
+                title={t.clipboardClear}
+                keys={compact || query !== "" ? undefined : shortcut("Backspace", { shift: true })}
+                disabled={!clearable}
+                onClick={startClear}
+              />
               <Action
                 label={selected?.pinned ? t.clipboardUnpin : t.clipboardPin}
                 keys={compact ? undefined : shortcut("P")}

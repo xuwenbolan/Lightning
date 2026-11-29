@@ -263,7 +263,7 @@ impl LightningService {
         let mut slot = self.bridge.lock().await;
         let bridge = self.ensure_bridge_running_in(&mut slot).await?;
         let addresses = crate::lan::lan_ipv4_addresses();
-        cover_addresses(slot.as_ref(), &self.config().device_name, &addresses).await;
+        cover_addresses(&self.state, slot.as_ref(), &addresses).await;
         let certificate_sha256 = slot.as_ref().and_then(|h| h.certificate_fingerprint());
         let credentials = NewCredentials::generate();
         let name = name.trim();
@@ -342,7 +342,7 @@ impl LightningService {
             _ => return Ok(Vec::new()),
         };
         let addresses = crate::lan::lan_ipv4_addresses();
-        cover_addresses(slot.as_ref(), &self.config().device_name, &addresses).await;
+        cover_addresses(&self.state, slot.as_ref(), &addresses).await;
         drop(slot);
         let scheme = if tls_enabled { "https" } else { "http" };
         let mut hosts: Vec<String> = addresses.iter().map(ToString::to_string).collect();
@@ -387,7 +387,7 @@ impl LightningService {
         }
         let addresses = crate::lan::lan_ipv4_addresses();
         // The certificate a phone is about to see names the address in its link.
-        cover_addresses(slot.as_ref(), &self.config().device_name, &addresses).await;
+        cover_addresses(&self.state, slot.as_ref(), &addresses).await;
         let certificate_sha256 = slot.as_ref().and_then(|h| h.certificate_fingerprint());
 
         let code = lightning_crypto::generate_pairing_token();

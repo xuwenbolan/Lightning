@@ -1,25 +1,31 @@
 //! The bridge's TLS identity.
 //!
 //! The identity is the private key, not the certificate. The key is generated once and kept;
-//! the certificate is re-issued over the same key whenever the names a phone reaches this
-//! desktop by change (a new LAN address, a renamed desktop) or it is about to expire. A client
-//! that pins the SHA-256 of the key's SubjectPublicKeyInfo (a native app, from the pairing
-//! QR) keeps working across every re-issue, and a client that checks names finds the address
-//! it used in the certificate.
+//! certificates are re-issued over the same key whenever the names a phone reaches this
+//! desktop by change (a new LAN address, a renamed desktop) or they are about to expire. A
+//! client that pins the SHA-256 of the key's SubjectPublicKeyInfo (a native app, from the
+//! pairing QR) keeps working across every re-issue, and a client that checks names finds the
+//! name it used in the certificate.
 //!
-//! The certificate is signed by a root CA of this desktop's own ([`Authority`]): its own key,
-//! kept next to the bridge key with the same protection, valid for ten years, and restricted
-//! by a critical X.509 Name Constraints extension to names that can only mean a machine on
-//! the local network ([`permitted_subtrees`]): private and link-local IPv4, IPv6 ULA and
-//! link-local, loopback, `localhost` and `.local`. An iPhone that installs and fully trusts
-//! that root (the iOS onboarding profile) trusts every re-issued certificate without asking
-//! again; trust on iOS is per certificate, so a self-signed leaf would lose it at every
-//! re-issue. Even with the CA's key in hand, nobody can make that iPhone accept a
-//! certificate for a public name or address.
+//! Two certificates over that one key, picked per handshake by whether the client sent a
+//! server name (SNI):
 //!
-//! A browser that was not given the root cannot pin anything: it warns about a certificate it
-//! cannot trace to a root it knows, whatever names it carries, and its first visit is trust
-//! on first use.
+//! - With SNI (a client that connects by name: `https://<label>.local:53318`, which is what
+//!   the iPhone setup guide, its Home Screen icon and the Shortcuts use): a certificate for
+//!   `<label>.local` and `localhost` only, signed by this desktop's own root CA
+//!   ([`Authority`]). The root is restricted by a critical X.509 Name Constraints extension
+//!   to exactly those two DNS names and to no IP address at all ([`permitted_subtrees`]). An
+//!   iPhone that installs and fully trusts the root (the setup profile) trusts every
+//!   re-issued certificate for this desktop's name without asking again (trust on iOS is per
+//!   certificate, so a self-signed one would lose it at every re-issue), and nobody holding
+//!   the root's key can make that iPhone trust a certificate for anything else: not a
+//!   router, a NAS, another `.local` name or any IP address.
+//! - Without SNI (clients that connect to an IP address do not send one: the phone page
+//!   opened from a pairing QR, scripts): the self-signed certificate of 0.1.x naming the
+//!   LAN addresses, localhost and `<label>.local`. Browsers trust it on first use.
+//!
+//! Renaming the desktop changes its `.local` name, so the root is issued again for the new
+//! one, and an iPhone has to install the new profile ([`BridgeCertificate::ios_profile_outdated`]).
 //!
 //! A new certificate replaces the old one without restarting the listener: the acceptor asks
 //! [`BridgeCertificate`] for the current certificate on every handshake.
@@ -32,7 +38,7 @@ use rcgen::{
     NameConstraints, PublicKeyData, SanType, SerialNumber,
 };
 use rustls::pki_types::ServerName;
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, SigningKey};
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
@@ -49,9 +55,13 @@ const KEY_FILE: &str = "bridge_key.der";
 /// What the stored certificate was issued for, so a start can tell whether it still fits
 /// without parsing X.509.
 const NAMES_FILE: &str = "bridge_cert.json";
+/// The certificate for clients that send a server name, signed by the root.
+const LOCAL_CERT_FILE: &str = "bridge_local_cert.der";
+const LOCAL_NAMES_FILE: &str = "bridge_local_cert.json";
 const CA_KEY_FILE: &str = "bridge_ca_key.der";
 const CA_CERT_FILE: &str = "bridge_ca_cert.der";
-/// When the stored root expires and which constraints it carries.
+/// When the stored root expires, which name it is for, and whether a profile with it was
+/// handed out.
 const CA_RECORD_FILE: &str = "bridge_ca.json";
 
 /// The longest validity browsers accept for a server certificate (398 days for publicly
@@ -64,51 +74,35 @@ const CA_VALIDITY: TimeDelta = TimeDelta::days(3650);
 /// A root this close to its end is issued again (phones then install the new one): far more
 /// than any certificate it signs lives.
 const CA_RENEW_BEFORE: TimeDelta = TimeDelta::days(730);
-/// Bumped whenever [`permitted_subtrees`] changes, so a root with the old set is re-issued.
-const CA_CONSTRAINTS_VERSION: u32 = 1;
+/// Bumped whenever [`permitted_subtrees`] changes shape, so a root with the old set is
+/// re-issued. 2: only this desktop's own name, no IP addresses.
+const CA_CONSTRAINTS_VERSION: u32 = 2;
 /// Addresses the certificate names at most: the current ones, then earlier ones, newest
 /// first. A laptop that moves between a few networks settles on one certificate that covers
 /// all of them, instead of a new one (and a new browser warning) at every move.
 const MAX_IP_NAMES: usize = 16;
 
-/// What the root lets a certificate name, and nothing else: addresses that only exist on a
-/// local network or on the machine itself, and mDNS / loopback host names. The bridge's
-/// certificate has always named loopback (`localhost`, 127.0.0.1, ::1) as well; loopback never
-/// leaves the phone, so permitting it gives the root no reach beyond the phone itself.
-pub fn permitted_subtrees() -> Vec<GeneralSubtree> {
-    let v4 = |a: [u8; 4], prefix| GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix(a, prefix));
-    let v6 = |a: Ipv6Addr, prefix| {
-        GeneralSubtree::IpAddress(CidrSubnet::from_v6_prefix(a.octets(), prefix))
-    };
+/// What the root lets a certificate name: this desktop's `<label>.local` and `localhost`
+/// (loopback never leaves the phone), and no IP address. The IP subtree is not left out
+/// (RFC 5280 would then leave IP addresses unconstrained): it is the single addresses
+/// 0.0.0.0/32 and ::/128, which no server has, so every certificate naming an address fails.
+pub fn permitted_subtrees(host_label: &str) -> Vec<GeneralSubtree> {
     vec![
-        v4([10, 0, 0, 0], 8),
-        v4([172, 16, 0, 0], 12),
-        v4([192, 168, 0, 0], 16),
-        v4([169, 254, 0, 0], 16),
-        v4([127, 0, 0, 0], 8),
-        v6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
-        v6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
-        v6(Ipv6Addr::LOCALHOST, 128),
-        // A DNS constraint covers the name and every name below it (RFC 5280 4.2.1.10):
-        // `desk-ab12.local`, never `local.example.com`.
-        GeneralSubtree::DnsName("local".to_owned()),
+        // A DNS constraint also covers the names below it (RFC 5280 4.2.1.10); the bridge
+        // never issues any, and they would still be this desktop's own.
+        GeneralSubtree::DnsName(format!("{host_label}.local")),
         GeneralSubtree::DnsName("localhost".to_owned()),
+        GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix([0, 0, 0, 0], 32)),
+        GeneralSubtree::IpAddress(CidrSubnet::from_v6_prefix(
+            Ipv6Addr::UNSPECIFIED.octets(),
+            128,
+        )),
     ]
 }
 
-/// Whether the root permits a certificate to name `ip` ([`permitted_subtrees`]).
-fn permitted_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
-        IpAddr::V6(ip) => {
-            let first = ip.segments()[0];
-            ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
-        }
-    }
-}
-
-/// Load the bridge's key and root (creating them the first time) and a certificate over the
-/// key, signed by the root, that names `host_label.local`, localhost and `addresses`.
+/// Load the bridge's key and root (creating them the first time) and the two certificates
+/// over the key (see the module documentation), for `host_label.local`, localhost and
+/// `addresses`.
 ///
 /// The private keys are the bridge's identity towards every paired phone, so they are kept
 /// readable by the owner only: the directory is created private, the key files are written
@@ -126,34 +120,52 @@ pub fn load_or_create(
     let key_pair = KeyPair::try_from(key_der.as_slice()).map_err(|e| e.to_string())?;
     let signing_key = signing_key(&key_der)?;
     let spki_sha256 = sha256(&key_pair.subject_public_key_info());
-    let authority = Authority::load_or_create(cert_dir, Utc::now())?;
+    let now = Utc::now();
+    let authority = Authority::load_or_create(cert_dir, host_label, now)?;
 
+    // Without SNI: self-signed, for the addresses.
     let wanted = CertNames::wanted(host_label, addresses);
-    let stored = cert_dir.and_then(|dir| load_issued(dir, &signing_key, &authority));
+    let stored = cert_dir.and_then(|dir| load_issued(dir, &signing_key));
     let issued = match stored {
-        Some(issued) if !issued.needs_reissue(&wanted, Utc::now()) => issued,
+        Some(issued) if !issued.needs_reissue(&wanted, now) => issued,
         stored => {
-            let issued = issue(
-                &key_pair,
-                &authority,
-                wanted.merged_with(stored.map(|i| i.names)),
-            )?;
+            let issued = issue_self_signed(&key_pair, wanted.merged_with(stored.map(|i| i.names)))?;
             if let Some(dir) = cert_dir {
-                store_issued(dir, &issued)?;
+                store_issued(dir, CERT_FILE, NAMES_FILE, &issued)?;
             }
             issued
         }
     };
-    let current = certified(&issued, &authority, &signing_key);
+    // With SNI: signed by the root, for the name.
+    let wanted_local = CertNames::local(host_label);
+    let local = match cert_dir.and_then(|dir| load_local(dir, &signing_key, &authority)) {
+        Some(local) if !local.needs_reissue(&wanted_local, now) && local.names == wanted_local => {
+            local
+        }
+        _ => {
+            let local = issue_local(&key_pair, &authority, wanted_local)?;
+            if let Some(dir) = cert_dir {
+                store_issued(dir, LOCAL_CERT_FILE, LOCAL_NAMES_FILE, &local)?;
+            }
+            local
+        }
+    };
+
+    let current = certified(&issued, None, &signing_key);
+    let current_local = certified(&local, Some(&authority), &signing_key);
     Ok(Arc::new(BridgeCertificate {
         dir: cert_dir.map(Path::to_path_buf),
         key_pair,
         signing_key,
         spki_sha256,
         replaced_unusable,
-        authority,
-        issued: Mutex::new(issued),
+        state: Mutex::new(Certificates {
+            issued,
+            local,
+            authority,
+        }),
         current: RwLock::new(current),
+        current_local: RwLock::new(current_local),
     }))
 }
 
@@ -163,12 +175,21 @@ pub struct BridgeCertificate {
     signing_key: Arc<dyn SigningKey>,
     spki_sha256: [u8; 32],
     replaced_unusable: bool,
-    authority: Authority,
-    /// Held while a certificate is issued, so that two connections arriving on a new address
-    /// issue one certificate, not two.
-    issued: Mutex<Issued>,
-    /// What handshakes are answered with.
+    /// Held while certificates are issued, so that two connections arriving on a new
+    /// address issue one certificate, not two.
+    state: Mutex<Certificates>,
+    /// What handshakes without a server name are answered with.
     current: RwLock<Arc<CertifiedKey>>,
+    /// What handshakes with a server name are answered with.
+    current_local: RwLock<Arc<CertifiedKey>>,
+}
+
+struct Certificates {
+    /// Self-signed, naming the addresses.
+    issued: Issued,
+    /// Signed by `authority`, naming `<label>.local` and localhost.
+    local: Issued,
+    authority: Authority,
 }
 
 impl std::fmt::Debug for BridgeCertificate {
@@ -189,7 +210,8 @@ impl BridgeCertificate {
     }
 
     /// SHA-256 of the key's SubjectPublicKeyInfo as colon-separated hex pairs, the way
-    /// certificate viewers show it (Chrome: "Public key SHA-256"). The same across re-issues.
+    /// certificate viewers show it (Chrome: "Public key SHA-256"). The same across re-issues
+    /// and for both certificates.
     pub fn fingerprint(&self) -> String {
         colon_hex(&self.spki_sha256)
     }
@@ -200,11 +222,12 @@ impl BridgeCertificate {
         URL_SAFE_NO_PAD.encode(self.spki_sha256)
     }
 
-    /// SHA-256 of the certificate served right now (DER), colon hex. Unlike
+    /// SHA-256 of the certificate served to clients that connect by address (DER), colon
+    /// hex: what phone certificate viewers show after opening a pairing link. Unlike
     /// [`fingerprint`](Self::fingerprint) it changes whenever the certificate is re-issued,
     /// so read it when it is shown.
     pub fn certificate_fingerprint(&self) -> String {
-        colon_hex(&sha256(&self.lock_issued().der))
+        colon_hex(&sha256(&self.lock().issued.der))
     }
 
     pub fn spki_sha256(&self) -> [u8; 32] {
@@ -217,68 +240,139 @@ impl BridgeCertificate {
         self.replaced_unusable
     }
 
-    /// The certificate handshakes are answered with right now.
+    /// The certificate handshakes without a server name are answered with right now.
     pub fn certificate_der(&self) -> Vec<u8> {
-        self.lock_issued().der.clone()
+        self.lock().issued.der.clone()
     }
 
-    /// The root that signs the certificate (DER): what an iPhone installs.
+    /// The certificate handshakes with a server name are answered with right now.
+    pub fn local_certificate_der(&self) -> Vec<u8> {
+        self.lock().local.der.clone()
+    }
+
+    /// The root that signs the `.local` certificate (DER): what an iPhone installs.
     pub fn ca_certificate_der(&self) -> Vec<u8> {
-        self.authority.der.clone()
+        self.lock().authority.der.clone()
     }
 
     /// SHA-256 of the root (DER), colon hex: what iOS shows for it under the profile's
     /// details, for the user to compare with the desktop before trusting it.
     pub fn ca_fingerprint(&self) -> String {
-        colon_hex(&sha256(&self.authority.der))
+        colon_hex(&sha256(&self.lock().authority.der))
     }
 
-    /// Whether the current certificate names `ip`.
+    /// A profile with an earlier root was handed out and the root has changed since (the
+    /// desktop was renamed, its key was damaged, it neared its end): an iPhone that installed
+    /// it needs the new one. Stays so until a profile with the current root is handed out.
+    pub fn ios_profile_outdated(&self) -> bool {
+        self.lock().authority.record.profile_outdated
+    }
+
+    /// A profile with the root whose SHA-256 is `root_fingerprint` (colon hex, as
+    /// [`ca_fingerprint`](Self::ca_fingerprint)) was handed out. Recorded only if that is the
+    /// current root: a profile built before the root was issued again carries the old one,
+    /// and the iPhone that installs it still needs the new profile. Returns whether it was
+    /// the current root. Writes a file.
+    pub fn mark_profile_handed_out(&self, root_fingerprint: &str) -> bool {
+        let mut state = self.lock();
+        if colon_hex(&sha256(&state.authority.der)) != root_fingerprint {
+            return false;
+        }
+        let record = &mut state.authority.record;
+        if record.profile_handed_out && !record.profile_outdated {
+            return true;
+        }
+        record.profile_handed_out = true;
+        record.profile_outdated = false;
+        if let Some(dir) = &self.dir {
+            if let Err(err) = store_authority_record(dir, record) {
+                warn!(%err, "could not record that the setup profile was handed out");
+            }
+        }
+        true
+    }
+
+    /// Whether the certificate for clients without a server name names `ip`.
     pub fn covers(&self, ip: IpAddr) -> bool {
-        self.lock_issued().names.ips.contains(&ip)
+        self.lock().issued.names.ips.contains(&ip)
     }
 
-    /// Make sure the certificate names `host_label.local` and `addresses`, re-issuing it over
-    /// the same key if it does not (or is about to expire). Returns whether it was re-issued.
-    /// Addresses the root does not permit are left out. Writes files: call it where blocking
+    /// Make sure the certificates name `host_label.local` and `addresses`, re-issuing them
+    /// over the same key if they do not (or are about to expire), and the root if the name
+    /// changed. Returns whether anything was re-issued. Writes files: call it where blocking
     /// is fine.
     pub fn ensure_covers(&self, host_label: &str, addresses: &[IpAddr]) -> Result<bool, String> {
+        let now = Utc::now();
         let wanted = CertNames::wanted(host_label, addresses);
-        let mut issued = self.lock_issued();
-        if !issued.needs_reissue(&wanted, Utc::now()) {
-            return Ok(false);
+        let wanted_local = CertNames::local(host_label);
+        let mut state = self.lock();
+        let mut changed = false;
+        if state.issued.needs_reissue(&wanted, now) {
+            let next = issue_self_signed(
+                &self.key_pair,
+                wanted.merged_with(Some(state.issued.names.clone())),
+            )?;
+            if let Some(dir) = &self.dir {
+                store_issued(dir, CERT_FILE, NAMES_FILE, &next)?;
+            }
+            *self.current.write().unwrap_or_else(PoisonError::into_inner) =
+                certified(&next, None, &self.signing_key);
+            state.issued = next;
+            changed = true;
+            debug!(
+                addresses = state.issued.names.ips.len(),
+                "re-issued the bridge certificate"
+            );
         }
-        let next = issue(
-            &self.key_pair,
-            &self.authority,
-            wanted.merged_with(Some(issued.names.clone())),
-        )?;
-        if let Some(dir) = &self.dir {
-            store_issued(dir, &next)?;
+        let renamed = state.authority.record.label != host_label;
+        if renamed || state.authority.needs_reissue(now) {
+            let next = state
+                .authority
+                .reissued(self.dir.as_deref(), host_label, now)?;
+            state.authority = next;
         }
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) =
-            certified(&next, &self.authority, &self.signing_key);
-        *issued = next;
-        debug!(
-            addresses = issued.names.ips.len(),
-            "re-issued the bridge certificate"
-        );
-        Ok(true)
+        if renamed
+            || state.local.names != wanted_local
+            || state.local.needs_reissue(&wanted_local, now)
+        {
+            let next = issue_local(&self.key_pair, &state.authority, wanted_local)?;
+            if let Some(dir) = &self.dir {
+                store_issued(dir, LOCAL_CERT_FILE, LOCAL_NAMES_FILE, &next)?;
+            }
+            *self
+                .current_local
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) =
+                certified(&next, Some(&state.authority), &self.signing_key);
+            state.local = next;
+            changed = true;
+        }
+        Ok(changed)
     }
 
-    fn lock_issued(&self) -> MutexGuard<'_, Issued> {
-        self.issued.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The certificate for a handshake: by name if the client sent one.
+    fn pick(&self, server_name: Option<&str>) -> Arc<CertifiedKey> {
+        let current = if server_name.is_some() {
+            &self.current_local
+        } else {
+            &self.current
+        };
+        current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Certificates> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl ResolvesServerCert for BridgeCertificate {
-    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(
-            self.current
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        )
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // rustls only reports a DNS name here; clients that connect to an IP address send
+        // none (RFC 6066 forbids IP literals in SNI).
+        Some(self.pick(hello.server_name()))
     }
 }
 
@@ -288,45 +382,107 @@ struct Authority {
     /// What the root's certificate says about its subject and key: all an issuer needs.
     params: CertificateParams,
     der: Vec<u8>,
+    record: AuthorityRecord,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AuthorityRecord {
     not_after: DateTime<Utc>,
     constraints_version: u32,
+    /// The host label the root is constrained to.
+    #[serde(default)]
+    label: String,
+    /// A setup profile with this root was handed out.
+    #[serde(default)]
+    profile_handed_out: bool,
+    /// A setup profile with an earlier root was handed out, and none with this one yet.
+    #[serde(default)]
+    profile_outdated: bool,
 }
 
 impl Authority {
     /// The stored root, or a new one. Its key is kept as long as it is usable; its
     /// certificate is issued again (over the same key) when it is missing, does not belong
-    /// to the key, carries other constraints or nears its end.
-    fn load_or_create(dir: Option<&Path>, now: DateTime<Utc>) -> Result<Self, String> {
-        let (key_der, _) = load_or_create_key(dir, CA_FILES)?;
+    /// to the key, is for another name, carries other constraints or nears its end.
+    fn load_or_create(
+        dir: Option<&Path>,
+        host_label: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Self, String> {
+        // Read before the key: replacing an unusable key removes the record.
+        let previous = dir.and_then(load_authority_record);
+        let (key_der, key_replaced) = load_or_create_key(dir, CA_FILES)?;
         let key_pair = KeyPair::try_from(key_der.as_slice()).map_err(|e| e.to_string())?;
-        let params = authority_params(&key_pair);
-        if let Some(der) = dir.and_then(|dir| load_authority(dir, &key_pair, now)) {
-            return Ok(Self {
-                key_pair,
-                params,
-                der,
-            });
+        if let (Some(dir), Some(record)) = (dir, previous.as_ref()) {
+            if !key_replaced {
+                if let Some(der) = load_authority(dir, &key_pair) {
+                    let params = authority_params(&key_pair, &record.label);
+                    let authority = Self {
+                        key_pair,
+                        params,
+                        der,
+                        record: record.clone(),
+                    };
+                    if authority.record.label == host_label && !authority.needs_reissue(now) {
+                        return Ok(authority);
+                    }
+                    return authority.reissued(Some(dir), host_label, now);
+                }
+            }
         }
-        let (der, not_after) = issue_authority(&key_pair, &params, now)?;
-        if let Some(dir) = dir {
-            let record = serde_json::to_vec(&AuthorityRecord {
-                not_after,
-                constraints_version: CA_CONSTRAINTS_VERSION,
-            })
+        let outdated = key_replaced
+            || previous
+                .as_ref()
+                .is_some_and(|r| r.profile_handed_out || r.profile_outdated);
+        Self::issue(dir, key_pair, host_label, now, outdated)
+    }
+
+    fn needs_reissue(&self, now: DateTime<Utc>) -> bool {
+        self.record.constraints_version != CA_CONSTRAINTS_VERSION
+            || self.record.not_after - now < CA_RENEW_BEFORE
+    }
+
+    /// The root issued again over the same key for `host_label`. A profile handed out with
+    /// this one is outdated from now on.
+    fn reissued(
+        &self,
+        dir: Option<&Path>,
+        host_label: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Self, String> {
+        let key_pair = KeyPair::try_from(self.key_pair.serialize_der().as_slice())
             .map_err(|e| e.to_string())?;
+        let outdated = self.record.profile_handed_out || self.record.profile_outdated;
+        Self::issue(dir, key_pair, host_label, now, outdated)
+    }
+
+    fn issue(
+        dir: Option<&Path>,
+        key_pair: KeyPair,
+        host_label: &str,
+        now: DateTime<Utc>,
+        profile_outdated: bool,
+    ) -> Result<Self, String> {
+        let params = authority_params(&key_pair, host_label);
+        let (der, not_after) = issue_authority(&key_pair, &params, now)?;
+        let record = AuthorityRecord {
+            not_after,
+            constraints_version: CA_CONSTRAINTS_VERSION,
+            label: host_label.to_owned(),
+            profile_handed_out: false,
+            profile_outdated,
+        };
+        if let Some(dir) = dir {
             write_private(&dir.join(CA_CERT_FILE), &der)
-                .and_then(|()| write_private(&dir.join(CA_RECORD_FILE), &record))
                 .map_err(|e| format!("cannot store the TLS root: {e}"))?;
-            info!("issued the bridge's root certificate");
+            store_authority_record(dir, &record)?;
+            info!(profile_outdated, "issued the bridge's root certificate");
         }
         Ok(Self {
             key_pair,
             params,
             der,
+            record,
         })
     }
 
@@ -335,9 +491,9 @@ impl Authority {
     }
 }
 
-/// The root's subject, key usage and constraints. Derived from its key alone, so the issuer
-/// of a stored root can be rebuilt without parsing it.
-fn authority_params(key_pair: &KeyPair) -> CertificateParams {
+/// The root's subject, key usage and constraints. Derived from its key and the name it is
+/// for, so the issuer of a stored root can be rebuilt without parsing it.
+fn authority_params(key_pair: &KeyPair, host_label: &str) -> CertificateParams {
     let mut params = CertificateParams::default();
     params.distinguished_name = DistinguishedName::new();
     let short = colon_hex(&sha256(&key_pair.subject_public_key_info())[..4]).replace(':', "");
@@ -352,7 +508,7 @@ fn authority_params(key_pair: &KeyPair) -> CertificateParams {
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     // rcgen marks the extension critical, as RFC 5280 requires.
     params.name_constraints = Some(NameConstraints {
-        permitted_subtrees: permitted_subtrees(),
+        permitted_subtrees: permitted_subtrees(host_label),
         excluded_subtrees: Vec::new(),
     });
     params
@@ -370,17 +526,19 @@ fn issue_authority(
     Ok((cert.der().to_vec(), not_after))
 }
 
-/// The stored root certificate, if it belongs to `key`, carries the current constraints and
-/// is not near its end.
-fn load_authority(dir: &Path, key: &KeyPair, now: DateTime<Utc>) -> Option<Vec<u8>> {
+fn load_authority_record(dir: &Path) -> Option<AuthorityRecord> {
+    serde_json::from_slice(&std::fs::read(dir.join(CA_RECORD_FILE)).ok()?).ok()
+}
+
+fn store_authority_record(dir: &Path, record: &AuthorityRecord) -> Result<(), String> {
+    let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    write_private(&dir.join(CA_RECORD_FILE), &bytes)
+        .map_err(|e| format!("cannot store the TLS root record: {e}"))
+}
+
+/// The stored root certificate, if it belongs to `key`.
+fn load_authority(dir: &Path, key: &KeyPair) -> Option<Vec<u8>> {
     let der = std::fs::read(dir.join(CA_CERT_FILE)).ok()?;
-    let record: AuthorityRecord =
-        serde_json::from_slice(&std::fs::read(dir.join(CA_RECORD_FILE)).ok()?).ok()?;
-    if record.constraints_version != CA_CONSTRAINTS_VERSION
-        || record.not_after - now < CA_RENEW_BEFORE
-    {
-        return None;
-    }
     let cert = CertificateDer::from(der.as_slice());
     let anchor = webpki::anchor_from_trusted_cert(&cert).ok()?;
     let spki = webpki::spki_for_anchor(&anchor);
@@ -401,14 +559,21 @@ impl CertNames {
             .iter()
             .chain(&[Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()])
         {
-            // A name outside the root's constraints would void the whole certificate.
-            if permitted_ip(*ip) && !ips.contains(ip) {
+            if !ips.contains(ip) {
                 ips.push(*ip);
             }
         }
         Self {
             dns: vec!["localhost".to_owned(), format!("{host_label}.local")],
             ips,
+        }
+    }
+
+    /// What the certificate signed by the root names: the desktop's name, no addresses.
+    fn local(host_label: &str) -> Self {
+        Self {
+            dns: vec![format!("{host_label}.local"), "localhost".to_owned()],
+            ips: Vec::new(),
         }
     }
 
@@ -420,7 +585,7 @@ impl CertNames {
             if self.ips.len() >= MAX_IP_NAMES {
                 break;
             }
-            if permitted_ip(ip) && !self.ips.contains(&ip) {
+            if !self.ips.contains(&ip) {
                 self.ips.push(ip);
             }
         }
@@ -450,7 +615,7 @@ struct StoredNames {
     not_after: DateTime<Utc>,
 }
 
-fn issue(key_pair: &KeyPair, authority: &Authority, names: CertNames) -> Result<Issued, String> {
+fn leaf_params(names: &CertNames) -> Result<(CertificateParams, DateTime<Utc>), String> {
     let mut params = CertificateParams::default();
     params.distinguished_name = DistinguishedName::new();
     params
@@ -468,13 +633,34 @@ fn issue(key_pair: &KeyPair, authority: &Authority, names: CertNames) -> Result<
     params.subject_alt_names = sans;
     let not_after = set_validity(&mut params, Utc::now(), VALIDITY);
     // Random: Firefox refuses a second certificate with an issuer and serial it has seen
-    // before, and every certificate here has the same issuer.
+    // before, and every certificate here has the same issuer. rcgen's default serial is
+    // derived from the key, i.e. the same every time.
     params.serial_number = Some(random_serial());
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     // iOS requires serverAuth in the EKU of every TLS server certificate.
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    Ok((params, not_after))
+}
 
+/// The certificate for clients without a server name, as 0.1.x issued it.
+fn issue_self_signed(key_pair: &KeyPair, names: CertNames) -> Result<Issued, String> {
+    let (params, not_after) = leaf_params(&names)?;
+    let cert = params.self_signed(key_pair).map_err(|e| e.to_string())?;
+    Ok(Issued {
+        names,
+        not_after,
+        der: cert.der().to_vec(),
+    })
+}
+
+/// The certificate for clients that connect by name, signed by the root.
+fn issue_local(
+    key_pair: &KeyPair,
+    authority: &Authority,
+    names: CertNames,
+) -> Result<Issued, String> {
+    let (params, not_after) = leaf_params(&names)?;
     let cert = params
         .signed_by(key_pair, &authority.issuer())
         .map_err(|e| e.to_string())?;
@@ -508,27 +694,22 @@ fn set_validity(
     not_after.and_time(chrono::NaiveTime::MIN).and_utc()
 }
 
-/// rcgen's default serial is derived from the key, i.e. the same every time.
 fn random_serial() -> SerialNumber {
     let mut serial = uuid::Uuid::new_v4().into_bytes().to_vec();
     serial[0] &= 0x7f;
     SerialNumber::from(serial)
 }
 
-/// The chain handshakes are answered with: the certificate, then the root, for clients that
-/// are handed the root some other way and want to see it.
+/// What a handshake is answered with: the certificate, and the root after it for the one it
+/// signed.
 fn certified(
     issued: &Issued,
-    authority: &Authority,
+    authority: Option<&Authority>,
     key: &Arc<dyn SigningKey>,
 ) -> Arc<CertifiedKey> {
-    Arc::new(CertifiedKey::new(
-        vec![
-            CertificateDer::from(issued.der.clone()),
-            CertificateDer::from(authority.der.clone()),
-        ],
-        key.clone(),
-    ))
+    let mut chain = vec![CertificateDer::from(issued.der.clone())];
+    chain.extend(authority.map(|a| CertificateDer::from(a.der.clone())));
+    Arc::new(CertifiedKey::new(chain, key.clone()))
 }
 
 fn signing_key(key_der: &[u8]) -> Result<Arc<dyn SigningKey>, String> {
@@ -569,7 +750,9 @@ fn load_or_create_key(dir: Option<&Path>, files: KeyFiles) -> Result<(Vec<u8>, b
     };
     if replaced {
         set_aside(&cert_path);
-        let _ = std::fs::remove_file(dir.join(files.record));
+        for record in files.records {
+            let _ = std::fs::remove_file(dir.join(record));
+        }
     }
     let der = new_key()?;
     write_private(&key_path, &der).map_err(|e| format!("cannot store the TLS key: {e}"))?;
@@ -581,18 +764,18 @@ fn load_or_create_key(dir: Option<&Path>, files: KeyFiles) -> Result<(Vec<u8>, b
 struct KeyFiles {
     key: &'static str,
     cert: &'static str,
-    record: &'static str,
+    records: &'static [&'static str],
 }
 
 const BRIDGE_FILES: KeyFiles = KeyFiles {
     key: KEY_FILE,
     cert: CERT_FILE,
-    record: NAMES_FILE,
+    records: &[NAMES_FILE, LOCAL_NAMES_FILE],
 };
 const CA_FILES: KeyFiles = KeyFiles {
     key: CA_KEY_FILE,
     cert: CA_CERT_FILE,
-    record: CA_RECORD_FILE,
+    records: &[CA_RECORD_FILE],
 };
 
 fn new_key() -> Result<Vec<u8>, String> {
@@ -601,35 +784,64 @@ fn new_key() -> Result<Vec<u8>, String> {
         .serialize_der())
 }
 
-/// The stored certificate, if it is there, belongs to `key`, is signed by `authority` and
-/// really names what its record says. Anything less (a self-signed certificate from 0.1.x
-/// included) is simply issued again over the same key, so the pin does not change.
-fn load_issued(dir: &Path, key: &Arc<dyn SigningKey>, authority: &Authority) -> Option<Issued> {
-    let der = std::fs::read(dir.join(CERT_FILE)).ok()?;
+fn read_issued(dir: &Path, cert_file: &str, names_file: &str) -> Option<Issued> {
+    let der = std::fs::read(dir.join(cert_file)).ok()?;
     let stored: StoredNames =
-        serde_json::from_slice(&std::fs::read(dir.join(NAMES_FILE)).ok()?).ok()?;
-    let issued = Issued {
+        serde_json::from_slice(&std::fs::read(dir.join(names_file)).ok()?).ok()?;
+    Some(Issued {
         names: stored.names,
         not_after: stored.not_after,
         der,
-    };
-    certified(&issued, authority, key).keys_match().ok()?;
+    })
+}
+
+/// The stored certificate for clients without a server name, if it is there, belongs to
+/// `key` and really names what its record says. Anything less is simply issued again over
+/// the same key, so the pin does not change.
+fn load_issued(dir: &Path, key: &Arc<dyn SigningKey>) -> Option<Issued> {
+    let issued = read_issued(dir, CERT_FILE, NAMES_FILE)?;
+    certified(&issued, None, key).keys_match().ok()?;
     // The record decides whether a start re-issues, so it must not promise more than the
     // certificate holds (files from an interrupted write, or copied from elsewhere).
+    names_all(&issued.der, &issued.names).then_some(issued)
+}
+
+/// The stored `.local` certificate, if it belongs to `key` and chains to `authority` for
+/// every name its record holds.
+fn load_local(dir: &Path, key: &Arc<dyn SigningKey>, authority: &Authority) -> Option<Issued> {
+    let issued = read_issued(dir, LOCAL_CERT_FILE, LOCAL_NAMES_FILE)?;
+    certified(&issued, Some(authority), key).keys_match().ok()?;
     chain_valid_for(&authority.der, &issued.der, &issued.names, Utc::now()).then_some(issued)
+}
+
+/// Whether the certificate `der` is valid for every name in `names`, as a client that checks
+/// names would see it.
+fn names_all(der: &[u8], names: &CertNames) -> bool {
+    let der = CertificateDer::from(der.to_vec());
+    let Ok(parsed) = ParsedCertificate::try_from(&der) else {
+        return false;
+    };
+    server_names(names).is_some_and(|names| {
+        names
+            .iter()
+            .all(|name| rustls::client::verify_server_name(&parsed, name).is_ok())
+    })
+}
+
+fn server_names(names: &CertNames) -> Option<Vec<ServerName<'static>>> {
+    let dns = names
+        .dns
+        .iter()
+        .map(|name| ServerName::try_from(name.clone()).ok());
+    let ips = names.ips.iter().map(|ip| Some(ServerName::from(*ip)));
+    dns.chain(ips).collect()
 }
 
 /// Whether `leaf` chains to the root `ca` (signature, validity, server use and the root's
 /// name constraints) and is valid for every name in `names`, as a client that was given the
 /// root would see it.
 fn chain_valid_for(ca: &[u8], leaf: &[u8], names: &CertNames, now: DateTime<Utc>) -> bool {
-    let dns = names
-        .dns
-        .iter()
-        .map(|name| ServerName::try_from(name.clone()).ok());
-    let ips = names.ips.iter().map(|ip| Some(ServerName::from(*ip)));
-    let names: Option<Vec<ServerName<'static>>> = dns.chain(ips).collect();
-    names.is_some_and(|names| verify_chain(ca, leaf, &names, now).is_ok())
+    server_names(names).is_some_and(|names| verify_chain(ca, leaf, &names, now).is_ok())
 }
 
 /// Path validation of `leaf` against the root `ca` alone, then each of `names`.
@@ -664,18 +876,21 @@ fn verify_chain(
         .try_for_each(|name| end_entity.verify_is_valid_for_subject_name(name))
 }
 
-fn store_issued(dir: &Path, issued: &Issued) -> Result<(), String> {
+fn store_issued(
+    dir: &Path,
+    cert_file: &str,
+    names_file: &str,
+    issued: &Issued,
+) -> Result<(), String> {
     let names = serde_json::to_vec(&StoredNames {
         names: issued.names.clone(),
         not_after: issued.not_after,
     })
     .map_err(|e| e.to_string())?;
     // Certificate first: a crash in between leaves the new certificate with the record of
-    // the previous one, whose names it includes (a re-issue keeps the earlier addresses), so
-    // the next start at worst issues once more. The other order would leave a record that
-    // promises names the stored certificate lacks; `load_issued` checks for that as well.
-    write_private(&dir.join(CERT_FILE), &issued.der)
-        .and_then(|()| write_private(&dir.join(NAMES_FILE), &names))
+    // the previous one; the load checks catch a record that promises more than it holds.
+    write_private(&dir.join(cert_file), &issued.der)
+        .and_then(|()| write_private(&dir.join(names_file), &names))
         .map_err(|e| format!("cannot store the TLS certificate: {e}"))
 }
 
@@ -903,9 +1118,9 @@ mod tests {
     fn a_certificate_near_its_end_is_renewed() {
         let dir = tempdir().unwrap();
         let cert = load(dir.path(), &[LAN]);
-        cert.lock_issued().not_after = Utc::now() + TimeDelta::days(3);
+        cert.lock().issued.not_after = Utc::now() + TimeDelta::days(3);
         assert!(cert.ensure_covers("desk", &[LAN]).unwrap());
-        assert!(cert.lock_issued().not_after - Utc::now() > TimeDelta::days(390));
+        assert!(cert.lock().issued.not_after - Utc::now() > TimeDelta::days(390));
     }
 
     #[cfg(unix)]
@@ -1032,12 +1247,10 @@ mod tests {
         assert_eq!(cert.fingerprint().len(), 32 * 3 - 1);
     }
 
-    fn served_chain(cert: &BridgeCertificate) -> Vec<CertificateDer<'static>> {
-        cert.current.read().unwrap().cert.clone()
-    }
+    const LABEL: &str = "desk";
 
-    /// A client that was given the root (an iPhone with the profile installed and trusted),
-    /// as rustls sees it: the whole served chain, for `name`.
+    /// A client given the root (an iPhone with the profile installed and trusted), as rustls
+    /// sees it, connecting by `name` with SNI: the chain served for a server name.
     fn trusted_client_accepts(cert: &BridgeCertificate, name: &str) -> Result<(), rustls::Error> {
         let mut roots = rustls::RootCertStore::empty();
         roots
@@ -1049,7 +1262,7 @@ mod tests {
         )
         .build()
         .unwrap();
-        let chain = served_chain(cert);
+        let chain = cert.pick(Some(name)).cert.clone();
         verifier
             .verify_server_cert(
                 &chain[0],
@@ -1061,73 +1274,99 @@ mod tests {
             .map(drop)
     }
 
-    #[test]
-    fn the_served_chain_validates_against_the_root_for_every_local_name() {
-        let dir = tempdir().unwrap();
-        let cert = load(dir.path(), &[LAN, OTHER_LAN]);
-        let chain = served_chain(&cert);
-        assert_eq!(chain.len(), 2, "the certificate, then the root");
-        assert_eq!(chain[1].as_ref(), cert.ca_certificate_der().as_slice());
-        for name in [
-            "desk.local",
-            "192.168.1.23",
-            "10.0.0.8",
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        ] {
-            trusted_client_accepts(&cert, name).unwrap_or_else(|e| panic!("{name}: {e}"));
-        }
-        // The certificate does not name it, whatever the root permits.
-        assert!(trusted_client_accepts(&cert, "192.168.9.9").is_err());
-        assert!(trusted_client_accepts(&cert, "other.local").is_err());
-        // Re-issued for a new address: still trusted through the same root.
-        cert.ensure_covers("desk", &["172.20.1.5".parse().unwrap()])
-            .unwrap();
-        trusted_client_accepts(&cert, "172.20.1.5").unwrap();
-        trusted_client_accepts(&cert, "desk.local").unwrap();
+    /// A certificate for `sans` signed by the desktop's root: what someone holding the
+    /// root's key could make.
+    fn signed_by_root(cert: &BridgeCertificate, sans: Vec<SanType>) -> Vec<u8> {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = sans;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let state = cert.lock();
+        params
+            .signed_by(&key, &state.authority.issuer())
+            .unwrap()
+            .der()
+            .to_vec()
     }
 
-    /// The point of the constraints: even with the root's key, a certificate for a public
-    /// name or address is refused by a client that trusts the root.
+    fn dns(name: &str) -> SanType {
+        SanType::DnsName(name.to_owned().try_into().unwrap())
+    }
+
+    fn ip(text: &str) -> SanType {
+        SanType::IpAddress(text.parse().unwrap())
+    }
+
     #[test]
-    fn the_root_cannot_vouch_for_names_outside_the_local_network() {
+    fn clients_with_a_server_name_get_the_root_signed_certificate_and_others_the_old_one() {
+        let dir = tempdir().unwrap();
+        let cert = load(dir.path(), &[LAN]);
+        // No SNI (an IP address): the self-signed certificate, alone, naming the address.
+        let by_address = cert.pick(None);
+        assert_eq!(by_address.cert.len(), 1);
+        assert_eq!(
+            by_address.cert[0].as_ref(),
+            cert.certificate_der().as_slice()
+        );
+        assert!(names(&cert.certificate_der(), "192.168.1.23"));
+        // SNI: the certificate for the name, then the root.
+        let by_name = cert.pick(Some("desk.local"));
+        assert_eq!(by_name.cert.len(), 2);
+        assert_eq!(
+            by_name.cert[0].as_ref(),
+            cert.local_certificate_der().as_slice()
+        );
+        assert_eq!(
+            by_name.cert[1].as_ref(),
+            cert.ca_certificate_der().as_slice()
+        );
+        by_name.keys_match().unwrap();
+        by_address.keys_match().unwrap();
+        // Same key in both: one pin.
+        for der in [cert.certificate_der(), cert.local_certificate_der()] {
+            let der = CertificateDer::from(der);
+            let parsed = ParsedCertificate::try_from(&der).unwrap();
+            assert_eq!(
+                sha256(parsed.subject_public_key_info().as_ref()),
+                cert.spki_sha256()
+            );
+        }
+        // The root-signed one names no address.
+        assert!(!names(&cert.local_certificate_der(), "192.168.1.23"));
+        trusted_client_accepts(&cert, "desk.local").unwrap();
+        trusted_client_accepts(&cert, "localhost").unwrap();
+        assert!(trusted_client_accepts(&cert, "other.local").is_err());
+    }
+
+    /// The point of the constraints: with the root's key, nothing but this desktop's own
+    /// name can be vouched for. Not an address (a router page, a NAS), not another `.local`
+    /// name, not a public name.
+    #[test]
+    fn the_root_vouches_for_this_desktops_name_only() {
         let dir = tempdir().unwrap();
         let cert = load(dir.path(), &[LAN]);
         let ca_der = cert.ca_certificate_der();
-        let rogue = |sans: Vec<SanType>| {
-            let key = KeyPair::generate().unwrap();
-            let mut params = CertificateParams::default();
-            params.subject_alt_names = sans;
-            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-            params
-                .signed_by(&key, &cert.authority.issuer())
-                .unwrap()
-                .der()
-                .to_vec()
-        };
-        let dns = |name: &str| SanType::DnsName(name.to_owned().try_into().unwrap());
         let cases: Vec<(Vec<SanType>, &str)> = vec![
+            (vec![ip("192.168.1.1")], "192.168.1.1"),
+            (vec![ip("10.0.0.1")], "10.0.0.1"),
+            (vec![ip("127.0.0.1")], "127.0.0.1"),
+            (vec![ip("0.0.0.1")], "0.0.0.1"),
+            (vec![ip("8.8.8.8")], "8.8.8.8"),
+            (vec![ip("fe80::1")], "fe80::1"),
+            (vec![ip("::1")], "::1"),
+            (vec![dns("nas.local")], "nas.local"),
+            (vec![dns("other-desk.local")], "other-desk.local"),
             (vec![dns("example.com")], "example.com"),
-            (vec![dns("local.example.com")], "local.example.com"),
-            (vec![dns("notlocal")], "notlocal"),
             (
-                vec![SanType::IpAddress("8.8.8.8".parse().unwrap())],
-                "8.8.8.8",
-            ),
-            (
-                vec![SanType::IpAddress("100.64.0.1".parse().unwrap())],
-                "100.64.0.1",
-            ),
-            (
-                vec![SanType::IpAddress("2001:db8::1".parse().unwrap())],
-                "2001:db8::1",
+                vec![dns("desk.local.example.com")],
+                "desk.local.example.com",
             ),
             // One permitted name does not carry a forbidden one along.
-            (vec![dns("desk.local"), dns("example.com")], "desk.local"),
+            (vec![dns("desk.local"), ip("192.168.1.1")], "desk.local"),
+            (vec![dns("desk.local"), dns("nas.local")], "desk.local"),
         ];
         for (sans, name) in cases {
-            let leaf = rogue(sans);
+            let leaf = signed_by_root(&cert, sans);
             let server_name = ServerName::try_from(name.to_owned()).unwrap();
             assert_eq!(
                 verify_chain(&ca_der, &leaf, &[server_name], Utc::now()),
@@ -1135,10 +1374,11 @@ mod tests {
                 "{name}"
             );
         }
-        // The same root does sign a certificate for a permitted name.
-        let leaf = rogue(vec![dns("other.local")]);
-        let name = ServerName::try_from("other.local".to_owned()).unwrap();
-        verify_chain(&ca_der, &leaf, &[name], Utc::now()).unwrap();
+        for name in ["desk.local", "localhost"] {
+            let leaf = signed_by_root(&cert, vec![dns(name)]);
+            let server_name = ServerName::try_from(name.to_owned()).unwrap();
+            verify_chain(&ca_der, &leaf, &[server_name], Utc::now()).unwrap();
+        }
     }
 
     #[test]
@@ -1156,35 +1396,37 @@ mod tests {
             .any(|w| w == critical_name_constraints));
         assert_eq!(first.ca_fingerprint(), colon_hex(&sha256(&der)));
 
-        // A re-issued certificate keeps the root; so does the next start.
-        first.ensure_covers("desk", &[OTHER_LAN]).unwrap();
+        // A new address re-issues the address certificate, not the root or the named one.
+        let local = first.local_certificate_der();
+        first.ensure_covers(LABEL, &[OTHER_LAN]).unwrap();
         assert_eq!(first.ca_certificate_der(), der);
+        assert_eq!(first.local_certificate_der(), local);
         let again = load(dir.path(), &[OTHER_LAN]);
         assert_eq!(again.ca_certificate_der(), der);
+        assert_eq!(again.local_certificate_der(), local);
         assert_eq!(again.certificate_der(), first.certificate_der());
+        assert!(!again.ios_profile_outdated());
     }
 
-    /// What 0.1.x left: a self-signed certificate and its key, no root. The next start makes a
-    /// root, signs a certificate over the same key with it, and the pin stays.
+    /// 0.1.x left a self-signed certificate and its key, no root. The next start keeps that
+    /// certificate for clients without a server name (no new browser warning), makes a root
+    /// and a named certificate over the same key.
     #[test]
-    fn an_install_without_a_root_gets_one_and_keeps_its_key() {
+    fn an_install_without_a_root_gets_one_and_keeps_its_certificate_and_key() {
         let dir = tempdir().unwrap();
         let tls = dir.path().join("tls");
         let old = load(&tls, &[LAN]);
-        let pin = old.pin();
+        let (pin, served) = (old.pin(), old.certificate_der());
         drop(old);
-        // Turn the stored files into what 0.1.x wrote.
-        let key = KeyPair::try_from(std::fs::read(tls.join(KEY_FILE)).unwrap().as_slice()).unwrap();
-        let self_signed =
-            CertificateParams::new(vec!["localhost".to_owned(), "desk.local".to_owned()])
-                .unwrap()
-                .self_signed(&key)
-                .unwrap();
-        std::fs::write(tls.join(CERT_FILE), self_signed.der()).unwrap();
-        for file in [CA_KEY_FILE, CA_CERT_FILE, CA_RECORD_FILE] {
+        for file in [
+            CA_KEY_FILE,
+            CA_CERT_FILE,
+            CA_RECORD_FILE,
+            LOCAL_CERT_FILE,
+            LOCAL_NAMES_FILE,
+        ] {
             std::fs::remove_file(tls.join(file)).unwrap();
         }
-
         let migrated = load(&tls, &[LAN]);
         assert!(!migrated.replaced_unusable());
         assert_eq!(
@@ -1192,76 +1434,91 @@ mod tests {
             pin,
             "pins and the pairing QR fingerprint do not change"
         );
-        assert_ne!(migrated.certificate_der(), self_signed.der().to_vec());
-        trusted_client_accepts(&migrated, "192.168.1.23").unwrap();
-        assert!(tls.join(CA_KEY_FILE).exists());
+        assert_eq!(
+            migrated.certificate_der(),
+            served,
+            "browsers see what they saw"
+        );
+        trusted_client_accepts(&migrated, "desk.local").unwrap();
+        assert!(
+            !migrated.ios_profile_outdated(),
+            "no profile was ever handed out"
+        );
+    }
+
+    /// Renamed: the root is for the old name only, so a new one is issued and an iPhone that
+    /// installed the old one is told to install the new profile.
+    #[test]
+    fn a_rename_needs_a_new_root_and_says_so_once_a_profile_was_handed_out() {
+        let dir = tempdir().unwrap();
+        let cert = load(dir.path(), &[LAN]);
+        let root = cert.ca_certificate_der();
+        // Renamed before any profile went out: nothing to tell.
+        cert.ensure_covers("study", &[LAN]).unwrap();
+        assert_ne!(cert.ca_certificate_der(), root);
+        trusted_client_accepts(&cert, "study.local").unwrap();
+        assert!(trusted_client_accepts(&cert, "desk.local").is_err());
+        assert!(!cert.ios_profile_outdated());
+        // A profile built before the rename carries the old root and is not recorded: the
+        // next rename has nothing to tell either.
+        assert!(!cert.mark_profile_handed_out(&colon_hex(&sha256(&root))));
+        cert.ensure_covers("studio", &[LAN]).unwrap();
+        assert!(!cert.ios_profile_outdated());
+
+        assert!(cert.mark_profile_handed_out(&cert.ca_fingerprint()));
+        let root = cert.ca_certificate_der();
+        cert.ensure_covers("den", &[LAN]).unwrap();
+        assert_ne!(cert.ca_certificate_der(), root);
+        assert!(cert.ios_profile_outdated());
+        drop(cert);
+        // Also after a restart, and also when the rename happened while the app was closed.
+        let again = load_or_create(Some(dir.path()), "den", &[LAN]).unwrap();
+        assert!(again.ios_profile_outdated());
+        let renamed_offline = load_or_create(Some(dir.path()), "attic", &[LAN]).unwrap();
+        assert!(renamed_offline.ios_profile_outdated());
+        trusted_client_accepts(&renamed_offline, "attic.local").unwrap();
+        // Until a profile with the current root goes out.
+        assert!(renamed_offline.mark_profile_handed_out(&renamed_offline.ca_fingerprint()));
+        assert!(!renamed_offline.ios_profile_outdated());
+        drop(renamed_offline);
+        assert!(!load_or_create(Some(dir.path()), "attic", &[LAN])
+            .unwrap()
+            .ios_profile_outdated());
     }
 
     #[test]
-    fn a_root_that_does_not_fit_is_issued_again_and_its_certificates_with_it() {
+    fn a_damaged_root_key_is_replaced_and_reported() {
         let dir = tempdir().unwrap();
         let first = load(dir.path(), &[LAN]);
-        let (root, leaf, pin) = (
-            first.ca_certificate_der(),
-            first.certificate_der(),
-            first.pin(),
-        );
+        let (root, pin) = (first.ca_certificate_der(), first.pin());
         drop(first);
-
-        // Near its end: a new root over the same key. Same key and subject, so the certificate
-        // it signed before still chains to it.
-        let record = AuthorityRecord {
-            not_after: Utc::now() + TimeDelta::days(100),
-            constraints_version: CA_CONSTRAINTS_VERSION,
-        };
-        std::fs::write(
-            dir.path().join(CA_RECORD_FILE),
-            serde_json::to_vec(&record).unwrap(),
-        )
-        .unwrap();
-        let renewed = load(dir.path(), &[LAN]);
-        assert_ne!(renewed.ca_certificate_der(), root);
-        assert_eq!(renewed.certificate_der(), leaf);
-        assert_eq!(renewed.pin(), pin);
-        trusted_client_accepts(&renewed, "desk.local").unwrap();
-
-        // A damaged root key: replaced, and the certificate follows.
-        let root = renewed.ca_certificate_der();
-        drop(renewed);
         std::fs::write(dir.path().join(CA_KEY_FILE), b"not a key").unwrap();
         let replaced = load(dir.path(), &[LAN]);
         assert_ne!(replaced.ca_certificate_der(), root);
         assert_eq!(replaced.pin(), pin, "the bridge key is another file");
+        assert!(
+            replaced.ios_profile_outdated(),
+            "a phone may have installed the old root"
+        );
         trusted_client_accepts(&replaced, "desk.local").unwrap();
     }
 
+    /// A root near its end is issued again over the same key and subject, so certificates it
+    /// signed before still chain to it (and to the old root, until that one expires).
     #[test]
-    fn addresses_the_root_does_not_permit_are_left_out() {
-        let names = CertNames::wanted(
-            "desk",
-            &[
-                LAN,
-                "8.8.8.8".parse().unwrap(),
-                "100.64.0.1".parse().unwrap(),
-                "fe80::1".parse().unwrap(),
-            ],
-        );
-        assert!(names.ips.contains(&LAN));
-        assert!(names.ips.contains(&"fe80::1".parse().unwrap()));
-        assert!(!names.ips.contains(&"8.8.8.8".parse().unwrap()));
-        assert!(!names.ips.contains(&"100.64.0.1".parse().unwrap()));
-        for ip in [
-            "169.254.1.1",
-            "172.31.255.255",
-            "fd00::1",
-            "::1",
-            "127.0.0.2",
-        ] {
-            assert!(permitted_ip(ip.parse().unwrap()), "{ip}");
-        }
-        for ip in ["172.32.0.1", "11.0.0.1", "2001:db8::1", "fec0::1"] {
-            assert!(!permitted_ip(ip.parse().unwrap()), "{ip}");
-        }
+    fn a_root_near_its_end_is_issued_again() {
+        let dir = tempdir().unwrap();
+        let first = load(dir.path(), &[LAN]);
+        let root = first.ca_certificate_der();
+        assert!(first.mark_profile_handed_out(&first.ca_fingerprint()));
+        drop(first);
+        let mut record = load_authority_record(dir.path()).unwrap();
+        record.not_after = Utc::now() + TimeDelta::days(100);
+        store_authority_record(dir.path(), &record).unwrap();
+        let renewed = load(dir.path(), &[LAN]);
+        assert_ne!(renewed.ca_certificate_der(), root);
+        assert!(renewed.ios_profile_outdated());
+        trusted_client_accepts(&renewed, "desk.local").unwrap();
     }
 
     #[cfg(unix)]

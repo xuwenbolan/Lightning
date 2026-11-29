@@ -128,8 +128,8 @@ pub struct IosSetup {
     pub ca_fingerprint: String,
     /// Its first four bytes, which the profile's name carries.
     pub ca_fingerprint_short: String,
-    /// One link (and QR) to the profile per address the phone may reach this desktop at,
-    /// most likely first. They share one token: the first download spends it.
+    /// The link (and QR) to the profile, on `https://<label>.local:<port>`: the name the
+    /// root vouches for and every later step uses. One element today.
     pub profile_links: Vec<PairLink>,
     /// What the Home Screen icon opens, and the address the Shortcuts use:
     /// `https://<label>.local:<port>/`.
@@ -190,7 +190,7 @@ impl LightningService {
             );
         }
         let addresses = crate::lan::lan_ipv4_addresses();
-        cover_addresses(slot.as_ref(), &self.config().device_name, &addresses).await;
+        cover_addresses(&self.state, slot.as_ref(), &addresses).await;
         let (Some(ca_der), Some(ca_fingerprint)) = (
             slot.as_ref().and_then(|h| h.ca_certificate_der()),
             slot.as_ref().and_then(|h| h.ca_fingerprint()),
@@ -228,10 +228,11 @@ impl LightningService {
             file_name: PROFILE_FILE_NAME.to_owned(),
             content_type: PROFILE_CONTENT_TYPE.to_owned(),
             body: profile,
+            installs_root: Some(ca_fingerprint.clone()),
         });
-        let mut hosts: Vec<String> = addresses.iter().map(ToString::to_string).collect();
-        // Last: whether a phone resolves `.local` names depends on the phone.
-        hosts.push(host_hint.clone());
+        // Only the `.local` name: it is the one the root vouches for and the one the Home
+        // Screen icon and the Shortcuts use, so a phone that cannot resolve it learns so here.
+        let hosts = [host_hint.clone()];
         let profile_links = hosts
             .iter()
             .map(|host| {
@@ -255,6 +256,7 @@ impl LightningService {
                     file_name: kind.file_name().to_owned(),
                     content_type: SHORTCUT_CONTENT_TYPE.to_owned(),
                     body: bundled_shortcut(kind).to_vec(),
+                    installs_root: None,
                 });
                 (
                     IosShortcutSource::Desktop,

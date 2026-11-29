@@ -5,7 +5,7 @@
 //! Unsigned: iOS shows it as "not verified", which is the truth, since nothing the phone
 //! already trusts can vouch for it. The user checks the root's SHA-256 (shown by iOS under
 //! the profile's details and by the desktop) before enabling full trust for it. The root
-//! itself can only vouch for local names (see [`crate::tls`]).
+//! itself can only vouch for this desktop's own `.local` name (see [`crate::tls`]).
 //!
 //! The identifiers are stable per desktop, so installing the profile again (a renewed root,
 //! another address) replaces the earlier one instead of adding a second icon.
@@ -79,10 +79,10 @@ pub fn mobileconfig(config: &MobileConfig<'_>) -> Vec<u8> {
             "PayloadDescription",
             s(&format!(
                 "让这台 iPhone 信任局域网里的 Lightning 桌面端（根证书 SHA-256 以 {short} 开头，\
-                 只对本地网络地址和 .local 名字有效），并在主屏幕添加 Lightning。\n\
+                 只能为这台电脑的 .local 名字担保），并在主屏幕添加 Lightning。\n\
                  Lets this iPhone trust the Lightning desktop on your local network (root \
-                 certificate SHA-256 starting with {short}, valid only for local network \
-                 addresses and .local names) and adds Lightning to the Home Screen."
+                 certificate SHA-256 starting with {short}, good only for this computer's \
+                 .local name) and adds Lightning to the Home Screen."
             )),
         ),
         ("PayloadRemovalDisallowed", Value::Bool(false)),

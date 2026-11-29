@@ -613,7 +613,10 @@ export type AppEvent =
   | { event: "bridge_status"; status: BridgeStatus }
   | { event: "phone_pairing"; pairing_id: string; outcome: PhonePairingOutcome }
   /** A phone used fresh Shortcut credentials for the first time. */
-  | { event: "phone_first_seen"; device_id: string };
+  | { event: "phone_first_seen"; device_id: string }
+  /** The LAN root certificate changed while running (a rename) after an iPhone profile went
+   *  out: the same as the `ios_profile_outdated` startup notice. */
+  | { event: "ios_profile_outdated" };
 
 export type WindowLabel = "main" | "quick-popup" | "quick-send";
 
@@ -652,7 +655,9 @@ export type StartupNotice =
   /** The identity file was damaged: this device has a new identity. */
   | { kind: "identity_reset"; backup_path: string }
   /** The state database was damaged: history, shares and paired devices are gone. */
-  | { kind: "state_db_recovered"; backup_path: string };
+  | { kind: "state_db_recovered"; backup_path: string }
+  /** The LAN root certificate changed after an iPhone setup profile went out: reinstall it. */
+  | { kind: "ios_profile_outdated" };
 
 /** A file queued for a bridge-paired phone (mirrors `lightning_proto::OutboxItem`). */
 export interface OutboxItem {
@@ -872,6 +877,17 @@ export const api = {
   revokeShare(share_id: string): Promise<boolean> {
     return call<boolean>("revoke_share", { shareId: share_id });
   },
+  /**
+   * Remove an ended share's record (the files stay). Refused while it is active or still being
+   * downloaded (`share_active`) and while its OpenList copy is being deleted.
+   */
+  deleteShareRecord(shareId: string): Promise<boolean> {
+    return call<boolean>("delete_share_record", { shareId });
+  },
+  /** Remove every ended share record that can go; answers the removed share ids. */
+  clearEndedShares(): Promise<string[]> {
+    return call<string[]>("clear_ended_shares");
+  },
   async listShares(): Promise<ShareRecord[]> {
     if (!isTauri()) return [];
     return invoke<ShareRecord[]>("list_shares");
@@ -893,6 +909,10 @@ export const api = {
   },
   deleteClipboard(id: string): Promise<boolean> {
     return call<boolean>("delete_clipboard", { id });
+  },
+  /** Delete every history entry that is not pinned; answers the deleted ids. */
+  clearClipboardHistory(): Promise<string[]> {
+    return call<string[]>("clear_clipboard_history");
   },
   queueForPhone(deviceId: string, paths: string[]): Promise<OutboxItem[]> {
     return call<OutboxItem[]>("queue_for_phone", { deviceId, paths });

@@ -1413,6 +1413,13 @@
   .lt-caption-row > span:first-child {
     font-weight: inherit;
   }
+  /* A caption that folds its section (Activity's "Ended Shares · N"): reads as the caption,
+     with the chevron saying it opens. */
+  .lt-caption-toggle {
+    margin-left: -6px;
+    color: inherit;
+    font-weight: inherit;
+  }
 
   /* Status dot: online / idle / offline / problem. */
   .lt-dot {

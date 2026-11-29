@@ -18,9 +18,10 @@ mod retention;
 mod shares;
 mod transfers;
 
+pub use clipboard::ClipboardRemoval;
 pub use contacts::ContactUpsert;
 pub use peer_addresses::PeerAddress;
-pub use shares::ShareGrant;
+pub use shares::{ShareGrant, ShareRemoval};
 pub use transfers::TransferRemoval;
 
 use crate::StorageError;

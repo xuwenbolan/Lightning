@@ -128,7 +128,7 @@ events.rs            AppEvent、StartupNotice
 ### 局域网 bridge
 - 只在已配对手机或正在显示配对码时监听（`start_phone_pairing` 会启动它，起不来就以 `bridge_*` 错误码拒绝；配对码过期 / 取消后没人用就停掉，`stop_bridge_if_unused`）；状态是 `BridgeStatus`，变化时发 `AppEvent::BridgeStatus`。端口被占用不会悄悄换端口。
 - 手机配对（`service/pairing.rs`，D5）：二维码里只有一次性配对码（10 分钟、只能用一次、内存里只存哈希）+ 桌面 id + 证书公钥指纹；手机经 `POST /api/v1/pair`（`bridge/src/pair.rs`，有错误次数限制）领取后才创建设备，结果以 `AppEvent::PhonePairing` 通知。`relink_phone` 发绑定到已有设备的码，领取时在一次 `update_device` 里换 token 和密钥，保留 id、队列和设置。快捷指令领不了码，用 `create_shortcut_credentials` 显式创建。不要再把长期 token 放进链接。
-- TLS（`bridge/src/tls.rs`）：密钥一直沿用（公钥 SHA-256 是稳定的指纹 / pin），证书随本机地址、设备名和到期时间用同一把密钥重新签发，握手时取当前证书，无需重启。证书由每台桌面自己的根证书签发，根证书带 critical Name Constraints（只允许私有 / 链路本地 / 环回地址、`localhost` 和 `.local`），证书里只写约束允许的地址；iPhone 经设置向导（`/api/v1/setup/{token}`，一次性令牌，向导打开时才存在）安装并信任它。浏览器只能首次使用即信任，文案和文档不要声称浏览器能固定证书。协议细节见 `docs/phone-pairing.md`。
+- TLS（`bridge/src/tls.rs`）：密钥一直沿用（公钥 SHA-256 是稳定的指纹 / pin），证书随本机地址、设备名和到期时间用同一把密钥重新签发，握手时取当前证书，无需重启。同一把密钥上有两张证书，按 SNI 选择：按 `<label>.local` 连接时是由每台桌面自己的根证书签发、只写 `<label>.local` / `localhost` 的证书（根证书带 critical Name Constraints：DNS 只允许这两个名字，IP 只允许 0.0.0.0/32 与 ::/128，即不允许任何地址；改名要重签根证书并以 `StartupNotice::IosProfileOutdated` 提示），按 IP 连接时是 0.1.x 的自签名证书；iPhone 经设置向导（`/api/v1/setup/{token}`，一次性令牌，只接受 GET，向导打开时才存在）安装并信任根证书。
 - 认证只看请求头（`bridge/src/auth.rs` 的 route layer），认证前不读请求体；连接数、握手 / 请求头 / 空闲超时在 `listener.rs`；Host / Origin 校验与安全响应头在 `http.rs`。
 - 签名通道是 v2（`signed.rs`，`Signer` 是参考客户端）：请求和响应都加密并签名，覆盖查询串和内容类型，epoch 每次启动都变。
 - 手机网页在 `bridge/src/web/`（无构建步骤，CSP 不允许内联脚本和样式；中英文案都在 `app.js` 的 `STRINGS` 里，两种语言的键必须一致，有测试检查）。改页面时用 `cargo run -p lightning-core --example phone_page -- <空目录>` 起一个回环地址上的临时桌面端来试。

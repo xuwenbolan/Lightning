@@ -132,6 +132,8 @@ fn the_quick_windows_cannot_change_settings_pair_or_open_files() {
         "receive_ticket",
         "describe_link",
         "revoke_share",
+        "delete_share_record",
+        "clear_ended_shares",
         "test_openlist",
         "apply_pending_update",
         "check_for_updates",
@@ -161,6 +163,9 @@ fn the_quick_windows_cannot_change_settings_pair_or_open_files() {
     // Only the windows with the Open dialog check where it may start.
     assert!(send.contains("is_folder") && !popup.contains("is_folder"));
     assert!(!send.contains("delete_clipboard"));
+    // Clearing the history is for the windows that can delete its entries.
+    assert!(popup.contains("delete_clipboard") && popup.contains("clear_clipboard_history"));
+    assert!(!send.contains("clear_clipboard_history"));
     // The Explorer entry is on by default and managed in Settings only.
     assert!(!send.contains("register_win11_context_menu"));
     assert!(!popup.contains("register_win11_context_menu"));

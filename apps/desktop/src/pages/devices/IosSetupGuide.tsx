@@ -163,7 +163,10 @@ export function IosSetupGuide({
         </Group>
       </Section>
 
-      <Section title={t.iosStep2Title} note={t.iosStep2Note}>
+      <Section
+        title={t.iosStep2Title}
+        note={fmt(t.iosStep2Note, { host: setup.local_host_hint })}
+      >
         <Group className="lt-steps">
           <Row leading={<span className="lt-step-num">1</span>} label={fmt(t.iosStep2Install, { short })} />
           <Row leading={<span className="lt-step-num">2</span>} label={t.iosStep2Verify} />

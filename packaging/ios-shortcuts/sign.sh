@@ -12,8 +12,20 @@ here="$(cd "$(dirname "$0")" && pwd)"
 command -v shortcuts >/dev/null || { echo "needs macOS with the shortcuts tool" >&2; exit 1; }
 python3 "$here/build_shortcuts.py" --out "$here/unsigned"
 mkdir -p "$here/signed"
+failed=0
 for name in send-clipboard pull-clipboard send-files; do
-  shortcuts sign --mode anyone --input "$here/unsigned/$name.shortcut" --output "$here/signed/$name.shortcut"
-  head -c 4 "$here/signed/$name.shortcut" | grep -q AEA1 || { echo "$name: not a signed Shortcut" >&2; exit 1; }
-  echo "signed $name"
+  out="$here/signed/$name.shortcut"
+  # Sign into a temporary file: a crash or an empty result must not replace what is there.
+  tmp="$(mktemp "$here/signed/.$name.XXXXXX")"
+  if shortcuts sign --mode anyone --input "$here/unsigned/$name.shortcut" --output "$tmp" \
+      && [ -s "$tmp" ] && [ "$(head -c 4 "$tmp")" = "AEA1" ]; then
+    mv "$tmp" "$out"
+    echo "signed $name"
+  else
+    rm -f "$tmp"
+    echo "$name: signing failed or produced no signed Shortcut; kept unsigned/$name.shortcut," \
+      "left signed/$name.shortcut as it was" >&2
+    failed=1
+  fi
 done
+exit "$failed"

@@ -1,7 +1,7 @@
 use super::{json_row, StateDb};
 use crate::StorageError;
 use chrono::{DateTime, Utc};
-use lightning_proto::{ShareRecord, ShareStatus};
+use lightning_proto::{RemoteCleanupState, ShareRecord, ShareStatus};
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use uuid::Uuid;
 
@@ -77,6 +77,49 @@ fn read_grants(conn: &Connection, id: Uuid) -> Result<Vec<ShareGrant>, StorageEr
         grants.extend(decode_grant(row?));
     }
     Ok(grants)
+}
+
+/// What [`StateDb::remove_ended_share`] did, or why it did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareRemoval {
+    Removed,
+    /// There is no such link (any more), its row cannot be read, or it is a direct send.
+    NotFound,
+    /// The share has not ended: it has to be stopped first.
+    Active,
+    /// The share gave out its last download and a node that was counted may still fetch it.
+    InUse,
+    /// The share's OpenList copy is still being deleted, and the row is what that works from.
+    CleanupPending,
+}
+
+/// Whether `share` (with `grants`, its rows in `share_grants`) may be forgotten at `now`.
+fn removal_of(share: &ShareRecord, grants: &[ShareGrant], now: DateTime<Utc>) -> ShareRemoval {
+    if !share.origin.is_link() {
+        return ShareRemoval::NotFound;
+    }
+    if share.status == ShareStatus::Active {
+        return ShareRemoval::Active;
+    }
+    let cleanup_pending = share
+        .openlist
+        .as_ref()
+        .and_then(|o| o.cleanup.as_ref())
+        .is_some_and(|c| c.state == RemoteCleanupState::Pending);
+    if cleanup_pending {
+        return ShareRemoval::CleanupPending;
+    }
+    if grants.iter().any(|grant| grant.is_live(now)) {
+        return ShareRemoval::InUse;
+    }
+    ShareRemoval::Removed
+}
+
+/// Delete a share's row and its grants. Part of a caller's transaction.
+pub(super) fn delete_share_rows(conn: &Connection, id: &str) -> Result<(), StorageError> {
+    conn.execute("DELETE FROM share_grants WHERE share_id = ?1", params![id])?;
+    conn.execute("DELETE FROM shares WHERE id = ?1", params![id])?;
+    Ok(())
 }
 
 fn write_share(conn: &Connection, share: &ShareRecord) -> Result<(), StorageError> {
@@ -223,6 +266,60 @@ impl StateDb {
         )?;
         tx.commit()?;
         Ok(Some(share))
+    }
+
+    /// Forget an ended link: its row and whatever grants are left on it, in one transaction.
+    /// Refused, with nothing changed, while the share still serves anyone (see
+    /// [`ShareRemoval`]). A direct send is not a link and is never removed here: it counts as
+    /// not found.
+    ///
+    /// Only the record goes. The caller has ended the share before (`end_share`: grants,
+    /// leases and content released); this never touches the share's content or its OpenList
+    /// copy.
+    pub fn remove_ended_share(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<ShareRemoval, StorageError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(share) = read_share(self, &tx, id)? else {
+            return Ok(ShareRemoval::NotFound);
+        };
+        let verdict = removal_of(&share, &read_grants(&tx, id)?, now);
+        if verdict == ShareRemoval::Removed {
+            delete_share_rows(&tx, &id.to_string())?;
+            tx.commit()?;
+        }
+        Ok(verdict)
+    }
+
+    /// [`remove_ended_share`](Self::remove_ended_share) for every link that may go now and
+    /// for which `in_use` (what only the caller knows: a connection still fetching it) is
+    /// false. Shares that are refused stay as they are. Returns the ids of the removed ones.
+    pub fn remove_ended_shares(
+        &self,
+        now: DateTime<Utc>,
+        in_use: impl Fn(Uuid) -> bool,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let shares: Vec<ShareRecord> = {
+            let mut stmt = tx.prepare("SELECT id, payload_json FROM shares")?;
+            let rows = stmt.query_map([], json_row)?;
+            self.decode_rows(TABLE, rows)?
+        };
+        let mut removed = Vec::new();
+        for share in shares {
+            if removal_of(&share, &read_grants(&tx, share.id)?, now) == ShareRemoval::Removed
+                && !in_use(share.id)
+            {
+                delete_share_rows(&tx, &share.id.to_string())?;
+                removed.push(share.id);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn get_share_grant(
@@ -546,5 +643,94 @@ mod tests {
         assert!(db.list_active_shares().unwrap().is_empty());
         assert_eq!(ids(ShareStatus::Completed), vec![later.id]);
         assert_eq!(ids(ShareStatus::Expired), vec![active.id]);
+    }
+
+    /// Write a grant for `node` on `id` with the given lease end.
+    fn put_grant(db: &StateDb, id: Uuid, node: &str, until: DateTime<Utc>) {
+        db.update_share_and_grant(id, node, |_, slot| *slot = Some(grant(id, node, until)))
+            .unwrap()
+            .unwrap();
+    }
+
+    fn cleanup(state: RemoteCleanupState) -> Option<lightning_proto::OpenListShareState> {
+        Some(lightning_proto::OpenListShareState {
+            origin: None,
+            public_link: true,
+            cleanup: Some(lightning_proto::RemoteCleanup {
+                state,
+                attempts: 1,
+                last_error: None,
+                next_attempt_at: None,
+            }),
+        })
+    }
+
+    #[test]
+    fn an_ended_link_is_forgotten_with_its_grants_and_nothing_else_is() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now();
+        let with = |status, change: &dyn Fn(&mut ShareRecord)| {
+            let mut record = share(SharePolicy::default());
+            record.status = status;
+            change(&mut record);
+            db.upsert_share(&record).unwrap();
+            record
+        };
+        let active = with(ShareStatus::Active, &|_| {});
+        let revoked = with(ShareStatus::Revoked, &|_| {});
+        let expired = with(ShareStatus::Expired, &|_| {});
+        // Used up, and the node that was counted may still fetch it.
+        let in_use = with(ShareStatus::Completed, &|_| {});
+        put_grant(&db, in_use.id, "node-a", now + TimeDelta::minutes(5));
+        // Used up, and that node's time is over: only the lapsed grant is left.
+        let spent = with(ShareStatus::Completed, &|_| {});
+        put_grant(&db, spent.id, "node-b", now - TimeDelta::minutes(5));
+        let cloud_pending = with(ShareStatus::Revoked, &|s| {
+            s.openlist = cleanup(RemoteCleanupState::Pending)
+        });
+        let cloud_abandoned = with(ShareStatus::Revoked, &|s| {
+            s.openlist = cleanup(RemoteCleanupState::Abandoned)
+        });
+        let direct = with(ShareStatus::Revoked, &|s| {
+            s.origin = lightning_proto::ShareOrigin::DirectSend {
+                peer_kind: lightning_proto::PairKind::Device,
+                peer_id: Uuid::new_v4(),
+            };
+            s.audience_node_id = Some("node-c".into());
+        });
+
+        let remove = |id| db.remove_ended_share(id, now).unwrap();
+        assert_eq!(remove(active.id), ShareRemoval::Active);
+        assert_eq!(remove(in_use.id), ShareRemoval::InUse);
+        assert_eq!(remove(cloud_pending.id), ShareRemoval::CleanupPending);
+        assert_eq!(remove(direct.id), ShareRemoval::NotFound);
+        assert_eq!(remove(Uuid::new_v4()), ShareRemoval::NotFound);
+        for refused in [&active, &in_use, &cloud_pending, &direct] {
+            assert!(db.get_share(refused.id).unwrap().is_some());
+        }
+        assert_eq!(db.list_share_grants(in_use.id).unwrap().len(), 1);
+
+        assert_eq!(remove(spent.id), ShareRemoval::Removed);
+        assert!(db.get_share(spent.id).unwrap().is_none());
+        assert!(db.list_share_grants(spent.id).unwrap().is_empty());
+        assert_eq!(remove(spent.id), ShareRemoval::NotFound);
+
+        // All at once: the rest of what may go goes, the refused ones stay.
+        // What the caller says is still being fetched stays too.
+        let mut removed = db.remove_ended_shares(now, |id| id == expired.id).unwrap();
+        removed.sort();
+        let mut expected = vec![revoked.id, cloud_abandoned.id];
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert_eq!(
+            db.remove_ended_shares(now, |_| false).unwrap(),
+            [expired.id]
+        );
+        let mut left: Vec<Uuid> = db.list_shares().unwrap().iter().map(|s| s.id).collect();
+        left.sort();
+        let mut kept = vec![active.id, in_use.id, cloud_pending.id, direct.id];
+        kept.sort();
+        assert_eq!(left, kept);
+        assert!(db.remove_ended_shares(now, |_| false).unwrap().is_empty());
     }
 }

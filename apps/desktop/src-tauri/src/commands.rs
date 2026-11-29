@@ -485,6 +485,34 @@ pub async fn revoke_share(state: State<'_, DesktopState>, share_id: Uuid) -> Cmd
         .map_err(error::core)
 }
 
+/// Remove an ended link from the share list (only the record; files stay). Refused while
+/// the share is active or still being downloaded (`share_active`), and while its OpenList
+/// copy is still being deleted (`share_cleanup_pending`).
+#[tauri::command]
+pub async fn delete_share_record(
+    state: State<'_, DesktopState>,
+    share_id: Uuid,
+) -> CmdResult<bool> {
+    state
+        .service()
+        .await?
+        .delete_share_record(share_id)
+        .await
+        .map_err(error::core)
+}
+
+/// Remove every ended link that can go from the share list. Answers the ids of the removed
+/// records.
+#[tauri::command]
+pub async fn clear_ended_shares(state: State<'_, DesktopState>) -> CmdResult<Vec<Uuid>> {
+    state
+        .service()
+        .await?
+        .clear_ended_shares()
+        .await
+        .map_err(error::core)
+}
+
 #[tauri::command]
 pub async fn list_shares(state: State<'_, DesktopState>) -> CmdResult<Vec<ShareView>> {
     let shares = state.service().await?.list_shares().map_err(error::core)?;
@@ -586,6 +614,22 @@ pub async fn delete_clipboard(
         .map_err(error::core)?;
     events::clipboard_changed(&app);
     Ok(deleted)
+}
+
+/// Delete every clipboard history entry that is not pinned. The system clipboard is not
+/// touched. Answers the ids of the deleted entries.
+#[tauri::command]
+pub async fn clear_clipboard_history(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> CmdResult<Vec<Uuid>> {
+    let cleared = state
+        .service()
+        .await?
+        .clear_clipboard_history()
+        .map_err(error::core)?;
+    events::clipboard_changed(&app);
+    Ok(cleared)
 }
 
 /// Put text on the system clipboard for the user (a link, a key) without recording it in the

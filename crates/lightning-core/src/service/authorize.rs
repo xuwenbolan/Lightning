@@ -25,7 +25,7 @@ use crate::events::AppEvent;
 use crate::state::CoreState;
 use chrono::{DateTime, TimeDelta, Utc};
 use lightning_proto::{ControlMessage, ShareRecord, ShareStatus};
-use lightning_storage::{ShareGrant, StorageError};
+use lightning_storage::{ShareGrant, ShareRemoval, StorageError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use tokio::sync::Semaphore;
@@ -500,6 +500,48 @@ impl CoreState {
         if share.origin.is_link() {
             let _ = self.events.send(AppEvent::ShareUpdated(share.clone()));
         }
+    }
+
+    /// Forget the record of a link that has ended, with whatever grants are left on it.
+    /// Refused while the share still serves anyone: it is active, a node it counted may
+    /// still fetch it, or a connection is still fetching it. With the gate held, so no
+    /// authorisation is under way meanwhile; an ended share gives out nothing anyway, and
+    /// once the row is gone a node asking for it gets the same answer as for a share that
+    /// never existed. Direct sends are never forgotten here (`NotFound`).
+    ///
+    /// The share went through [`end_share`](Self::end_share) when it ended: grants, leases
+    /// and (in the caller) its content were let go then. The leases are dropped again here
+    /// all the same, which costs nothing.
+    pub(crate) fn forget_ended_share(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<ShareRemoval, StorageError> {
+        let _gate = self.shares.gate();
+        if self.authorizer.is_serving(id) {
+            return Ok(ShareRemoval::InUse);
+        }
+        let removal = self.db.remove_ended_share(id, now)?;
+        if removal == ShareRemoval::Removed {
+            self.authorizer.revoke_scope(id);
+        }
+        Ok(removal)
+    }
+
+    /// [`forget_ended_share`](Self::forget_ended_share) for every ended link that may go.
+    /// Returns the ids of the forgotten ones.
+    pub(crate) fn forget_ended_shares(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let _gate = self.shares.gate();
+        let removed = self
+            .db
+            .remove_ended_shares(now, |id| self.authorizer.is_serving(id))?;
+        for id in &removed {
+            self.authorizer.revoke_scope(*id);
+        }
+        Ok(removed)
     }
 
     /// `node` has received `share_id` in full. Its lease has done what it was for, so it

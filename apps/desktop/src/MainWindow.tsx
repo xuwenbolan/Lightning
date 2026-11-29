@@ -197,13 +197,28 @@ export function MainWindow({
   useEffect(() => {
     let alive = true;
     api.getStartupNotices().then(
-      (list) => alive && setNotices(list),
+      // Keeping a notice an event added meanwhile.
+      (list) =>
+        alive &&
+        setNotices((shown) => [
+          ...list,
+          ...shown.filter((notice) => !list.some((other) => other.kind === notice.kind)),
+        ]),
       () => {},
     );
     return () => {
       alive = false;
     };
   }, []);
+  // The same notice when the LAN root changes while the app runs (the computer was renamed).
+  useTauriEvent(api.onCoreEvent, (ev) => {
+    if (ev.event !== "ios_profile_outdated") return;
+    setNotices((list) =>
+      list.some((notice) => notice.kind === "ios_profile_outdated")
+        ? list
+        : [...list, { kind: "ios_profile_outdated" }],
+    );
+  });
   const dismissNotice = (notice: StartupNotice) =>
     setNotices((list) => list.filter((other) => other !== notice));
 
@@ -305,6 +320,14 @@ export function MainWindow({
             >
               {t.noticeRelayIgnored}
             </NoticeBar>
+          ) : notice.kind === "ios_profile_outdated" ? (
+            <NoticeBar
+              key={notice.kind}
+              dismissLabel={t.close}
+              onDismiss={() => dismissNotice(notice)}
+            >
+              {t.noticeIosProfileOutdated}
+            </NoticeBar>
           ) : (
             <NoticeBar
               key={notice.kind}
@@ -349,6 +372,7 @@ export function MainWindow({
             outgoing={data.outgoing}
             slowRelay={data.slowRelay}
             onShareStopped={data.refreshShares}
+            onSharesRemoved={data.sharesRemoved}
             onTransfersRemoved={data.transfersRemoved}
           />
         )}

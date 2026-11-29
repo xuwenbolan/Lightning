@@ -77,7 +77,7 @@ impl StateDb {
             doomed
         };
         for id in &doomed {
-            tx.execute("DELETE FROM shares WHERE id = ?1", params![id])?;
+            super::shares::delete_share_rows(&tx, id)?;
         }
         tx.commit()?;
         Ok(doomed.len())

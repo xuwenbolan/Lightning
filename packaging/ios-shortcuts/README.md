@@ -8,7 +8,7 @@
 | `pull-clipboard.shortcut` | 拉取剪贴板 | `GET /api/v1/clipboard?format=raw` → 拷贝至剪贴板 |
 | `send-files.shortcut` | 发送文件 | 分享菜单输入（可多选），每个文件一次 `POST /api/v1/files`，表单字段 `file` |
 
-它们由 `build_shortcuts.py` 生成（`WFWorkflowActions` 属性列表），不要手改生成的文件。每个快捷指令第一次运行时先找 iCloud 云盘「快捷指令」文件夹里的 `Lightning.json`；没有就提示扫描向导第 5 步的二维码，校验内容（必须是带 `url` 的 JSON），存成 `Lightning.json`，之后三个快捷指令都不再询问。令牌因此存在 iCloud 云盘里（未开启「高级数据保护」时不是端到端加密），这一点在 docs/ios-shortcuts.md 中向用户说明了。
+它们由 `build_shortcuts.py` 生成（`WFWorkflowActions` 属性列表），不要手改生成的文件。每个快捷指令第一次运行时先找 iCloud 云盘「快捷指令」文件夹里的 `Lightning.json`；没有就提示扫描向导第 5 步的二维码，用「匹配文本」核对内容（`v` 为 1、`url` 为 `^https://[a-z0-9-]+\.local:[0-9]{1,5}$`，否则拒绝），存成 `Lightning.json`（每次读回时再核对一遍），之后三个快捷指令都不再询问。令牌因此存在 iCloud 云盘里（未开启「高级数据保护」时不是端到端加密），这一点在 docs/ios-shortcuts.md 中向用户说明了。
 
 `packaging/scripts/tests/test_ios_shortcuts.py` 检查生成结果（请求地址、Bearer 头、表单字段、分享菜单输入、控制流配对）。它只能检查结构；动作的参数名是按 Shortcuts 的文件格式写的，**必须在真机上导入并运行一遍**确认。
 

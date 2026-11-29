@@ -99,6 +99,12 @@ export function patchTransferChannel(
   return list.map((row) => (row.task_id === taskId ? { ...row, channel, rtt_ms: rttMs } : row));
 }
 
+/** The core removed these ended shares' records. */
+export function withoutShares(list: ShareRecord[], ids: readonly string[]): ShareRecord[] {
+  const removed = new Set(ids);
+  return list.filter((row) => !removed.has(row.id));
+}
+
 /** A share changed or was created; new shares go on top, like `list_shares` (newest first). */
 export function upsertShare(list: ShareRecord[], share: ShareRecord): ShareRecord[] {
   const index = list.findIndex((row) => row.id === share.id);

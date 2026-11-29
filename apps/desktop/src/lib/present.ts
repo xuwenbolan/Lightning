@@ -73,10 +73,6 @@ export const canReceiveNow = (device: TrustedDevice, presence: DevicePresence | 
 /** Whether a share asks for a password. The hash itself is never shown or compared here. */
 export const hasPassword = (share: ShareRecord) => share.policy.has_password === true;
 
-/** Whether a share's expiry time has passed, even if the core has not swept it yet. */
-export const isExpired = (share: ShareRecord, now = Date.now()) =>
-  share.policy.expires_at !== null && Date.parse(share.policy.expires_at) <= now;
-
 /**
  * "Show in Finder" / "Show in File Explorer": the file manager by its own name. `platform` is
  * the bootstrap state's ("macos", "windows", …), not the skin, which Linux shares with Windows.

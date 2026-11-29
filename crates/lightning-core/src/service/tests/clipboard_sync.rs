@@ -585,3 +585,54 @@ async fn a_copied_link_to_an_own_share_is_not_recorded() {
     mac.shutdown().await;
     pc.shutdown().await;
 }
+
+/// Clearing the history deletes what is not pinned and leaves the system clipboard alone; the
+/// text that was the latest copy is recorded again when it is copied again.
+#[tokio::test]
+async fn clearing_the_history_keeps_pinned_entries_and_records_the_same_copy_again() {
+    let lookup = MemoryLookup::new();
+    let dir = tempdir().unwrap();
+    let (svc, _peer, _phone) = desktop_with_peer_and_phone(&lookup, dir.path()).await;
+    let state = &svc.state;
+    let latest = || state.latest_clipboard().and_then(|i| i.text);
+
+    let pinned = svc
+        .record_local_clipboard_text("pinned snippet".into())
+        .unwrap()
+        .unwrap();
+    svc.set_clipboard_pinned(pinned.id, true).unwrap();
+    let older = svc
+        .record_local_clipboard_text("older copy".into())
+        .unwrap()
+        .unwrap();
+    let newest = svc
+        .record_local_clipboard_text("same text".into())
+        .unwrap()
+        .unwrap();
+    state.clipboard.system.set_text("on the clipboard");
+
+    let mut cleared = svc.clear_clipboard_history().unwrap();
+    cleared.sort();
+    let mut expected = vec![older.id, newest.id];
+    expected.sort();
+    assert_eq!(cleared, expected);
+    assert_eq!(history(&svc), ["pinned snippet"]);
+    // The system clipboard is not the history's to clear.
+    assert_eq!(
+        state.clipboard.system.detached_text().as_deref(),
+        Some("on the clipboard")
+    );
+    // The latest copy was cleared: the pinned entry is not handed out in its place.
+    assert_eq!(latest(), None);
+    assert!(svc.clear_clipboard_history().unwrap().is_empty());
+
+    // The same text copied again is a new entry, and the latest copy again.
+    let again = svc
+        .record_local_clipboard_text("same text".into())
+        .unwrap()
+        .expect("a copy of cleared text is recorded again");
+    assert_ne!(again.id, newest.id);
+    assert_eq!(history(&svc), ["pinned snippet", "same text"]);
+    assert_eq!(latest().as_deref(), Some("same text"));
+    svc.shutdown().await;
+}

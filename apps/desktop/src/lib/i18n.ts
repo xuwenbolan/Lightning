@@ -274,7 +274,18 @@ const zhCN = {
   activityDeleteRecord: "删除“{name}”的记录（文件不会被删除）",
   emptySharesTitle: "没有分享",
   activitySharing: "分享中",
-  activityEnded: "已结束",
+  activityEnded: "已结束的分享",
+  activityClearEnded: "清除已结束",
+  activityClearEndedHint: "只清除分享记录，你的文件不会被删除",
+  activityClearEndedHintRemote:
+    "只清除分享记录，你的文件不会被删除。没能从 OpenList 删除的云端副本会留在云端，需要到 OpenList 上手动删除",
+  activityClearedShares: "已清除 {n} 条分享记录，文件仍在原处",
+  shareDeleteRecord: "删除“{name}”的分享记录（文件不会被删除）",
+  shareDeleteRecordRemote:
+    "删除“{name}”的分享记录（文件不会被删除；OpenList 上的副本仍留在云端，需要到 OpenList 上手动删除）",
+  shareRemoteCopyLeft: "OpenList 上的副本没能删除，需要到 OpenList 上手动删除",
+  emptyActiveSharesTitle: "现在没有正在进行的分享",
+  emptySharesEndedBelow: "已结束的分享收在下方。在「传输」页选择文件即可创建新的分享。",
   directionSent: "发出",
   directionReceived: "收到",
   directionSending: "正在发送",
@@ -477,6 +488,12 @@ const zhCN = {
   // 剪贴板
   clipboardDeleted: "已删除",
   clipboardDeletePinned: "删除这条置顶记录？",
+  clipboardClear: "清空历史",
+  clipboardClearShort: "清空",
+  clipboardConfirmClear: "删除所有未置顶的记录？置顶的会保留。",
+  clipboardClearConfirm: "全部删除",
+  clipboardNothingToClear: "没有可清空的记录（置顶的不会被清空）",
+  clipboardCleared: { other: "已删除 {n} 条记录" },
   clipboardPreviewCut: "内容较长，这里只显示开头；复制时会复制全部。",
 
   // 出错时说的话，每个错误码一句（lib/errors.ts）
@@ -496,6 +513,8 @@ const zhCN = {
   errCancelled: "已取消。",
   errInterrupted: "传输被中断：Lightning 在传输过程中退出了。",
   errTransferRunning: "这个传输还在进行，请先停止它再删除记录。",
+  errShareActive: "这个分享还在进行，或者还有人在下载它。停止分享后才能删除记录。",
+  errShareCleanupPending: "这个分享在 OpenList 上的副本还在删除中，删完后才能删除记录，请稍后再试。",
   errDeviceNotFound: "这台设备已不在信任设备列表中。",
   errDeviceNotTrusted: "对方还没有把本机添加为信任设备。请在对方的「设备」页添加本机的代码。",
   errDeviceKindMismatch: "这种设备不支持这个操作。",
@@ -593,7 +612,8 @@ const zhCN = {
   iosStep2Install: "打开「设置」→「通用」→「VPN与设备管理」，轻点「Lightning ({short})」→「安装」。",
   iosStep2Verify: "安装前轻点「更多详细信息」，核对证书的 SHA-256 与第 1 步显示的一致。不一致就不要安装。",
   iosStep2Trust: "打开「设置」→「通用」→「关于本机」→「证书信任设置」，打开「Lightning Local CA」的开关。",
-  iosStep2Note: "这个根证书只对局域网地址和 .local 名字有效，不能用来冒充任何网站。不再使用时，在「VPN与设备管理」里移除描述文件即可。",
+  iosStep2Note: "这个根证书只能为这台电脑的局域网名字（{host}）担保，不能为其他设备、其他 .local 名字、IP 地址或网站担保。电脑改名后要重新安装描述文件。不再使用时，在「VPN与设备管理」里移除描述文件即可。",
+  noticeIosProfileOutdated: "这台电脑的局域网根证书已更换（例如电脑改了名字）。在 iPhone 上安装过 Lightning 描述文件的话，请删除旧的描述文件，在「设备」→「添加设备」→「添加 iOS 快捷指令」里重新安装；电脑改名后快捷指令也要重新扫码连接（删除 iCloud 云盘「快捷指令」文件夹里的 Lightning.json）。",
   iosStep3Title: "3. 检查连接",
   iosStep3Desc: "在 iPhone 主屏幕上轻点新出现的 Lightning 图标。直接打开、没有「非私人连接」的提示，就说明信任已生效；如果有提示，回到第 2 步打开开关。",
   iosWebClipAddress: "图标打开的地址",
@@ -846,7 +866,19 @@ const enUS: Dictionary = {
   activityDeleteRecord: "Remove the record of “{name}” (the file is not deleted)",
   emptySharesTitle: "No Shares",
   activitySharing: "Sharing",
-  activityEnded: "Ended",
+  activityEnded: "Ended Shares",
+  activityClearEnded: "Clear Ended",
+  activityClearEndedHint: "Only the share records are cleared; your files are not deleted",
+  activityClearEndedHintRemote:
+    "Only the share records are cleared; your files are not deleted. Cloud copies that could not be deleted from OpenList stay there and have to be deleted on OpenList",
+  activityClearedShares: "Cleared {n} share records. The files are still where they were.",
+  shareDeleteRecord: "Remove the record of the share “{name}” (the files are not deleted)",
+  shareDeleteRecordRemote:
+    "Remove the record of the share “{name}” (the files are not deleted; its copy on OpenList stays there and has to be deleted on OpenList)",
+  shareRemoteCopyLeft: "The copy on OpenList could not be deleted. Delete it on OpenList.",
+  emptyActiveSharesTitle: "Nothing Is Being Shared",
+  emptySharesEndedBelow:
+    "Ended shares are collected below. Pick some files on the Transfer page to share them again.",
   directionSent: "Sent",
   directionReceived: "Received",
   directionSending: "Sending",
@@ -1045,6 +1077,12 @@ const enUS: Dictionary = {
 
   clipboardDeleted: "Deleted",
   clipboardDeletePinned: "Delete this pinned item?",
+  clipboardClear: "Clear History",
+  clipboardClearShort: "Clear",
+  clipboardConfirmClear: "Delete all items that aren't pinned? Pinned items stay.",
+  clipboardClearConfirm: "Delete All",
+  clipboardNothingToClear: "Nothing to clear (pinned items are kept)",
+  clipboardCleared: { one: "Deleted {n} item", other: "Deleted {n} items" },
   clipboardPreviewCut: "This is a long entry. Only the beginning is shown; Copy takes all of it.",
 
   errInvalidTicket: "This isn't a valid Lightning share link. Check that all of it was copied.",
@@ -1067,6 +1105,10 @@ const enUS: Dictionary = {
   errCancelled: "Cancelled.",
   errInterrupted: "The transfer was interrupted: Lightning quit while it was running.",
   errTransferRunning: "This transfer is still running. Stop it before removing its record.",
+  errShareActive:
+    "This share is still active, or someone is still downloading it. Stop sharing it before removing its record.",
+  errShareCleanupPending:
+    "The share's copy on OpenList is still being deleted. Try again once that is done.",
   errDeviceNotFound: "This device is no longer in your trusted devices.",
   errDeviceNotTrusted:
     "The other device hasn't added this computer yet. Add this computer's code in Devices over there.",
@@ -1166,7 +1208,8 @@ const enUS: Dictionary = {
   iosStep2Install: "Open Settings → General → VPN & Device Management, tap “Lightning ({short})” → Install.",
   iosStep2Verify: "Before installing, tap More Details and check that the certificate's SHA-256 matches step 1. If it doesn't, don't install it.",
   iosStep2Trust: "Open Settings → General → About → Certificate Trust Settings and turn on “Lightning Local CA”.",
-  iosStep2Note: "This root certificate only works for local network addresses and .local names; it can't vouch for any website. To stop using it, remove the profile in VPN & Device Management.",
+  iosStep2Note: "This root certificate can only vouch for this computer's local name ({host}): not for other devices, other .local names, IP addresses or websites. Reinstall the profile after renaming the computer. To stop using it, remove the profile in VPN & Device Management.",
+  noticeIosProfileOutdated: "This computer's local network root certificate changed (for example, the computer was renamed). If you installed the Lightning profile on an iPhone, remove the old profile and install it again from Devices → Add Device → Add iOS Shortcuts. After a rename the Shortcuts also need to scan their code again (delete Lightning.json in the Shortcuts folder of iCloud Drive).",
   iosStep3Title: "3. Check the Connection",
   iosStep3Desc: "Tap the new Lightning icon on the iPhone Home Screen. If it opens without a “Not Private” warning, the trust works; if it warns, go back to step 2 and turn the switch on.",
   iosWebClipAddress: "The icon opens",

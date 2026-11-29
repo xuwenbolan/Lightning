@@ -89,9 +89,23 @@ def text(*parts) -> dict:
     }
 
 
+# Item types of a dictionary field (headers, form), as Shortcuts writes them.
+ITEM_TEXT = 0
+ITEM_FILE = 5
+
+
+def file_value(ref: dict) -> dict:
+    """The value of a file item in a form: the variable wrapped as a token attachment
+    parameter state, which is what Shortcuts itself writes (and what Cherri emits) for a
+    "File" row of a form body. A bare WFTextTokenAttachment there makes `shortcuts sign`
+    crash."""
+    return {"Value": attachment(ref), "WFSerializationType": "WFTokenAttachmentParameterState"}
+
+
 def dictionary(items: list[tuple[str, dict, int]]) -> dict:
-    """A dictionary field (headers, form): (key, text value, item type). Type 0 is text,
-    5 a file."""
+    """A dictionary field (headers, form): (key, value, item type). Keys are text token
+    strings; a text item's value is a text token string (``text(...)``), a file item's is
+    ``file_value(...)``."""
     return {
         "Value": {
             "WFDictionaryFieldValueItems": [
@@ -103,9 +117,77 @@ def dictionary(items: list[tuple[str, dict, int]]) -> dict:
     }
 
 
+# What a setup code must look like: version 1 and the desktop's own `.local` address over
+# HTTPS. Anything else (another host, plain HTTP, an IP address, a path) is refused, so a QR
+# code from someone else cannot send the token anywhere.
+SETUP_PATTERN = r"^1\|https://[a-z0-9-]+\.local:[0-9]{1,5}$"
+
+
+def validate(b: Builder, source: dict, refusal: str) -> None:
+    """Stop with `refusal` unless `source` (text) is a setup code of the expected shape;
+    otherwise set `LightningURL` and `LightningToken` from it."""
+    parsed = b.action("detect.dictionary", WFInput=attachment(source))
+    values = {}
+    for key in ("v", "url", "token"):
+        values[key] = b.action(
+            "getvalueforkey",
+            WFDictionaryKey=key,
+            WFGetDictionaryValueType="Value",
+            WFInput=attachment(output(parsed, "Dictionary")),
+        )
+    # "v|url", matched as a whole.
+    joined = b.action(
+        "gettext",
+        WFTextActionText=text(
+            output(values["v"], "Dictionary Value"),
+            "|",
+            output(values["url"], "Dictionary Value"),
+        ),
+    )
+    matched = b.action(
+        "text.match",
+        WFMatchTextPattern=SETUP_PATTERN,
+        WFMatchTextCaseSensitive=True,
+        text=text(output(joined, "Text")),
+    )
+    group = b.group()
+    b.action(
+        "conditional",
+        GroupingIdentifier=group,
+        WFControlFlowMode=0,
+        # 101: "does not have any value": no match.
+        WFCondition=101,
+        WFInput={"Type": "Variable", "Variable": attachment(output(matched, "Matches"))},
+    )
+    b.action(
+        "alert",
+        WFAlertActionTitle="Lightning",
+        WFAlertActionMessage=refusal,
+        WFAlertActionCancelButtonShown=False,
+    )
+    b.action("exit")
+    b.action("conditional", GroupingIdentifier=group, WFControlFlowMode=2)
+    for key, name in (("url", "LightningURL"), ("token", "LightningToken")):
+        b.action(
+            "setvariable",
+            WFVariableName=name,
+            WFInput=attachment(output(values[key], "Dictionary Value")),
+        )
+
+
+NOT_A_SETUP_QR = "这不是 Lightning 的设置二维码。\nThis is not a Lightning setup QR code."
+BAD_SAVED_CONFIG = (
+    "保存的 Lightning 连接信息无效。请删除 iCloud 云盘「快捷指令」文件夹里的 Lightning.json，"
+    "再运行一次并扫描电脑上的二维码。\n"
+    "The saved Lightning connection is not valid. Delete Lightning.json in the Shortcuts "
+    "folder of iCloud Drive, then run this again and scan the code on the computer."
+)
+
+
 def load_config(b: Builder) -> None:
     """Sets the variables `LightningURL` and `LightningToken`, asking for the setup QR the
-    first time."""
+    first time. Both what was scanned (before it is saved) and what is read back are
+    checked against SETUP_PATTERN."""
     found = b.action(
         "documentpicker.open",
         WFGetFilePath=CONFIG_FILE,
@@ -135,30 +217,7 @@ def load_config(b: Builder) -> None:
         WFAlertActionCancelButtonShown=True,
     )
     scanned = b.action("scanbarcode")
-    checked = b.action("detect.dictionary", WFInput=attachment(output(scanned, "QR/Barcode")))
-    url = b.action(
-        "getvalueforkey",
-        WFDictionaryKey="url",
-        WFGetDictionaryValueType="Value",
-        WFInput=attachment(output(checked, "Dictionary")),
-    )
-    valid = b.group()
-    b.action(
-        "conditional",
-        GroupingIdentifier=valid,
-        WFControlFlowMode=0,
-        # 101: "does not have any value": not the Lightning QR.
-        WFCondition=101,
-        WFInput={"Type": "Variable", "Variable": attachment(output(url, "Dictionary Value"))},
-    )
-    b.action(
-        "alert",
-        WFAlertActionTitle="Lightning",
-        WFAlertActionMessage="这不是 Lightning 的设置二维码。\nThis is not a Lightning setup QR code.",
-        WFAlertActionCancelButtonShown=False,
-    )
-    b.action("exit")
-    b.action("conditional", GroupingIdentifier=valid, WFControlFlowMode=2)
+    validate(b, output(scanned, "QR/Barcode"), NOT_A_SETUP_QR)
     named = b.action(
         "setitemname",
         WFName=CONFIG_FILE,
@@ -173,20 +232,12 @@ def load_config(b: Builder) -> None:
     )
     b.action("setvariable", WFVariableName="LightningConfig", WFInput=attachment(output(scanned, "QR/Barcode")))
     b.action("conditional", GroupingIdentifier=group, WFControlFlowMode=2)
-
-    config = b.action("detect.dictionary", WFInput=attachment(variable("LightningConfig")))
-    for key, name in (("url", "LightningURL"), ("token", "LightningToken")):
-        value = b.action(
-            "getvalueforkey",
-            WFDictionaryKey=key,
-            WFGetDictionaryValueType="Value",
-            WFInput=attachment(output(config, "Dictionary")),
-        )
-        b.action("setvariable", WFVariableName=name, WFInput=attachment(output(value, "Dictionary Value")))
+    # Read back (or just scanned): checked again, so an edited or foreign file is refused.
+    validate(b, variable("LightningConfig"), BAD_SAVED_CONFIG)
 
 
 def authorization() -> tuple[str, dict, int]:
-    return ("Authorization", text("Bearer ", variable("LightningToken")), 0)
+    return ("Authorization", text("Bearer ", variable("LightningToken")), ITEM_TEXT)
 
 
 def notify(b: Builder, body: str) -> None:
@@ -203,7 +254,7 @@ def send_clipboard() -> Builder:
         WFHTTPMethod="POST",
         ShowHeaders=True,
         WFHTTPHeaders=dictionary(
-            [authorization(), ("Content-Type", text("text/plain; charset=utf-8"), 0)]
+            [authorization(), ("Content-Type", text("text/plain; charset=utf-8"), ITEM_TEXT)]
         ),
         WFHTTPBodyType="File",
         WFRequestVariable=attachment(output(clip, "Clipboard")),
@@ -244,7 +295,7 @@ def send_files() -> Builder:
         ShowHeaders=True,
         WFHTTPHeaders=dictionary([authorization()]),
         WFHTTPBodyType="Form",
-        WFFormValues=dictionary([("file", attachment(variable("Repeat Item")), 5)]),
+        WFFormValues=dictionary([("file", file_value(variable("Repeat Item")), ITEM_FILE)]),
     )
     b.action("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
     notify(b, "已发送到电脑 · Sent to the computer")

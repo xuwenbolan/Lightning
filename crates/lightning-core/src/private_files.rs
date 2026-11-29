@@ -74,8 +74,8 @@ const PRIVATE_FILES: &[&str] = &[
     "lightning.db-shm",
     "node.key",
 ];
-/// Folders whose contents are all private. `tls` holds the bridge key and certificate and the
-/// bridge's root CA (`bridge_ca_key.der`, `bridge_ca_cert.der`, `bridge_ca.json`).
+/// Folders whose contents are all private. `tls` holds the bridge key, its two certificates
+/// and the bridge's root CA (`bridge_ca_key.der`, `bridge_ca_cert.der`, `bridge_ca.json`).
 const PRIVATE_DIRS: &[&str] = &["tls", "logs", "tmp", "outbox", "blobs"];
 
 /// Written into a data directory once it has been taken as Lightning's. From then on it is
@@ -349,6 +349,8 @@ mod tests {
             "tls/bridge_ca_key.der",
             "tls/bridge_ca_cert.der",
             "tls/bridge_ca.json",
+            "tls/bridge_local_cert.der",
+            "tls/bridge_local_cert.json",
             "logs/lightning.log.2026-11-29",
             "tmp/x.zip",
         ];

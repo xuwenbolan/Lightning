@@ -24,11 +24,12 @@ permissions = [
 
 [[set]]
 identifier = "app-clipboard"
-description = "Working with the clipboard history: copy an entry, pin it, delete it."
+description = "Working with the clipboard history: copy an entry, pin it, delete it, clear what is not pinned."
 permissions = [
   "allow-push-local-clipboard",
   "allow-set-clipboard-pinned",
   "allow-delete-clipboard",
+  "allow-clear-clipboard-history",
 ]
 
 [[set]]
@@ -63,6 +64,8 @@ permissions = [
   "allow-receive-ticket",
   "allow-describe-link",
   "allow-revoke-share",
+  "allow-delete-share-record",
+  "allow-clear-ended-shares",
   "allow-cancel-transfer",
   "allow-delete-transfer",
   "allow-clear-finished-transfers",

@@ -1,5 +1,6 @@
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use tracing::{debug, warn};
 
 pub const SERVICE_TYPE: &str = "_lightning._tcp.local.";
@@ -13,11 +14,14 @@ pub const SERVICE_TYPE: &str = "_lightning._tcp.local.";
 /// reduction can equal) and from a second install with the same device name: two
 /// responders for one name make mDNS rename one of them, or answer for the wrong machine.
 pub fn host_label(device_name: &str, desktop_id: &str) -> String {
-    let mut label: String = device_name
+    let reduced: String = device_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect::<String>()
         .to_lowercase();
+    // A DNS label may not start or end with a hyphen ("张三-MacBook" reduces to
+    // "-macbook"); certificates refuse such a name.
+    let mut label = reduced.trim_matches('-').to_owned();
     if label.is_empty() {
         label = "lightning".to_owned();
     }
@@ -29,7 +33,7 @@ pub fn host_label(device_name: &str, desktop_id: &str) -> String {
         .to_lowercase();
     if suffix.is_empty() {
         label.truncate(63);
-        return label;
+        return label.trim_end_matches('-').to_owned();
     }
     // A DNS label holds at most 63 bytes (all ASCII here).
     label.truncate(63 - 1 - suffix.len());
@@ -55,9 +59,27 @@ pub fn txt_properties(desktop_id: &str, tls_pin: Option<&str>) -> HashMap<String
     props
 }
 
+/// The bridge's advertiser, shared by its handle and its listener: whichever of them sees the
+/// device name change moves the announcement ([`MdnsAdvertiser::follow`]).
+pub(crate) type SharedMdns = Arc<Mutex<MdnsAdvertiser>>;
+
+/// Announce under the label of `device_name` from now on, if mDNS is on.
+pub(crate) fn follow(mdns: Option<&SharedMdns>, device_name: &str) {
+    if let Some(mdns) = mdns {
+        mdns.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .follow(device_name);
+    }
+}
+
 pub struct MdnsAdvertiser {
     daemon: Option<ServiceDaemon>,
     fullname: Option<String>,
+    /// The host label announced now ([`host_label`]), or the one that failed to register.
+    label: String,
+    port: u16,
+    desktop_id: String,
+    tls_pin: Option<String>,
 }
 
 impl MdnsAdvertiser {
@@ -69,44 +91,69 @@ impl MdnsAdvertiser {
     /// a paired native client needs to recognise this desktop at a new address (see
     /// [`txt_properties`]). Not the device name as the user wrote it, and not the app version.
     pub fn start(device_name: &str, port: u16, desktop_id: &str, tls_pin: Option<&str>) -> Self {
-        let Ok(daemon) = ServiceDaemon::new() else {
-            warn!("failed to initialize mDNS daemon; LAN broadcast disabled");
-            return Self {
-                daemon: None,
-                fullname: None,
-            };
+        let mut advertiser = Self {
+            daemon: None,
+            fullname: None,
+            label: host_label(device_name, desktop_id),
+            port,
+            desktop_id: desktop_id.to_owned(),
+            tls_pin: tls_pin.map(str::to_owned),
         };
+        match ServiceDaemon::new() {
+            Ok(daemon) => {
+                advertiser.daemon = Some(daemon);
+                advertiser.register();
+            }
+            Err(_) => warn!("failed to initialize mDNS daemon; LAN broadcast disabled"),
+        }
+        advertiser
+    }
 
-        let label = host_label(device_name, desktop_id);
-        let host_name = format!("{label}.local.");
-        let props = txt_properties(desktop_id, tls_pin);
+    /// The host label announced now.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
 
-        match ServiceInfo::new(SERVICE_TYPE, &label, &host_name, (), port, props)
+    /// Announce the bridge under the label of `device_name` if that is not the one announced
+    /// now (the device was renamed while the bridge runs): the old name is withdrawn, so
+    /// `<old label>.local` stops answering, and the new one answers. Returns whether the label
+    /// changed. Announces nothing after the advertiser was stopped.
+    pub fn follow(&mut self, device_name: &str) -> bool {
+        let label = host_label(device_name, &self.desktop_id);
+        if label == self.label {
+            return false;
+        }
+        if let (Some(daemon), Some(fullname)) = (&self.daemon, self.fullname.take()) {
+            let _ = daemon.unregister(&fullname);
+        }
+        self.label = label;
+        self.register();
+        true
+    }
+
+    fn register(&mut self) {
+        let Some(daemon) = &self.daemon else {
+            return;
+        };
+        let host_name = format!("{}.local.", self.label);
+        let props = txt_properties(&self.desktop_id, self.tls_pin.as_deref());
+        match ServiceInfo::new(SERVICE_TYPE, &self.label, &host_name, (), self.port, props)
             .map(|s| s.enable_addr_auto())
         {
             Ok(info_svc) => {
                 let fullname = info_svc.get_fullname().to_string();
                 if let Err(err) = daemon.register(info_svc) {
                     warn!(%err, "failed to register mDNS service");
-                    return Self {
-                        daemon: Some(daemon),
-                        fullname: None,
-                    };
+                    return;
                 }
                 // No name in the log: it is derived from the device name.
-                debug!(port, "advertised Lightning LAN bridge over mDNS");
-                Self {
-                    daemon: Some(daemon),
-                    fullname: Some(fullname),
-                }
+                debug!(
+                    port = self.port,
+                    "advertised Lightning LAN bridge over mDNS"
+                );
+                self.fullname = Some(fullname);
             }
-            Err(err) => {
-                warn!(%err, "failed to construct mDNS ServiceInfo");
-                Self {
-                    daemon: Some(daemon),
-                    fullname: None,
-                }
-            }
+            Err(err) => warn!(%err, "failed to construct mDNS ServiceInfo"),
         }
     }
 
@@ -114,7 +161,8 @@ impl MdnsAdvertiser {
         self.withdraw();
     }
 
-    fn withdraw(&mut self) {
+    /// Stop announcing for good: unregister and shut the daemon down.
+    pub(crate) fn withdraw(&mut self) {
         if let Some(daemon) = self.daemon.take() {
             if let Some(fullname) = self.fullname.take() {
                 let _ = daemon.unregister(&fullname);
@@ -144,6 +192,21 @@ mod tests {
         assert_eq!(host_label("Cico's MacBook Pro", id), "cicosmacbookpro-3fa2");
         assert_eq!(host_label("书房电脑", id), "lightning-3fa2");
         assert_eq!(host_label("", id), "lightning-3fa2");
+        // No hyphen at either end, whatever the name reduces to.
+        assert_eq!(host_label("张三-MacBook", id), "macbook-3fa2");
+        assert_eq!(host_label("MacBook-张三", id), "macbook-3fa2");
+        assert_eq!(host_label("---", id), "lightning-3fa2");
+        assert_eq!(host_label("-x-", ""), "x");
+        let long = format!("-{}", "a".repeat(80));
+        let label = host_label(&long, id);
+        assert!(label.len() <= 63 && !label.starts_with('-'), "{label}");
+        for name in ["张三-MacBook", "-a-", &long, "a--b"] {
+            let dns = format!("{}.local", host_label(name, id));
+            assert!(
+                rustls::pki_types::ServerName::try_from(dns.clone()).is_ok(),
+                "{dns}"
+            );
+        }
         // Not the name the system announces for the machine, and not another install's.
         assert_ne!(host_label("Win11-Workstation", id), "win11-workstation");
         assert_ne!(
@@ -165,5 +228,21 @@ mod tests {
         assert_eq!(props["fp"], "pin");
         // Plain HTTP has no certificate to pin.
         assert!(!txt_properties("q1w2e3r4t5y6u7i8", None).contains_key("fp"));
+    }
+
+    #[test]
+    fn a_rename_moves_the_announcement_to_the_new_label() {
+        let id = "3FA2b9c8d7e6f501";
+        let mut advertiser = MdnsAdvertiser::start("Desk", 47999, id, Some("pin"));
+        assert_eq!(advertiser.label(), "desk-3fa2");
+        // Names that reduce to the same label change nothing.
+        assert!(!advertiser.follow("DESK"));
+        assert!(advertiser.follow("Study"));
+        assert_eq!(advertiser.label(), "study-3fa2");
+        assert!(!advertiser.follow("Study"));
+        advertiser.withdraw();
+        // Stopped: nothing is announced any more, whatever the name.
+        assert!(advertiser.follow("Den"));
+        assert!(advertiser.fullname.is_none() && advertiser.daemon.is_none());
     }
 }

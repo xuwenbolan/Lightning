@@ -14,6 +14,7 @@ import {
   upsertShare,
   upsertTransfer,
   withoutEndedTransfers,
+  withoutShares,
 } from "@/lib/sync";
 import {
   api,
@@ -74,6 +75,8 @@ export interface CoreData {
   // result to its own copy (and refetches the one list when it cannot know the result).
   shareChanged: (share: ShareRecord) => void;
   refreshShares: () => Promise<void>;
+  /** The core removed these ended shares' records. */
+  sharesRemoved: (ids: string[]) => void;
   clipboardPinned: (id: string, pinned: boolean) => void;
   clipboardRemoved: (id: string) => void;
   refreshClipboard: () => Promise<void>;
@@ -281,6 +284,10 @@ export function useCoreData(): CoreData {
       [feeds],
     ),
     refreshShares: useCallback(() => refresh("shares"), [refresh]),
+    sharesRemoved: useCallback(
+      (ids) => feeds.shares.apply((list) => withoutShares(list, ids)),
+      [feeds],
+    ),
     clipboardPinned: useCallback(
       (id, pinned) => feeds.clipboard.apply((list) => setClipboardPinned(list, id, pinned)),
       [feeds],

@@ -12,6 +12,16 @@ fn token_of(url: &str) -> String {
     url.rsplit('/').next().unwrap().to_owned()
 }
 
+/// Whether the bridge says an iPhone profile with an earlier root went out.
+async fn profile_outdated(svc: &LightningService) -> bool {
+    svc.bridge
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .ios_profile_outdated()
+}
+
 #[tokio::test]
 async fn the_profile_is_served_once_through_tls_its_root_vouches_for() {
     let lookup = MemoryLookup::new();
@@ -42,8 +52,14 @@ async fn the_profile_is_served_once_through_tls_its_root_vouches_for() {
         .starts_with(&setup.ca_fingerprint_short));
     assert_eq!(setup.ca_fingerprint_short.len(), 11);
     assert!(setup.web_clip_url.starts_with("https://") && setup.web_clip_url.contains(".local:"));
-    let last = setup.profile_links.last().unwrap();
-    assert!(last.address.ends_with(&format!(".local:{port}")));
+    // Only the `.local` name, which the root vouches for.
+    let [last] = setup.profile_links.as_slice() else {
+        panic!("one profile link");
+    };
+    assert_eq!(
+        last.address,
+        format!("https://{}:{port}", setup.local_host_hint)
+    );
     // One token for every address.
     let token = token_of(&last.url);
     assert!(setup
@@ -51,13 +67,15 @@ async fn the_profile_is_served_once_through_tls_its_root_vouches_for() {
         .iter()
         .all(|link| token_of(&link.url) == token && link.qr_svg.starts_with("<?xml")));
 
-    // As the phone would fetch it, with the root trusted: the names in the certificate and
-    // the root's constraints hold for the address it used.
+    // As the phone would fetch it by the `.local` name, with the root trusted: the name in
+    // the certificate and the root's constraints hold.
+    let bridge_addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
     let client = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_der(&ca_der).unwrap())
+        .resolve(&setup.local_host_hint, bridge_addr)
         .build()
         .unwrap();
-    let url = format!("https://127.0.0.1:{port}/api/v1/setup/{token}");
+    let url = last.url.clone();
     let response = client.get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(
@@ -71,6 +89,64 @@ async fn the_profile_is_served_once_through_tls_its_root_vouches_for() {
 
     // Once.
     assert_eq!(client.get(&url).send().await.unwrap().status(), 404);
+    assert!(!profile_outdated(&svc).await);
+
+    // A guide opened now carries the current root. Renamed while it is open: the bridge
+    // moves to the new name at once, which re-issues the root, and the bridge remembers that
+    // a profile with the old one went out, so the frontend hears it now.
+    let stale = svc.start_ios_setup().await.unwrap();
+    let mut events = svc.subscribe();
+    let mut config = svc.config();
+    config.device_name = "Den".into();
+    svc.update_config(config).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let AppEvent::IosProfileOutdated = events.recv().await.unwrap() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the rename is announced");
+    assert!(profile_outdated(&svc).await);
+    assert_ne!(
+        svc.bridge
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .ca_fingerprint()
+            .unwrap(),
+        setup.ca_fingerprint
+    );
+    // The profile that guide built has the old root: handing it out does not count.
+    let any_certificate = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve(&stale.local_host_hint, bridge_addr)
+        .build()
+        .unwrap();
+    let response = any_certificate
+        .get(&stale.profile_links[0].url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(profile_outdated(&svc).await);
+    // One with the new root does.
+    let fresh = svc.start_ios_setup().await.unwrap();
+    assert_ne!(fresh.local_host_hint, stale.local_host_hint);
+    let response = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .resolve(&fresh.local_host_hint, bridge_addr)
+        .build()
+        .unwrap()
+        .get(&fresh.profile_links[0].url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!profile_outdated(&svc).await);
+    let setup = fresh;
 
     // Closed: no phone is paired, so the bridge stops.
     assert!(svc.cancel_ios_setup(setup.setup_id).await);

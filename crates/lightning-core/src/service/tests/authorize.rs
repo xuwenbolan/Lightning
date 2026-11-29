@@ -682,3 +682,118 @@ async fn an_expiry_racing_authorisations_leaves_no_lease() {
     }
     sender.shutdown().await;
 }
+
+/// An ended link's record can be removed, an active one's cannot, and once it is gone the
+/// share is, to anyone asking, a share that never existed.
+#[tokio::test]
+async fn an_ended_share_record_is_removed_and_then_unknown() {
+    let lookup = MemoryLookup::new();
+    let dir = tempdir().unwrap();
+    let sender = start_desktop(&lookup, dir.path(), "Sender").await;
+    let [alice]: [String; 1] = nodes(1).try_into().unwrap();
+    let pinned = || async { sender.p2p().pinned_share_ids().await.unwrap() };
+    let listed = || -> Vec<Uuid> { sender.list_shares().unwrap().iter().map(|s| s.id).collect() };
+    let answer = |reply: ControlMessage| serde_json::to_value(reply).unwrap();
+
+    // Active: refused, kept, still serving.
+    let active = share_file(&sender, dir.path(), 1, SharePolicy::default()).await;
+    let err = sender.delete_share_record(active.id).await.unwrap_err();
+    assert_eq!(ErrorCode::of(&err), ErrorCode::ShareActive);
+    assert!(listed().contains(&active.id));
+    assert!(pinned().await.contains(&active.id));
+
+    // A one-time link whose download was counted: still being fetched, so refused too.
+    let one_time_link = share_file(&sender, dir.path(), 1, one_time()).await;
+    assert!(is_allowed(
+        &sender
+            .state
+            .authorize_share(&alice, one_time_link.id, None)
+            .await
+    ));
+    let err = sender
+        .delete_share_record(one_time_link.id)
+        .await
+        .unwrap_err();
+    assert_eq!(ErrorCode::of(&err), ErrorCode::ShareActive);
+    assert!(sender
+        .state
+        .authorizer
+        .lease_deadline(one_time_link.id, &alice)
+        .is_some());
+
+    // Stopped: its record goes, with its grant; nothing serves it, nobody can ask for it.
+    assert!(sender.revoke_share(one_time_link.id).await.unwrap());
+    assert!(sender.delete_share_record(one_time_link.id).await.unwrap());
+    assert!(!listed().contains(&one_time_link.id));
+    assert!(sender
+        .state
+        .db
+        .get_share(one_time_link.id)
+        .unwrap()
+        .is_none());
+    assert!(sender
+        .state
+        .db
+        .list_share_grants(one_time_link.id)
+        .unwrap()
+        .is_empty());
+    assert!(!pinned().await.contains(&one_time_link.id));
+    let unknown = Uuid::new_v4();
+    let forgotten = sender
+        .state
+        .authorize_share(&alice, one_time_link.id, None)
+        .await;
+    assert_eq!(refusal_code(&forgotten), Some("share_not_found"));
+    assert_eq!(
+        answer(forgotten),
+        answer(sender.state.authorize_share(&alice, unknown, None).await)
+    );
+    assert_eq!(
+        answer(sender.state.describe_share(&alice, one_time_link.id)),
+        answer(sender.state.describe_share(&alice, unknown))
+    );
+    // Gone already: nothing to remove.
+    assert!(!sender.delete_share_record(one_time_link.id).await.unwrap());
+    assert!(!sender.delete_share_record(unknown).await.unwrap());
+
+    // Past its expiry but not swept yet: ended as the sweep would end it, then removed.
+    let lapsed = share_file(&sender, dir.path(), 1, SharePolicy::default()).await;
+    sender
+        .state
+        .db
+        .update_share(lapsed.id, |s| {
+            s.policy.expires_at = Some(chrono::Utc::now() - chrono::TimeDelta::minutes(1))
+        })
+        .unwrap();
+    assert!(sender.delete_share_record(lapsed.id).await.unwrap());
+    assert!(!pinned().await.contains(&lapsed.id));
+
+    // A direct send is not a link: never removed here, whatever its state.
+    let mut direct = share_file(&sender, dir.path(), 1, SharePolicy::default()).await;
+    sender.revoke_share(direct.id).await.unwrap();
+    direct = sender
+        .state
+        .db
+        .update_share(direct.id, |s| {
+            s.origin = lightning_proto::ShareOrigin::DirectSend {
+                peer_kind: lightning_proto::PairKind::Device,
+                peer_id: Uuid::new_v4(),
+            };
+            s.audience_node_id = Some(alice.clone());
+        })
+        .unwrap()
+        .unwrap();
+    assert!(!sender.delete_share_record(direct.id).await.unwrap());
+
+    // Clearing: every ended link goes, the active one and the direct send stay.
+    let stopped = share_file(&sender, dir.path(), 1, SharePolicy::default()).await;
+    sender.revoke_share(stopped.id).await.unwrap();
+    assert_eq!(sender.clear_ended_shares().await.unwrap(), [stopped.id]);
+    assert_eq!(listed(), [active.id]);
+    assert!(sender.state.db.get_share(direct.id).unwrap().is_some());
+    assert!(sender.clear_ended_shares().await.unwrap().is_empty());
+    assert!(is_allowed(
+        &sender.state.authorize_share(&alice, active.id, None).await
+    ));
+    sender.shutdown().await;
+}

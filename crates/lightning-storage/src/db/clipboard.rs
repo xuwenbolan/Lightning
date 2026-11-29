@@ -168,14 +168,64 @@ impl StateDb {
         Ok(true)
     }
 
-    pub fn delete_clipboard(&self, id: Uuid) -> Result<bool, StorageError> {
-        let conn = self.conn();
-        let n = conn.execute(
+    pub fn delete_clipboard(&self, id: Uuid) -> Result<ClipboardRemoval, StorageError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let latest = latest_id(&tx)?;
+        let n = tx.execute(
             "DELETE FROM clipboard_history WHERE id = ?1",
             params![id.to_string()],
         )?;
-        Ok(n > 0)
+        tx.commit()?;
+        let id_text = id.to_string();
+        Ok(ClipboardRemoval {
+            removed: if n > 0 { vec![id] } else { Vec::new() },
+            latest_removed: n > 0 && latest.as_deref() == Some(id_text.as_str()),
+        })
     }
+
+    /// Delete every entry that is not pinned, in one transaction. Pinned entries stay.
+    /// Returns the ids of the deleted entries, and whether the latest entry was one of them
+    /// (read in the same transaction, so a copy recorded meanwhile cannot be mistaken for it).
+    pub fn clear_clipboard_history(&self) -> Result<ClipboardRemoval, StorageError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let latest = latest_id(&tx)?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM clipboard_history WHERE pinned = 0")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        tx.execute("DELETE FROM clipboard_history WHERE pinned = 0", [])?;
+        tx.commit()?;
+        let latest_removed = latest.is_some_and(|latest| ids.contains(&latest));
+        // An id this version cannot read is gone all the same; it is just not reported.
+        Ok(ClipboardRemoval {
+            removed: ids.iter().filter_map(|id| id.parse().ok()).collect(),
+            latest_removed,
+        })
+    }
+}
+
+/// What a deletion from the clipboard history removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardRemoval {
+    /// The ids of the deleted entries.
+    pub removed: Vec<Uuid>,
+    /// Whether the latest entry (pinned or not, see [`StateDb::latest_clipboard`]) was among
+    /// them, as it was when they were deleted.
+    pub latest_removed: bool,
+}
+
+/// The id of the most recently added entry, as stored.
+fn latest_id(conn: &Connection) -> Result<Option<String>, StorageError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT id FROM clipboard_history ORDER BY {NEWEST_FIRST} LIMIT 1"),
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
 }
 
 /// Drop unpinned entries beyond `max_unpinned` and beyond [`MAX_CLIPBOARD_HISTORY_BYTES`],
@@ -405,6 +455,78 @@ mod tests {
         assert_eq!(
             texts(&db.list_clipboard(10).unwrap()),
             ["third", "second", "first"]
+        );
+    }
+
+    #[test]
+    fn clearing_the_history_keeps_the_pinned_entries() {
+        let db = StateDb::open_in_memory().unwrap();
+        let old = item("old");
+        let kept = item("kept");
+        let newest = item("newest");
+        for entry in [&old, &kept, &newest] {
+            db.insert_clipboard(entry, 10).unwrap();
+        }
+        assert!(db.set_clipboard_pinned(kept.id, true).unwrap());
+
+        let cleared = db.clear_clipboard_history().unwrap();
+        assert!(cleared.latest_removed);
+        let mut cleared = cleared.removed;
+        cleared.sort();
+        let mut expected = vec![old.id, newest.id];
+        expected.sort();
+        assert_eq!(cleared, expected);
+        let left: Vec<Uuid> = db
+            .list_clipboard(10)
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(left, [kept.id]);
+        // The pinned entry is the latest one now.
+        assert_eq!(
+            db.latest_clipboard_hash().unwrap().as_deref(),
+            Some("hash-kept")
+        );
+        assert_eq!(
+            db.clear_clipboard_history().unwrap(),
+            ClipboardRemoval::default()
+        );
+
+        // Copying what was cleared adds it again, as the newest entry.
+        let again = item("newest");
+        db.insert_clipboard(&again, 10).unwrap();
+        assert_eq!(
+            db.latest_clipboard_hash().unwrap().as_deref(),
+            Some("hash-newest")
+        );
+    }
+
+    #[test]
+    fn a_deletion_says_whether_it_took_the_latest_entry() {
+        let db = StateDb::open_in_memory().unwrap();
+        let pinned_latest = item("pinned");
+        let older = item("older");
+        db.insert_clipboard(&older, 10).unwrap();
+        db.insert_clipboard(&pinned_latest, 10).unwrap();
+        assert!(db.set_clipboard_pinned(pinned_latest.id, true).unwrap());
+
+        // The latest entry is pinned: clearing the rest does not take it.
+        let cleared = db.clear_clipboard_history().unwrap();
+        assert_eq!(cleared.removed, [older.id]);
+        assert!(!cleared.latest_removed);
+
+        let newest = item("newest");
+        db.insert_clipboard(&newest, 10).unwrap();
+        let not_latest = db.delete_clipboard(pinned_latest.id).unwrap();
+        assert_eq!(not_latest.removed, [pinned_latest.id]);
+        assert!(!not_latest.latest_removed);
+        let latest = db.delete_clipboard(newest.id).unwrap();
+        assert_eq!(latest.removed, [newest.id]);
+        assert!(latest.latest_removed);
+        assert_eq!(
+            db.delete_clipboard(newest.id).unwrap(),
+            ClipboardRemoval::default()
         );
     }
 }

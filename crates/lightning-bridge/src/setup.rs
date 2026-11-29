@@ -19,7 +19,7 @@ use crate::http::ApiError;
 use crate::listener::PeerIp;
 use crate::server::AppState;
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use std::time::Instant;
@@ -31,8 +31,17 @@ const MAX_TOKEN_LEN: usize = 128;
 pub(crate) async fn download(
     State(state): State<AppState>,
     Extension(PeerIp(peer)): Extension<PeerIp>,
+    method: Method,
     Path(token): Path<String>,
 ) -> Response {
+    // Axum answers HEAD with the GET handler; a probe must not spend the token.
+    if method != Method::GET {
+        return (
+            [(header::ALLOW, HeaderValue::from_static("GET"))],
+            ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+        )
+            .into_response();
+    }
     // To the network there is no such route while no guide is open.
     if !state.delegate.setup_downloads_open() {
         return ApiError::NOT_FOUND.into_response();
@@ -66,6 +75,18 @@ pub(crate) async fn download(
         debug!("refused a setup download with an unknown token");
         return ApiError::NOT_FOUND.into_response();
     };
+    if let (Some(root), Some(certificate)) = (file.installs_root.clone(), state.certificate.clone())
+    {
+        // Writes the root's record. A profile built before the root changed is not recorded:
+        // the phone that installs it still needs a new one.
+        let current =
+            tokio::task::spawn_blocking(move || certificate.mark_profile_handed_out(&root))
+                .await
+                .unwrap_or(false);
+        if !current {
+            debug!("handed out a setup profile with a root that has changed since");
+        }
+    }
     file_response(file)
 }
 

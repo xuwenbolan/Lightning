@@ -4,7 +4,7 @@ use crate::auth::{self, NonceCache};
 use crate::delegate::BridgeDelegate;
 use crate::http::{self, ApiError};
 use crate::listener::{self, ListenerConfig};
-use crate::mdns::MdnsAdvertiser;
+use crate::mdns::{MdnsAdvertiser, SharedMdns};
 use crate::outbox::{self, DownloadLinks};
 use crate::pair::{self, PairingThrottle};
 use crate::resumable::{self, ResumableUploads};
@@ -130,10 +130,16 @@ pub(crate) struct AppState {
     pub(crate) pairing_throttle: Arc<PairingThrottle>,
     /// Unknown setup download tokens, counted like wrong pairing codes.
     pub(crate) setup_throttle: Arc<PairingThrottle>,
+    /// With TLS: the certificate, told when a setup profile with its root has gone out.
+    pub(crate) certificate: Option<Arc<BridgeCertificate>>,
 }
 
 impl AppState {
-    fn new(delegate: Arc<dyn BridgeDelegate>, opts: &BridgeStartOptions) -> Self {
+    fn new(
+        delegate: Arc<dyn BridgeDelegate>,
+        opts: &BridgeStartOptions,
+        certificate: Option<Arc<BridgeCertificate>>,
+    ) -> Self {
         Self {
             delegate,
             tls_enabled: opts.enable_tls,
@@ -146,6 +152,7 @@ impl AppState {
             desktop_id: opts.desktop_id.as_str().into(),
             pairing_throttle: Arc::new(PairingThrottle::default()),
             setup_throttle: Arc::new(PairingThrottle::default()),
+            certificate,
         }
     }
 
@@ -176,7 +183,7 @@ pub struct BridgeHandle {
     desktop_id: String,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
-    mdns: Option<MdnsAdvertiser>,
+    mdns: Option<SharedMdns>,
 }
 
 impl BridgeHandle {
@@ -197,6 +204,20 @@ impl BridgeHandle {
         self.certificate.as_ref().map(|c| c.ca_fingerprint())
     }
 
+    /// The certificate served to clients that connect by name (`<label>.local`), signed by
+    /// the root.
+    pub fn local_certificate_der(&self) -> Option<Vec<u8>> {
+        self.certificate.as_ref().map(|c| c.local_certificate_der())
+    }
+
+    /// An iPhone setup profile with an earlier root was handed out and the root has changed
+    /// since: that iPhone has to install the profile again.
+    pub fn ios_profile_outdated(&self) -> bool {
+        self.certificate
+            .as_ref()
+            .is_some_and(|c| c.ios_profile_outdated())
+    }
+
     /// SHA-256 of the certificate served right now, colon hex: what a phone's certificate
     /// viewer shows. Changes with every re-issue, unlike [`Self::tls_fingerprint`].
     pub fn certificate_fingerprint(&self) -> Option<String> {
@@ -206,12 +227,15 @@ impl BridgeHandle {
     }
 
     /// Make the certificate name `addresses` (and the `.local` name of `device_name`) before
-    /// links to them are handed out. Re-issues it only if something is missing.
+    /// links to them are handed out. Re-issues it only if something is missing. The mDNS
+    /// announcement follows the name too: after a rename, `<new label>.local` answers and
+    /// the old name no longer does.
     pub async fn cover_addresses(
         &self,
         device_name: &str,
         addresses: Vec<IpAddr>,
     ) -> Result<(), BridgeError> {
+        crate::mdns::follow(self.mdns.as_ref(), device_name);
         let Some(certificate) = self.certificate.clone() else {
             return Ok(());
         };
@@ -229,7 +253,9 @@ impl BridgeHandle {
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(mdns) = self.mdns.take() {
-            mdns.stop();
+            mdns.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .withdraw();
         }
         for task in self.tasks.drain(..) {
             let _ = task.await;
@@ -314,7 +340,7 @@ pub async fn start_bridge(
     let tls_pin = certificate.as_ref().map(|c| c.pin());
     let tls_certificate_replaced = certificate.as_ref().is_some_and(|c| c.replaced_unusable());
 
-    let state = AppState::new(delegate.clone(), &opts);
+    let state = AppState::new(delegate.clone(), &opts, certificate.clone());
     let web_page_enabled = state.bearer_allowed();
     let download_links = state.download_links.clone();
     let resumable_uploads = state.resumable_uploads.clone();
@@ -325,12 +351,12 @@ pub async fn start_bridge(
     tokio::task::spawn_blocking(move || upload::sweep_stale_parts(&save_dir));
 
     let mdns = opts.enable_mdns.then(|| {
-        MdnsAdvertiser::start(
+        Arc::new(std::sync::Mutex::new(MdnsAdvertiser::start(
             &delegate.device_name(),
             local_addr.port(),
             &opts.desktop_id,
             tls_pin.as_deref(),
-        )
+        )))
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -346,6 +372,7 @@ pub async fn start_bridge(
             app,
             delegate,
             desktop_id: opts.desktop_id.as_str().into(),
+            mdns: mdns.clone(),
         },
         shutdown_rx.clone(),
     ));

@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
   CheckCircle2,
+  ChevronRight,
   Cloud,
   FolderSearch,
   History,
@@ -49,10 +50,10 @@ import {
   channelLabel,
   fileIcon,
   hasPassword,
-  isExpired,
   relativeTime,
   revealLabel,
 } from "@/lib/present";
+import { canStillStop, isSharing, remoteCopyLeft, splitShares } from "@/lib/shares";
 import { formatBytes, isMod } from "@/lib/utils";
 
 const PANEL_ID = "activity-panel";
@@ -116,6 +117,7 @@ export function ActivityPage({
   outgoing,
   slowRelay,
   onShareStopped,
+  onSharesRemoved,
   onTransfersRemoved,
 }: {
   locale: SupportedLocale;
@@ -128,6 +130,8 @@ export function ActivityPage({
   /** Transfers the core found to be on a slow relay, by task id. */
   slowRelay: ReadonlySet<string>;
   onShareStopped: () => void;
+  /** The core removed these ended shares' records. */
+  onSharesRemoved: (ids: string[]) => void;
   /** The core removed these ended transfers' records. */
   onTransfersRemoved: (taskIds: string[]) => void;
 }) {
@@ -145,8 +149,8 @@ export function ActivityPage({
   const requests = incoming.filter((offer) => OPEN_REQUEST.includes(offer.state));
   const sends = outgoing.filter((offer) => OPEN_SEND.includes(offer.state));
   const waiting = running.length + requests.length;
-  const activeShares = shares.filter((s) => s.status === "active");
-  const endedShares = shares.filter((s) => s.status !== "active");
+  // The tab is about what is being shared now; what has ended waits, folded, at its end.
+  const { active: activeShares, ended: endedShares } = splitShares(shares);
 
   return (
     <div className="lt-page">
@@ -258,45 +262,16 @@ export function ActivityPage({
                 )}
               </>
             )
-          ) : shares.length === 0 ? (
-            <EmptyState icon={Link2} title={t.emptySharesTitle} description={t.emptyShares} />
           ) : (
-            <>
-              {activeShares.length > 0 && (
-                <>
-                  <div className="lt-caption">{t.activitySharing}</div>
-                  <Group>
-                    {activeShares.map((s) => (
-                      <ShareRow
-                        key={s.id}
-                        t={t}
-                        locale={locale}
-                        share={s}
-                        revealLabel={revealLabel(t, platform)}
-                        onStopped={onShareStopped}
-                      />
-                    ))}
-                  </Group>
-                </>
-              )}
-              {endedShares.length > 0 && (
-                <>
-                  <div className="lt-caption">{t.activityEnded}</div>
-                  <Group>
-                    {endedShares.map((s) => (
-                      <ShareRow
-                        key={s.id}
-                        t={t}
-                        locale={locale}
-                        share={s}
-                        revealLabel={revealLabel(t, platform)}
-                        onStopped={onShareStopped}
-                      />
-                    ))}
-                  </Group>
-                </>
-              )}
-            </>
+            <SharesTab
+              t={t}
+              locale={locale}
+              revealLabel={revealLabel(t, platform)}
+              active={activeShares}
+              ended={endedShares}
+              onStopped={onShareStopped}
+              onRemoved={onSharesRemoved}
+            />
           )}
         </div>
       </div>
@@ -645,18 +620,140 @@ function FinishedRow({
   );
 }
 
+/**
+ * Whether the "Ended Shares" section is open. For as long as the window lives (it is hidden,
+ * never closed), so it stays as the user left it when they come back to the tab.
+ */
+let endedSharesOpen = false;
+
+function SharesTab({
+  t,
+  locale,
+  revealLabel,
+  active,
+  ended,
+  onStopped,
+  onRemoved,
+}: {
+  t: Dictionary;
+  locale: SupportedLocale;
+  revealLabel: string;
+  active: ShareRecord[];
+  ended: ShareRecord[];
+  onStopped: () => void;
+  onRemoved: (ids: string[]) => void;
+}) {
+  const [open, setOpenState] = useState(endedSharesOpen);
+  const [clearProblem, setClearProblem] = useState<Problem | null>(null);
+  const panel = useId();
+  function setOpen(next: boolean) {
+    endedSharesOpen = next;
+    setOpenState(next);
+  }
+  return (
+    <>
+      {active.length === 0 ? (
+        <EmptyState
+          icon={Link2}
+          title={ended.length > 0 ? t.emptyActiveSharesTitle : t.emptySharesTitle}
+          description={ended.length > 0 ? t.emptySharesEndedBelow : t.emptyShares}
+        />
+      ) : (
+        <>
+          <div className="lt-caption">{t.activitySharing}</div>
+          <Group>
+            {active.map((s) => (
+              <ShareRow
+                key={s.id}
+                t={t}
+                locale={locale}
+                share={s}
+                revealLabel={revealLabel}
+                onStopped={onStopped}
+                onRemoved={() => onRemoved([s.id])}
+              />
+            ))}
+          </Group>
+        </>
+      )}
+      {ended.length > 0 && (
+        <>
+          <div className="lt-caption lt-caption-row">
+            <button
+              type="button"
+              className="lt-link lt-caption-toggle"
+              aria-expanded={open}
+              aria-controls={panel}
+              onClick={() => setOpen(!open)}
+            >
+              {`${t.activityEnded} · ${ended.length}`}
+              <ChevronRight className="lt-chevron" strokeWidth={2.25} aria-hidden />
+            </button>
+            {isTauri() && (
+              <span
+                title={
+                  ended.some(remoteCopyLeft)
+                    ? t.activityClearEndedHintRemote
+                    : t.activityClearEndedHint
+                }
+              >
+                <ConfirmButton
+                  label={t.activityClearEnded}
+                  cancelLabel={t.activityClearKeep}
+                  confirmLabel={t.activityConfirmClear}
+                  onConfirm={async () => {
+                    setClearProblem(null);
+                    try {
+                      const removed = await api.clearEndedShares();
+                      onRemoved(removed);
+                      announce(fmt(t.activityClearedShares, { n: removed.length }));
+                    } catch (error) {
+                      setClearProblem(toProblem(error));
+                    }
+                  }}
+                />
+              </span>
+            )}
+          </div>
+          {clearProblem && <ErrorText t={t} problem={clearProblem} />}
+          {open && (
+            <div id={panel} className="lt-appear">
+              <Group>
+                {ended.map((s) => (
+                  <ShareRow
+                    key={s.id}
+                    t={t}
+                    locale={locale}
+                    share={s}
+                    revealLabel={revealLabel}
+                    onStopped={onStopped}
+                    onRemoved={() => onRemoved([s.id])}
+                  />
+                ))}
+              </Group>
+            </div>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
 function ShareRow({
   t,
   locale,
   share,
   revealLabel,
   onStopped,
+  onRemoved,
 }: {
   t: Dictionary;
   locale: SupportedLocale;
   share: ShareRecord;
   revealLabel: string;
   onStopped: () => void;
+  /** The ended share's record was removed (its files stay). */
+  onRemoved: () => void;
 }) {
   const [stopProblem, setStopProblem] = useState<Problem | null>(null);
   const reveal = useAction(async () => {
@@ -666,31 +763,39 @@ function ShareRow({
       throw fileGoneError(error);
     }
   });
-  const active = share.status === "active";
+  // A share whose time has passed is over, even in the minute before the core sweeps it.
+  const live = isSharing(share);
+  // Only the record goes; the shared files stay where they are.
+  const remove = useAction(async () => {
+    await api.deleteShareRecord(share.id);
+    onRemoved();
+  });
+  const copyLeft = remoteCopyLeft(share);
+  const removeLabel = fmt(copyLeft ? t.shareDeleteRecordRemote : t.shareDeleteRecord, {
+    name: share.name,
+  });
   const viaOpenList = share.mode === "open_list_archive";
   const downloads = share.policy.max_downloads
     ? fmt(t.shareDownloadsOf, { n: share.downloads, max: share.policy.max_downloads })
     : plural(locale, t.shareDownloads, share.downloads);
-  // A share whose time has passed is over, even in the minute before the core sweeps it;
-  // "expires 2 minutes ago" would be nonsense.
-  const expired = isExpired(share);
-  const meta = active
+  const meta = live
     ? [
         viaOpenList ? t.methodOpenList : t.methodDirect,
         formatBytes(share.total_bytes),
         hasPassword(share) ? t.limitsSummaryPassword : null,
         !viaOpenList ? downloads : null,
-        expired
-          ? t.statusExpired
-          : share.policy.expires_at
-            ? fmt(t.shareExpiresRel, { t: relativeTime(locale, share.policy.expires_at) })
-            : t.limitsSummaryNever,
+        share.policy.expires_at
+          ? fmt(t.shareExpiresRel, { t: relativeTime(locale, share.policy.expires_at) })
+          : t.limitsSummaryNever,
       ]
     : [
-        shareStatusLabel(t, share.status),
+        // Past its time but not swept yet: expired, not "active".
+        share.status === "active" ? t.statusExpired : shareStatusLabel(t, share.status),
         formatBytes(share.total_bytes),
         relativeTime(locale, share.created_at),
+        copyLeft ? t.shareRemoteCopyLeft : null,
       ];
+  const problem = stopProblem ?? reveal.problem ?? remove.problem;
 
   return (
     <Row
@@ -700,16 +805,27 @@ function ShareRow({
           icon={viaOpenList ? Cloud : Radio}
         />
       }
-      label={<span className={active ? undefined : "lt-secondary"}>{share.name}</span>}
+      label={<span className={live ? undefined : "lt-secondary"}>{share.name}</span>}
       title={share.name}
       description={
         <>
           {meta.filter(Boolean).join(" · ")}
-          {stopProblem && <ErrorText t={t} problem={stopProblem} className="lt-row-status" />}
-          {reveal.problem && (
-            <ErrorText t={t} problem={reveal.problem} className="lt-row-status" />
-          )}
+          {problem && <ErrorText t={t} problem={problem} className="lt-row-status" />}
         </>
+      }
+      // An ended share's row takes the keyboard focus (Tab, or a click on it) so its record
+      // can be removed with Delete or ⌘⌫ / Ctrl+Backspace; the keys also work from its buttons.
+      tabIndex={!live && isTauri() ? 0 : undefined}
+      className={!live ? "lt-row-focusable" : undefined}
+      onKeyDown={
+        !live && isTauri()
+          ? (e) => {
+              if (e.key === "Delete" || (isMod(e) && e.key === "Backspace")) {
+                e.preventDefault();
+                void remove.run();
+              }
+            }
+          : undefined
       }
     >
       {isTauri() && share.source_paths.length > 0 && (
@@ -722,24 +838,33 @@ function ShareRow({
           <FolderSearch className="h-3.5 w-3.5" />
         </IconButton>
       )}
-      {active && (
-        <>
-          {!expired && <CopyButton t={t} value={share.share_uri} label={t.copyLink} />}
-          <ConfirmButton
-            label={t.stopShare}
-            cancelLabel={t.cancel}
-            confirmLabel={t.confirmStopShare}
-            onConfirm={async () => {
-              setStopProblem(null);
-              try {
-                await api.revokeShare(share.id);
-                onStopped();
-              } catch (e) {
-                setStopProblem(toProblem(e));
-              }
-            }}
-          />
-        </>
+      {live && <CopyButton t={t} value={share.share_uri} label={t.copyLink} />}
+      {/* A used-up link may still be serving its last download: it can be cut off. */}
+      {(live || canStillStop(share)) && (
+        <ConfirmButton
+          label={t.stopShare}
+          cancelLabel={t.cancel}
+          confirmLabel={t.confirmStopShare}
+          onConfirm={async () => {
+            setStopProblem(null);
+            try {
+              await api.revokeShare(share.id);
+              onStopped();
+            } catch (e) {
+              setStopProblem(toProblem(e));
+            }
+          }}
+        />
+      )}
+      {!live && isTauri() && (
+        <IconButton
+          aria-label={removeLabel}
+          title={removeLabel}
+          disabled={remove.pending}
+          onClick={() => void remove.run()}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+        </IconButton>
       )}
     </Row>
   );
