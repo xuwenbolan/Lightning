@@ -156,6 +156,8 @@ fn the_quick_windows_cannot_change_settings_pair_or_open_files() {
     let send = commands_of(QUICK_SEND);
     assert!(send.contains("send_to_device") && send.contains("take_quick_send_paths"));
     assert!(send.contains("send_to_contact"));
+    // Only the windows with the Open dialog check where it may start.
+    assert!(send.contains("is_folder") && !popup.contains("is_folder"));
     assert!(!send.contains("delete_clipboard"));
     // The Explorer entry is on by default and managed in Settings only.
     assert!(!send.contains("register_win11_context_menu"));

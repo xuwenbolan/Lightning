@@ -1947,7 +1947,8 @@
     box-shadow: var(--focus) !important;
   }
   /* A row inside a clipping group draws its ring on the inside. */
-  .lt-disclosure > summary:focus-visible {
+  .lt-disclosure > summary:focus-visible,
+  .lt-row-focusable:focus-visible {
     outline: none;
     box-shadow: var(--focus-inset) !important;
   }

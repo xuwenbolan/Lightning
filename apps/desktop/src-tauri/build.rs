@@ -18,6 +18,7 @@ const COMMANDS: &[&str] = &[
     "list_shares",
     "list_transfers",
     "delete_transfer",
+    "is_folder",
     "clear_finished_transfers",
     "cancel_transfer",
     "list_clipboard",

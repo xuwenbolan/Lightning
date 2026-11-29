@@ -502,6 +502,14 @@ pub async fn list_transfers(
         .map_err(error::core)
 }
 
+/// Whether the Open dialog can start in `path`: an existing folder. A remembered folder
+/// that is gone would otherwise be taken for a file name to fill in. Says nothing else.
+#[tauri::command]
+pub async fn is_folder(path: String) -> CmdResult<bool> {
+    let path = validate::start_folder(&path)?;
+    blocking(move || Ok(path.is_dir())).await
+}
+
 /// Remove an ended transfer from Activity. The file it received or sent is not touched. A
 /// transfer that is still running is refused (`transfer_running`).
 #[tauri::command]
@@ -513,9 +521,10 @@ pub async fn delete_transfer(state: State<'_, DesktopState>, task_id: Uuid) -> C
         .map_err(error::core)
 }
 
-/// Remove every ended transfer from Activity (files stay). Answers how many were removed.
+/// Remove every ended transfer from Activity (files stay). Answers the task ids of the
+/// records that were removed.
 #[tauri::command]
-pub async fn clear_finished_transfers(state: State<'_, DesktopState>) -> CmdResult<usize> {
+pub async fn clear_finished_transfers(state: State<'_, DesktopState>) -> CmdResult<Vec<Uuid>> {
     state
         .service()
         .await?

@@ -94,6 +94,7 @@ pub fn run() {
             commands::list_shares,
             commands::list_transfers,
             commands::delete_transfer,
+            commands::is_folder,
             commands::clear_finished_transfers,
             commands::cancel_transfer,
             commands::list_clipboard,

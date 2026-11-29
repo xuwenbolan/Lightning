@@ -77,16 +77,16 @@ export function upsertTransfer(
 const ENDED: readonly TransferProgressEvent["state"][] = ["completed", "failed", "cancelled"];
 
 /**
- * Activity after its ended records were cleared (`clear_finished_transfers`), or only the
- * ones in `taskIds` were removed (`delete_transfer`). Running transfers always stay.
+ * Activity after the core removed the records `taskIds` (`delete_transfer`, or the ids
+ * `clear_finished_transfers` answers). Only those go: a transfer that ended after the core
+ * cleared stays listed, and a running one is never taken off.
  */
 export function withoutEndedTransfers(
   list: TransferProgressEvent[],
-  taskIds?: readonly string[],
+  taskIds: readonly string[],
 ): TransferProgressEvent[] {
-  return list.filter(
-    (row) => !ENDED.includes(row.state) || (taskIds !== undefined && !taskIds.includes(row.task_id)),
-  );
+  const removed = new Set(taskIds);
+  return list.filter((row) => !ENDED.includes(row.state) || !removed.has(row.task_id));
 }
 
 /** The channel a transfer ended up on (`channel_advice`), written onto its row. */

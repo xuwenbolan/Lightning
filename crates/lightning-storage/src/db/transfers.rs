@@ -108,30 +108,30 @@ impl StateDb {
     }
 
     /// Forget every transfer that has ended. Running ones, and rows this version cannot
-    /// read, stay. Returns how many rows were deleted.
-    pub fn remove_finished_transfers(&self) -> Result<usize, StorageError> {
+    /// read, stay. Returns the ids of the deleted rows.
+    pub fn remove_finished_transfers(&self) -> Result<Vec<uuid::Uuid>, StorageError> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let doomed: Vec<String> = {
+        let doomed: Vec<(String, uuid::Uuid)> = {
             let mut stmt = tx.prepare("SELECT id, payload_json FROM transfers")?;
             let rows = stmt.query_map([], json_row)?;
             let mut doomed = Vec::new();
             for row in rows {
                 let (id, json) = row?;
-                let finished = self
+                if let Some(transfer) = self
                     .decode_row::<TransferProgressEvent>(TABLE, &id, &json)
-                    .is_some_and(|transfer| transfer.state.is_terminal());
-                if finished {
-                    doomed.push(id);
+                    .filter(|transfer| transfer.state.is_terminal())
+                {
+                    doomed.push((id, transfer.task_id));
                 }
             }
             doomed
         };
-        for id in &doomed {
+        for (id, _) in &doomed {
             tx.execute("DELETE FROM transfers WHERE id = ?1", params![id])?;
         }
         tx.commit()?;
-        Ok(doomed.len())
+        Ok(doomed.into_iter().map(|(_, task_id)| task_id).collect())
     }
 
     pub fn list_transfers(&self, limit: usize) -> Result<Vec<TransferProgressEvent>, StorageError> {
@@ -228,7 +228,11 @@ mod tests {
         );
 
         // The failed and the cancelled one go; the running and the queued one stay.
-        assert_eq!(db.remove_finished_transfers().unwrap(), 2);
+        let mut removed = db.remove_finished_transfers().unwrap();
+        removed.sort();
+        let mut expected = vec![failed.task_id, cancelled.task_id];
+        expected.sort();
+        assert_eq!(removed, expected);
         let mut left: Vec<String> = db
             .list_transfers(10)
             .unwrap()
@@ -237,6 +241,6 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["queued.bin", "running.bin"]);
-        assert_eq!(db.remove_finished_transfers().unwrap(), 0);
+        assert!(db.remove_finished_transfers().unwrap().is_empty());
     }
 }

@@ -77,8 +77,8 @@ export interface CoreData {
   clipboardPinned: (id: string, pinned: boolean) => void;
   clipboardRemoved: (id: string) => void;
   refreshClipboard: () => Promise<void>;
-  /** Ended transfers' records were removed: those in `taskIds`, or all of them. */
-  transfersRemoved: (taskIds?: string[]) => void;
+  /** The core removed these ended transfers' records. */
+  transfersRemoved: (taskIds: string[]) => void;
   deviceChanged: (device: TrustedDevice) => void;
   deviceRemoved: (id: string) => void;
   refreshDevices: () => Promise<void>;

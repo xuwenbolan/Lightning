@@ -13,19 +13,26 @@ export interface FolderMemory {
 export const lastFolderKey = (windowLabel: string) => `lightning.pick-folder.${windowLabel}`;
 
 /**
- * The folder to open the dialog in: the one the user last picked from in this window, else the
- * first of `fallbacks` (Downloads, home, ...) that resolves. Undefined leaves it to the system.
+ * The folder to open the dialog in: the one the user last picked from in this window if it
+ * still `exists`, else the first of `fallbacks` (Downloads, home, ...) that resolves.
+ * Undefined leaves it to the system. A folder that is gone must not be passed: the dialog
+ * would take its name for a file name to fill in.
  */
 export async function startFolder(
   memory: FolderMemory | undefined,
   key: string,
+  exists: (folder: string) => Promise<boolean>,
   fallbacks: Array<() => Promise<string>>,
 ): Promise<string | undefined> {
+  let remembered: string | null | undefined;
   try {
-    const remembered = memory?.getItem(key);
-    if (remembered) return remembered;
+    remembered = memory?.getItem(key);
   } catch {
     // Storage can be unavailable; a starting folder is only a convenience.
+  }
+  if (remembered) {
+    const usable = await exists(remembered).catch(() => false);
+    if (usable) return remembered;
   }
   for (const resolve of fallbacks) {
     try {

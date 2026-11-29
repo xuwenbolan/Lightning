@@ -612,8 +612,8 @@ impl LightningService {
     }
 
     /// Remove every ended transfer from Activity (files stay). Running ones are kept.
-    /// Returns how many records were removed.
-    pub fn clear_finished_transfers(&self) -> anyhow::Result<usize> {
+    /// Returns the task ids of the records that were removed.
+    pub fn clear_finished_transfers(&self) -> anyhow::Result<Vec<Uuid>> {
         Ok(self.state.db.remove_finished_transfers()?)
     }
 }

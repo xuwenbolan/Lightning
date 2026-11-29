@@ -128,8 +128,8 @@ export function ActivityPage({
   /** Transfers the core found to be on a slow relay, by task id. */
   slowRelay: ReadonlySet<string>;
   onShareStopped: () => void;
-  /** Ended transfers' records were removed: those in `taskIds`, or all of them. */
-  onTransfersRemoved: (taskIds?: string[]) => void;
+  /** The core removed these ended transfers' records. */
+  onTransfersRemoved: (taskIds: string[]) => void;
 }) {
   const t = dictionaries[locale];
   const [clearProblem, setClearProblem] = useState<Problem | null>(null);
@@ -229,9 +229,9 @@ export function ActivityPage({
                             onConfirm={async () => {
                               setClearProblem(null);
                               try {
-                                const n = await api.clearFinishedTransfers();
-                                onTransfersRemoved();
-                                announce(fmt(t.activityCleared, { n }));
+                                const removed = await api.clearFinishedTransfers();
+                                onTransfersRemoved(removed);
+                                announce(fmt(t.activityCleared, { n: removed.length }));
                               } catch (error) {
                                 setClearProblem(toProblem(error));
                               }
@@ -598,7 +598,10 @@ function FinishedRow({
         </>
       }
       onDoubleClick={hasFile ? () => void open.run() : undefined}
-      // Delete, or ⌘⌫ / Ctrl+Backspace, on the row that has the keyboard focus.
+      // The row takes the keyboard focus (Tab, or a click on it) so it can be removed with
+      // Delete or ⌘⌫ / Ctrl+Backspace; the keys also work from its buttons.
+      tabIndex={isTauri() ? 0 : undefined}
+      className="lt-row-focusable"
       onKeyDown={
         isTauri()
           ? (e) => {

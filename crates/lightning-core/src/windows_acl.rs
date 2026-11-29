@@ -51,14 +51,31 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 /// The flags of both entries on the directory itself.
 const INHERIT_TO_CHILDREN: u8 = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8;
 
-/// Give `dir` the owner-only DACL unless it has it already. `Ok(true)` when it was rewritten.
+/// Left in the directory once its DACL has been set *and* pushed to everything in it.
+///
+/// `SetNamedSecurityInfoW` sets the directory's own DACL first and then rewrites the
+/// inherited entries of everything below it. When that walk fails part way (a file in use,
+/// a long path), the directory already looks right while some of its contents still carry
+/// the profile's inherited entries (Administrators). Without this mark a later start would
+/// see the right root and never push again.
+pub(crate) const PUSHED_MARK: &str = "acl-pushed";
+
+/// Give `dir` the owner-only DACL and push it to everything in it, unless that was done
+/// completely before. `Ok(true)` when it was (re)written.
 pub(crate) fn secure_dir(dir: &Path) -> io::Result<bool> {
     let who = Identities::current()?;
-    if read_dacl(dir, &who)?.is_owner_only_root() {
+    let mark = dir.join(PUSHED_MARK);
+    if mark.is_file() && read_dacl(dir, &who)?.is_owner_only_root() {
         return Ok(false);
     }
+    // Whatever happens below, the mark only stands for a push that went through.
+    let _ = std::fs::remove_file(&mark);
     let acl = owner_only_acl(&who)?;
+    // Also when the root is right already: setting the DACL again is what makes Windows
+    // walk the tree and reset what the children inherit.
     set_dacl(dir, acl.as_ptr(), PROTECTED_DACL_SECURITY_INFORMATION)?;
+    // Not written: the next start pushes again, which is all that is lost.
+    let _ = std::fs::write(&mark, b"");
     Ok(true)
 }
 

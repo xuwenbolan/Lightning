@@ -35,6 +35,9 @@ pub(crate) enum Protection {
     Repaired,
     /// Windows: setting it failed (a file system without ACLs, access denied).
     Failed,
+    /// The directory holds files that are not Lightning's (a `--data-dir` pointed at an
+    /// existing folder): its permissions were left alone.
+    Skipped,
 }
 
 static PROTECTION: Mutex<Protection> = Mutex::new(Protection::NotChecked);
@@ -53,7 +56,7 @@ fn record(outcome: Protection) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rank = |p: Protection| match p {
-        Protection::NotChecked | Protection::UnixModes => 0,
+        Protection::NotChecked | Protection::UnixModes | Protection::Skipped => 0,
         Protection::OwnerOnly => 1,
         Protection::Repaired => 2,
         Protection::Failed => 3,
@@ -74,9 +77,95 @@ const PRIVATE_FILES: &[&str] = &[
 /// Folders whose contents are all private.
 const PRIVATE_DIRS: &[&str] = &["tls", "logs", "tmp", "outbox", "blobs"];
 
+/// Written into a data directory once it has been taken as Lightning's. From then on it is
+/// secured on every start whatever else turns up in it.
+pub(crate) const OWNED_MARK: &str = "lightning-data-dir";
+
+/// Files only a Lightning data directory has.
+const LIGHTNING_MARKERS: &[&str] = &["lightning.db", "node.key", "config.toml"];
+
+/// Names Lightning itself puts into its data directory (and the `.bad-` backups of them).
+fn is_lightning_name(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        OWNED_MARK,
+        "config.toml",
+        "lightning.db",
+        "lightning.db-wal",
+        "lightning.db-shm",
+        "lightning.lock",
+        "node.key",
+        "desktop.json",
+        "acl-pushed",
+        "relaunch-after-update",
+        "logs",
+        "tls",
+        "tmp",
+        "outbox",
+        "blobs",
+    ];
+    NAMES.contains(&name)
+        || [
+            "config.toml.",
+            "lightning.db",
+            "node.key.",
+            "blobs.",
+            "desktop.json.",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether `dir` may be made private:
+/// - it is the default data directory, or carries [`OWNED_MARK`];
+/// - it does not exist yet, is empty, or holds only the log folder (the desktop app starts
+///   logging before the core runs);
+/// - it holds Lightning's data (`lightning.db`, `node.key`, `config.toml`) and nothing that
+///   is not Lightning's: a data directory of 0.1.0 named with `--data-dir`.
+///
+/// A folder with anything else in it (`--data-dir ~/Documents`) is the user's, and changing
+/// its permissions would change them for everything in it. That stays so after Lightning
+/// has put its own files there.
+fn may_secure(dir: &Path) -> bool {
+    if dir == crate::AppConfig::default_data_dir() || dir.join(OWNED_MARK).is_file() {
+        return true;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => return err.kind() == std::io::ErrorKind::NotFound,
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    if names.iter().all(|name| name == "logs") {
+        return true;
+    }
+    names
+        .iter()
+        .any(|name| LIGHTNING_MARKERS.contains(&name.as_str()))
+        && names.iter().all(|name| is_lightning_name(name))
+}
+
 /// Create the data directory owner-only, and make what is already in it owner-only.
+///
+/// An existing folder that holds other things than Lightning's data is left as it is
+/// ([`may_secure`]), with a warning.
 pub(crate) fn secure_data_dir(data_dir: &Path) -> std::io::Result<()> {
+    if !may_secure(data_dir) {
+        tracing::warn!(
+            "the data directory holds files that are not Lightning's; its permissions are left as they are"
+        );
+        *PROTECTION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Protection::Skipped;
+        return Ok(());
+    }
     create_private_dir(data_dir)?;
+    let mark = data_dir.join(OWNED_MARK);
+    if !mark.is_file() {
+        // Only a convenience for later starts: without it the checks above run again.
+        let _ = std::fs::write(&mark, b"This folder is Lightning's data directory.\n");
+    }
     // Windows: the directory's own DACL is set here; checking it again as a child would only
     // try to undo a failure by resetting it to the profile's ACL.
     #[cfg(windows)]
@@ -106,8 +195,12 @@ pub(crate) fn secure_data_dir(data_dir: &Path) -> std::io::Result<()> {
             continue;
         }
         restrict_dir(&dir);
-        // The blob store is large and only its folder matters: nobody can reach the files
-        // in a folder they cannot enter.
+        // The blob store is large, and the app creates everything in it itself, so nothing
+        // there has entries of its own. On Unix its folder is what matters: nobody can reach
+        // the files in a folder they cannot enter. On Windows that is not so (everyone may
+        // bypass traverse checking), and what protects the files is the DACL they inherit,
+        // which setting the root's DACL resets for the whole tree; `windows_acl::secure_dir`
+        // does that again on every start until a push has gone through completely.
         if dir.ends_with("blobs") {
             continue;
         }
@@ -347,5 +440,105 @@ mod windows_tests {
         assert_private(&data.join("lightning.db"));
         // The folders above it are the user's and are left alone.
         assert!(!read_dacl_of(&root.path().join("a")).unwrap().protected);
+    }
+
+    /// A push that did not go through completely leaves no mark, and the next start pushes
+    /// again even though the directory itself already looks right.
+    #[test]
+    fn the_dacl_is_pushed_again_until_a_push_went_through() {
+        use crate::windows_acl::{secure_dir, PUSHED_MARK};
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("lightning");
+        std::fs::create_dir_all(data.join("blobs/sub")).unwrap();
+        std::fs::write(data.join("blobs/sub/data.bin"), b"x").unwrap();
+        assert!(secure_dir(&data).unwrap());
+        assert!(data.join(PUSHED_MARK).is_file());
+        assert!(
+            !secure_dir(&data).unwrap(),
+            "nothing to do after a full push"
+        );
+
+        // As a failed walk leaves it: root right, no mark.
+        std::fs::remove_file(data.join(PUSHED_MARK)).unwrap();
+        assert!(secure_dir(&data).unwrap());
+        assert!(data.join(PUSHED_MARK).is_file());
+        assert_private(&data.join("blobs/sub/data.bin"));
+    }
+
+    /// `--data-dir` pointed at a folder of the user's: its ACL is not touched.
+    #[test]
+    fn a_folder_with_other_files_is_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let docs = root.path().join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("report.docx"), b"x").unwrap();
+        secure_data_dir(&docs).unwrap();
+        assert!(!read_dacl_of(&docs).unwrap().protected);
+        assert!(!docs.join(crate::windows_acl::PUSHED_MARK).exists());
+    }
+}
+
+/// Which folders may be made private, on every platform.
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn only_new_empty_or_lightning_folders_are_secured() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(may_secure(&root.path().join("new")));
+        assert!(may_secure(root.path()), "empty");
+
+        let fresh = root.path().join("fresh");
+        std::fs::create_dir_all(fresh.join("logs")).unwrap();
+        assert!(
+            may_secure(&fresh),
+            "only the log folder the desktop app made first"
+        );
+
+        // A 0.1.0 data directory named with --data-dir.
+        let ours = root.path().join("ours");
+        std::fs::create_dir_all(ours.join("blobs")).unwrap();
+        for name in [
+            "node.key",
+            "lightning.db",
+            "lightning.db-wal",
+            "config.toml.bad-1",
+        ] {
+            std::fs::write(ours.join(name), b"x").unwrap();
+        }
+        assert!(may_secure(&ours), "holds Lightning's data and nothing else");
+
+        let docs = root.path().join("Documents");
+        std::fs::create_dir_all(docs.join("logs")).unwrap();
+        std::fs::write(docs.join("report.docx"), b"x").unwrap();
+        assert!(!may_secure(&docs));
+        // Still not after Lightning ran there and left its own files.
+        std::fs::write(docs.join("lightning.db"), b"x").unwrap();
+        std::fs::write(docs.join("node.key"), b"x").unwrap();
+        assert!(!may_secure(&docs));
+        secure_data_dir(&docs).unwrap();
+        assert!(!docs.join(OWNED_MARK).exists());
+
+        // A folder taken once stays taken, whatever turns up in it later.
+        let taken = root.path().join("taken");
+        secure_data_dir(&taken).unwrap();
+        assert!(taken.join(OWNED_MARK).is_file());
+        std::fs::write(taken.join("something-new"), b"x").unwrap();
+        assert!(may_secure(&taken));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_other_files_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let docs = root.path().join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(docs.join("report.docx"), b"x").unwrap();
+        secure_data_dir(&docs).unwrap();
+        let mode = std::fs::metadata(&docs).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 }

@@ -235,10 +235,10 @@ test("removing records takes ended transfers only", () => {
     row("bad", "failed"),
     row("stop", "cancelled"),
   ];
-  // "Clear finished": every ended row goes, running ones stay.
+  // "Clear finished": what the core removed goes; one that ended since stays.
   assert.deepEqual(
-    withoutEndedTransfers(list).map((r) => r.task_id),
-    ["run", "wait"],
+    withoutEndedTransfers(list, ["ok", "bad"]).map((r) => r.task_id),
+    ["run", "wait", "stop"],
   );
   // One row: only that one, and never a running one even when named.
   assert.deepEqual(

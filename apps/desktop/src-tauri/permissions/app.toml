@@ -33,8 +33,9 @@ permissions = [
 
 [[set]]
 identifier = "app-send"
-description = "Sending files: to a device, to a person, to a phone, or as a link."
+description = "Sending files: to a device, to a person, to a phone, or as a link; whether a remembered folder still exists for the file dialog to start in."
 permissions = [
+  "allow-is-folder",
   "allow-create-share",
   "allow-send-to-device",
   "allow-send-to-contact",

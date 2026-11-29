@@ -955,9 +955,13 @@ export const api = {
   deleteTransfer(taskId: string): Promise<boolean> {
     return call<boolean>("delete_transfer", { taskId });
   },
-  /** Remove every ended transfer's record (files stay); answers how many. */
-  clearFinishedTransfers(): Promise<number> {
-    return call<number>("clear_finished_transfers");
+  /** Remove every ended transfer's record (files stay); answers the removed task ids. */
+  clearFinishedTransfers(): Promise<string[]> {
+    return call<string[]>("clear_finished_transfers");
+  },
+  /** Whether `path` is an existing folder (where the Open dialog may start). */
+  isFolder(path: string): Promise<boolean> {
+    return call<boolean>("is_folder", { path });
   },
 
   // Invites: adding a device (or, later, a person).

@@ -68,6 +68,22 @@ pub const CODES: &[&str] = &[
     "file_not_found",
 ];
 
+/// Longest path the webview may ask about (`is_folder`).
+pub const MAX_PROBE_PATH_BYTES: usize = 4096;
+
+/// A folder the Open dialog may start in: absolute, of a sane length. Whether it exists is
+/// for the caller to find out.
+pub fn start_folder(path: &str) -> Result<PathBuf, Invalid> {
+    if path.len() > MAX_PROBE_PATH_BYTES || path.contains('\0') {
+        return Err(Invalid::input("not a usable folder path"));
+    }
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(Invalid::input("the folder path is not absolute"));
+    }
+    Ok(path)
+}
+
 /// The files or folders to send: at least one, each an absolute path that exists.
 pub fn source_paths(paths: Vec<String>) -> Result<Vec<PathBuf>, Invalid> {
     if paths.is_empty() {
@@ -609,5 +625,15 @@ mod tests {
         assert!(optional_name(&"x".repeat(MAX_NAME_CHARS + 1)).is_err());
         assert!(clipboard_text("hello").is_ok());
         assert!(clipboard_text(&"x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn a_start_folder_is_an_absolute_path_of_a_sane_length() {
+        let here = std::env::temp_dir();
+        assert_eq!(start_folder(here.to_str().unwrap()).unwrap(), here);
+        assert!(start_folder("relative/dir").is_err());
+        assert!(start_folder("").is_err());
+        assert!(start_folder(&"/a".repeat(MAX_PROBE_PATH_BYTES)).is_err());
+        assert!(start_folder("/tmp/a\0b").is_err());
     }
 }

@@ -13,6 +13,8 @@ function memory(entries = {}) {
 }
 
 const KEY = lastFolderKey("quick-send");
+const yes = async () => true;
+const no = async () => false;
 
 test("each window remembers its own folder", () => {
   assert.notEqual(lastFolderKey("main"), lastFolderKey("quick-send"));
@@ -21,7 +23,18 @@ test("each window remembers its own folder", () => {
 test("the dialog starts where the last pick was made", async () => {
   const mem = memory({ [KEY]: "D:\\Photos" });
   const never = async () => assert.fail("no fallback when a folder is remembered");
-  assert.equal(await startFolder(mem, KEY, [never]), "D:\\Photos");
+  assert.equal(await startFolder(mem, KEY, yes, [never]), "D:\\Photos");
+});
+
+test("a remembered folder that is gone is not used", async () => {
+  const mem = memory({ [KEY]: "E:\\Unplugged" });
+  const downloads = async () => "C:\\Users\\me\\Downloads";
+  assert.equal(await startFolder(mem, KEY, no, [downloads]), "C:\\Users\\me\\Downloads");
+  // A failing check counts as gone.
+  const broken = async () => {
+    throw new Error("not allowed");
+  };
+  assert.equal(await startFolder(mem, KEY, broken, [downloads]), "C:\\Users\\me\\Downloads");
 });
 
 test("without a remembered folder it starts in the first folder the system knows", async () => {
@@ -29,18 +42,18 @@ test("without a remembered folder it starts in the first folder the system knows
     throw new Error("unknown path");
   };
   const downloads = async () => "C:\\Users\\me\\Downloads";
-  assert.equal(await startFolder(memory(), KEY, [downloads]), "C:\\Users\\me\\Downloads");
+  assert.equal(await startFolder(memory(), KEY, yes, [downloads]), "C:\\Users\\me\\Downloads");
   // Downloads unknown: home.
-  assert.equal(await startFolder(memory(), KEY, [missing, async () => "/home/me"]), "/home/me");
+  assert.equal(await startFolder(memory(), KEY, yes, [missing, async () => "/home/me"]), "/home/me");
   // Nothing known, or no storage at all: left to the system.
-  assert.equal(await startFolder(undefined, KEY, [missing]), undefined);
+  assert.equal(await startFolder(undefined, KEY, yes, [missing]), undefined);
   const broken = {
     getItem: () => {
       throw new Error("denied");
     },
     setItem: () => {},
   };
-  assert.equal(await startFolder(broken, KEY, [downloads]), "C:\\Users\\me\\Downloads");
+  assert.equal(await startFolder(broken, KEY, yes, [downloads]), "C:\\Users\\me\\Downloads");
 });
 
 test("the folder to remember is the one the first picked item is in", () => {
@@ -58,7 +71,7 @@ test("a pick is remembered for the next dialog, a cancelled one changes nothing"
   rememberPick(mem, KEY, []);
   assert.equal(mem.map.size, 0);
   rememberPick(mem, KEY, ["/Users/me/Movies/clip.mov"]);
-  assert.equal(await startFolder(mem, KEY, []), "/Users/me/Movies");
+  assert.equal(await startFolder(mem, KEY, yes, []), "/Users/me/Movies");
   // Storage that refuses writes is not an error.
   const full = {
     getItem: () => null,

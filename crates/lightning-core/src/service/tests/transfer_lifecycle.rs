@@ -476,7 +476,7 @@ async fn ended_transfers_can_be_removed_from_activity_running_ones_cannot() {
         "removing the record must not touch the file"
     );
 
-    assert_eq!(svc.clear_finished_transfers().unwrap(), 1);
+    assert_eq!(svc.clear_finished_transfers().unwrap(), [failed_id]);
     let left: Vec<Uuid> = svc
         .list_transfers(10)
         .unwrap()
@@ -484,14 +484,13 @@ async fn ended_transfers_can_be_removed_from_activity_running_ones_cannot() {
         .map(|t| t.task_id)
         .collect();
     assert_eq!(left, [running_id]);
-    assert!(!left.contains(&failed_id));
 
     // The running transfer ends later: its row comes back as ended, once, and can then go.
     drop(running);
     let rows = svc.list_transfers(10).unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].state.is_terminal());
-    assert_eq!(svc.clear_finished_transfers().unwrap(), 1);
+    assert_eq!(svc.clear_finished_transfers().unwrap(), [running_id]);
     assert!(svc.list_transfers(10).unwrap().is_empty());
     svc.shutdown().await;
 }

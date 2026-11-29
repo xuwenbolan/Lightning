@@ -54,7 +54,8 @@ export function ClipboardBrowser({
   locale: SupportedLocale;
   items: ClipboardItem[];
   data: Pick<CoreData, "clipboardPinned" | "clipboardRemoved" | "refreshClipboard">;
-  /** Tray popup: no preview pane, no "send typed text" action, no deleting. */
+  /** Tray popup: no preview pane and no "send typed text" action; Pin and Delete show no key
+   * hints there (the keys work). */
   compact?: boolean;
   onCopied?: () => void;
   /** Changes when the popup is shown again: start over with an empty search. */
