@@ -71,8 +71,6 @@ macOS 也可以下载 DMG 手动安装。应用内会自动检查更新。完整
 - [安装与更新](docs/install.md)
 - [手机配对](docs/phone-pairing.md)、[iOS 快捷指令](docs/ios-shortcuts.md)
 - [发布签名与 Homebrew Tap](docs/release-signing-and-homebrew.md)
-- 设计草案（尚未实现）：[通用云存储后端](docs/storage-backends.md)、[代理与路线](docs/proxy-and-routes.md)、
-  [中继与投递速度](docs/relay-and-speed.md)
 - [更新日志](CHANGELOG.md)
 
 ## 参与开发
