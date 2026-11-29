@@ -9,6 +9,7 @@ license.workspace = true
 lightning-proto.workspace = true
 lightning-crypto.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 tower.workspace = true

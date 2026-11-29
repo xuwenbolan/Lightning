@@ -3,8 +3,8 @@ use crate::win_context_menu;
 use chrono::{Duration, Utc};
 use lightning_core::{AppConfig, HotkeyConfig, LightningService, PairingInfo};
 use lightning_proto::{
-    ArchiveEncryption, ClipboardItem, DevicePresence, ShareMode, SharePolicy, ShareRecord,
-    TransferProgressEvent, TrustedDevice,
+    ArchiveEncryption, ClipboardItem, DevicePlatform, DevicePresence, OutboxItem, ShareMode,
+    SharePolicy, ShareRecord, TransferProgressEvent, TrustedDevice,
 };
 use lightning_storage::OpenListConfig;
 use serde::{Deserialize, Serialize};
@@ -264,14 +264,41 @@ pub fn delete_clipboard(state: State<'_, DesktopState>, id: Uuid) -> Result<bool
 }
 
 #[tauri::command]
-pub async fn pair_ios_device(
+pub async fn pair_bridge_device(
     state: State<'_, DesktopState>,
     name: String,
+    platform: DevicePlatform,
 ) -> Result<PairingInfo, String> {
     state
         .service
-        .pair_ios_device(name)
+        .pair_bridge_device(name, platform)
         .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn queue_for_phone(
+    state: State<'_, DesktopState>,
+    device_id: Uuid,
+    paths: Vec<String>,
+) -> Result<Vec<OutboxItem>, String> {
+    state
+        .service
+        .queue_for_phone(device_id, paths.into_iter().map(PathBuf::from).collect())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_outbox(state: State<'_, DesktopState>) -> Result<Vec<OutboxItem>, String> {
+    state.service.list_outbox().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_outbox_item(state: State<'_, DesktopState>, id: Uuid) -> Result<bool, String> {
+    state
+        .service
+        .remove_outbox_item(id)
         .map_err(|e| e.to_string())
 }
 

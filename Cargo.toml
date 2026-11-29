@@ -42,6 +42,7 @@ iroh = "1.5"
 iroh-blobs = "0.105"
 iroh-tickets = "1.0"
 mdns-sd = "0.13"
+if-addrs = "0.13"
 
 # HTTP server & client (rustls avoids OpenSSL system deps)
 axum = { version = "0.8", features = ["multipart"] }
@@ -87,6 +88,7 @@ anyhow = "1"
 # Desktop & CLI utilities
 arboard = "3"
 directories = "5"
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 clap = { version = "4", features = ["derive"] }
 
 # Dev / testing

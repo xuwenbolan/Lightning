@@ -11,9 +11,9 @@ use lightning_net::{
 };
 use lightning_proto::{
     ArchiveEncryption, ChannelKind, ClipboardItem, ClipboardKind, ControlMessage, DeviceCode,
-    DevicePlatform, DevicePresence, LightningTicket, ShareControlScope, ShareMode, SharePolicy,
-    ShareRecord, ShareStatus, SizeBucket, TelemetryEvent, TransferDirection, TransferProgressEvent,
-    TransferState, TrustedDevice,
+    DevicePlatform, DevicePresence, LightningTicket, OutboxItem, ShareControlScope, ShareMode,
+    SharePolicy, ShareRecord, ShareStatus, SizeBucket, TelemetryEvent, TransferDirection,
+    TransferProgressEvent, TransferState, TrustedDevice,
 };
 use lightning_storage::{OpenListConfig, OpenListWebDavBackend, StateDb, StorageBackend};
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,10 @@ pub enum AppEvent {
     DevicePresence {
         devices: Vec<DevicePresence>,
     },
+    /// The queue of files waiting for phones changed (queued, downloaded or removed).
+    OutboxUpdated {
+        items: Vec<OutboxItem>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +104,18 @@ pub struct PairingInfo {
     pub tls_enabled: bool,
     pub tls_fingerprint: Option<String>,
     pub local_host_hint: String,
+    /// One link per LAN address. Opening a link on the phone pairs it: the token rides in the
+    /// URL fragment, which the browser never sends to the server.
+    pub pair_links: Vec<PairLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairLink {
+    /// Address shown to the user, e.g. `192.168.1.23:53318`.
+    pub address: String,
+    pub url: String,
+    /// QR code of `url`, as an SVG document.
+    pub qr_svg: String,
 }
 
 #[derive(Debug)]
@@ -363,6 +379,38 @@ impl BridgeDelegate for CoreBridgeDelegate {
             error: None,
             updated_at: Utc::now(),
             local_path: Some(saved_path),
+        };
+        let _ = self.db.upsert_transfer(&ev);
+        let _ = self.events.send(AppEvent::TransferProgress(ev));
+    }
+
+    async fn list_outbox(&self, device: &TrustedDevice) -> Vec<OutboxItem> {
+        self.db.list_outbox(Some(device.id)).unwrap_or_default()
+    }
+
+    async fn on_outbox_download(&self, _device: &TrustedDevice, item: &OutboxItem) {
+        let Ok(Some(mut current)) = self.db.get_outbox(item.id) else {
+            return;
+        };
+        current.downloads += 1;
+        current.last_downloaded_at = Some(Utc::now());
+        let _ = self.db.upsert_outbox(&current);
+        if let Ok(items) = self.db.list_outbox(None) {
+            let _ = self.events.send(AppEvent::OutboxUpdated { items });
+        }
+        let ev = TransferProgressEvent {
+            task_id: Uuid::new_v4(),
+            direction: TransferDirection::Send,
+            name: current.name,
+            bytes_done: current.size_bytes,
+            total_bytes: current.size_bytes,
+            speed_bps: 0,
+            channel: ChannelKind::LanBridge,
+            rtt_ms: None,
+            state: TransferState::Completed,
+            error: None,
+            updated_at: Utc::now(),
+            local_path: (!current.is_temp_archive).then(|| current.path.clone()),
         };
         let _ = self.db.upsert_transfer(&ev);
         let _ = self.events.send(AppEvent::TransferProgress(ev));
@@ -1077,13 +1125,23 @@ impl LightningService {
     }
 
     pub async fn pair_ios_device(&self, name: String) -> anyhow::Result<PairingInfo> {
+        self.pair_bridge_device(name, DevicePlatform::Ios).await
+    }
+
+    /// Pair a phone that reaches this desktop over the LAN bridge (iPhone via Shortcuts or the
+    /// web page, Android via the web page). The returned token is shown once and never stored.
+    pub async fn pair_bridge_device(
+        &self,
+        name: String,
+        platform: DevicePlatform,
+    ) -> anyhow::Result<PairingInfo> {
         let token = lightning_crypto::generate_pairing_token();
         let key = lightning_crypto::derive_device_key(&token);
         let key_hex = hex::encode(key);
         let device = TrustedDevice {
             id: Uuid::new_v4(),
             name,
-            platform: DevicePlatform::Ios,
+            platform,
             iroh_node_id: None,
             bridge_token_hash: Some(lightning_crypto::hash_token(&token)),
             bridge_key_hex: Some(key_hex.clone()),
@@ -1111,6 +1169,28 @@ impl LightningService {
             format!("{host_label}.local")
         };
 
+        let scheme = if tls_enabled { "https" } else { "http" };
+        let mut hosts: Vec<String> = crate::lan::lan_ipv4_addresses()
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect();
+        if hosts.is_empty() {
+            hosts.push(host_hint.clone());
+        }
+        let pair_links = hosts
+            .into_iter()
+            .map(|host| {
+                let address = format!("{host}:{port}");
+                let url = format!("{scheme}://{address}/#token={token}");
+                let qr_svg = crate::lan::qr_svg(&url)?;
+                Ok(PairLink {
+                    address,
+                    url,
+                    qr_svg,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
         Ok(PairingInfo {
             device,
             bearer_token: token,
@@ -1119,7 +1199,94 @@ impl LightningService {
             tls_enabled,
             tls_fingerprint,
             local_host_hint: host_hint,
+            pair_links,
         })
+    }
+
+    // --- Outbox: files waiting for a bridge-paired phone to download ---
+
+    /// Queue files for a phone. Each file becomes one item; each folder is zipped into one item.
+    pub async fn queue_for_phone(
+        &self,
+        device_id: Uuid,
+        paths: Vec<PathBuf>,
+    ) -> anyhow::Result<Vec<OutboxItem>> {
+        let device = self
+            .db
+            .find_device_by_id(device_id)?
+            .ok_or_else(|| anyhow::anyhow!("device not found"))?;
+        anyhow::ensure!(
+            device.bridge_token_hash.is_some(),
+            "{} is not paired as a phone",
+            device.name
+        );
+        let archive_dir = self.data_dir.join("outbox");
+        let mut queued = Vec::new();
+        for path in paths {
+            let meta = tokio::fs::metadata(&path).await?;
+            let base_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let id = Uuid::new_v4();
+            let (serve_path, name, is_temp_archive) = if meta.is_dir() {
+                tokio::fs::create_dir_all(&archive_dir).await?;
+                let zip_path = archive_dir.join(format!("{id}.zip"));
+                let src = vec![path.clone()];
+                let dest = zip_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    lightning_storage::pack_paths_to_zip(&src, &dest)
+                })
+                .await??;
+                (zip_path, format!("{base_name}.zip"), true)
+            } else {
+                (path.clone(), base_name, false)
+            };
+            let size_bytes = tokio::fs::metadata(&serve_path).await?.len();
+            let item = OutboxItem {
+                id,
+                target_device_id: device.id,
+                name,
+                size_bytes,
+                path: serve_path,
+                is_temp_archive,
+                downloads: 0,
+                last_downloaded_at: None,
+                created_at: Utc::now(),
+            };
+            self.db.upsert_outbox(&item)?;
+            queued.push(item);
+        }
+        self.emit_outbox();
+        Ok(queued)
+    }
+
+    /// Everything queued for phones, newest first.
+    pub fn list_outbox(&self) -> anyhow::Result<Vec<OutboxItem>> {
+        Ok(self.db.list_outbox(None)?)
+    }
+
+    pub fn remove_outbox_item(&self, id: Uuid) -> anyhow::Result<bool> {
+        let Some(item) = self.db.get_outbox(id)? else {
+            return Ok(false);
+        };
+        self.discard_outbox_item(&item)?;
+        self.emit_outbox();
+        Ok(true)
+    }
+
+    fn discard_outbox_item(&self, item: &OutboxItem) -> anyhow::Result<()> {
+        if item.is_temp_archive {
+            let _ = std::fs::remove_file(&item.path);
+        }
+        self.db.delete_outbox(item.id)?;
+        Ok(())
+    }
+
+    fn emit_outbox(&self) {
+        if let Ok(items) = self.db.list_outbox(None) {
+            let _ = self.events.send(AppEvent::OutboxUpdated { items });
+        }
     }
 
     pub fn add_trusted_desktop(
@@ -1251,6 +1418,14 @@ impl LightningService {
             if let Some(ref node_id) = dev.iroh_node_id {
                 self.authorizer.remove_trusted_node(node_id);
             }
+        }
+        // Files queued for a removed phone can never be fetched again.
+        let queued = self.db.list_outbox(Some(id))?;
+        for item in &queued {
+            self.discard_outbox_item(item)?;
+        }
+        if !queued.is_empty() {
+            self.emit_outbox();
         }
         Ok(self.db.remove_device(id)?)
     }
@@ -1518,6 +1693,71 @@ mod tests {
         let json = serde_json::to_value(&ev).unwrap();
         assert_eq!(json["event"], "device_presence");
         assert_eq!(json["devices"][0]["channel"], "lan_direct");
+    }
+
+    #[tokio::test]
+    async fn android_pairing_and_phone_outbox_lifecycle() {
+        let lookup = MemoryLookup::new();
+        let dir = tempdir().unwrap();
+        let svc = start_desktop(&lookup, dir.path(), "Desk").await;
+        let mut events = svc.subscribe();
+
+        let info = svc
+            .pair_bridge_device("Realme Neo8".into(), DevicePlatform::Android)
+            .await
+            .unwrap();
+        assert_eq!(info.device.platform, DevicePlatform::Android);
+        assert!(!info.pair_links.is_empty());
+        for link in &info.pair_links {
+            assert!(link
+                .url
+                .ends_with(&format!("/#token={}", info.bearer_token)));
+            assert!(link.qr_svg.contains("<svg"));
+        }
+
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("album")).unwrap();
+        std::fs::write(src.join("note.txt"), "hi").unwrap();
+        std::fs::write(src.join("album").join("a.jpg"), "jpg").unwrap();
+        let queued = svc
+            .queue_for_phone(
+                info.device.id,
+                vec![src.join("note.txt"), src.join("album")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].name, "note.txt");
+        assert_eq!(queued[0].size_bytes, 2);
+        assert!(!queued[0].is_temp_archive);
+        let zip = &queued[1];
+        assert_eq!(zip.name, "album.zip");
+        assert!(zip.is_temp_archive && zip.path.exists());
+        let outbox_event = loop {
+            if let AppEvent::OutboxUpdated { items } = events.recv().await.unwrap() {
+                break items;
+            }
+        };
+        assert_eq!(outbox_event.len(), 2);
+
+        // Only bridge-paired phones can have a queue.
+        let desktop = svc
+            .add_trusted_desktop("Mac".into(), DevicePlatform::MacOs, "node".into())
+            .unwrap();
+        assert!(svc
+            .queue_for_phone(desktop.id, vec![src.join("note.txt")])
+            .await
+            .is_err());
+
+        // Removing an item never deletes the user's own file, only archives we built.
+        assert!(svc.remove_outbox_item(queued[0].id).unwrap());
+        assert!(src.join("note.txt").exists());
+        assert_eq!(svc.list_outbox().unwrap().len(), 1);
+
+        // Unpairing the phone drops its queue and the archive.
+        svc.remove_device(info.device.id).unwrap();
+        assert!(svc.list_outbox().unwrap().is_empty());
+        assert!(!zip.path.exists());
     }
 
     #[tokio::test]

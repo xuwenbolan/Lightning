@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
 use lightning_core::{init_logging, AppConfig, LightningService};
-use lightning_proto::{ArchiveEncryption, ShareMode, SharePolicy};
+use lightning_proto::{ArchiveEncryption, DevicePlatform, ShareMode, SharePolicy};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -59,8 +59,13 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Pair a new iOS device and print Bearer Token + Shortcut endpoint info
-    PairIos { name: String },
+    /// Pair a phone over the LAN bridge and print its pairing link + Bearer Token
+    PairIos {
+        name: String,
+        /// Pair an Android phone (uses the bridge web page) instead of an iPhone
+        #[arg(long)]
+        android: bool,
+    },
     /// Run headless daemon (P2P seeding + LAN Bridge for iOS Shortcuts)
     Daemon,
     /// Show node ID, active shares, and trusted devices
@@ -143,11 +148,19 @@ async fn run(svc: &LightningService, command: Commands) -> Result<()> {
                 println!("  - {}", f.display());
             }
         }
-        Commands::PairIos { name } => {
-            let info = svc.pair_ios_device(name).await?;
+        Commands::PairIos { name, android } => {
+            let platform = if android {
+                DevicePlatform::Android
+            } else {
+                DevicePlatform::Ios
+            };
+            let info = svc.pair_bridge_device(name, platform).await?;
             let scheme = if info.tls_enabled { "https" } else { "http" };
-            println!("📱 iOS Device Paired: {}", info.device.name);
+            println!("📱 Phone Paired: {}", info.device.name);
             println!("Device ID    : {}", info.device.id);
+            for link in &info.pair_links {
+                println!("Pair link    : {} (open on the phone)", link.url);
+            }
             println!(
                 "LAN URL      : {scheme}://{}:{}",
                 info.local_host_hint, info.bridge_port

@@ -22,6 +22,7 @@ pub enum DevicePlatform {
     Windows,
     MacOs,
     Ios,
+    Android,
     Linux,
     Unknown,
 }
@@ -34,6 +35,8 @@ impl DevicePlatform {
             Self::MacOs
         } else if cfg!(target_os = "ios") {
             Self::Ios
+        } else if cfg!(target_os = "android") {
+            Self::Android
         } else if cfg!(target_os = "linux") {
             Self::Linux
         } else {

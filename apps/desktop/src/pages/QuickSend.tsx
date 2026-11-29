@@ -18,7 +18,7 @@ import {
   type TrustedDevice,
 } from "@/lib/tauri";
 import { dictionaries, type SupportedLocale } from "@/lib/i18n";
-import { canPushTo, deviceStatus, fileIcon, platformIcon } from "@/lib/present";
+import { canPushTo, deviceStatus, fileIcon, isPhone, platformIcon } from "@/lib/present";
 import { shortcut } from "@/lib/utils";
 
 /** Explorer / Finder "Send with Lightning": the paths arrive by event; pick a device or make a link. */
@@ -79,7 +79,11 @@ export function QuickSend({
     setBusy(device.id);
     setError(null);
     try {
-      await api.sendToDevice(device.id, paths);
+      if (isPhone(device)) {
+        await api.queueForPhone(device.id, paths);
+      } else {
+        await api.sendToDevice(device.id, paths);
+      }
       setSentTo(device.name);
     } catch (e) {
       setError(String(e));
@@ -96,7 +100,7 @@ export function QuickSend({
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const targets = devices.filter(canPushTo);
+  const targets = devices.filter((d) => canPushTo(d) || isPhone(d));
 
   return (
     <div className="lt-app lt-popup" style={{ padding: "16px 16px 0" }} data-tauri-drag-region>
@@ -128,14 +132,18 @@ export function QuickSend({
                 {targets.map((device) => {
                   const Icon = platformIcon(device.platform);
                   const st = deviceStatus(t, locale, device, presence[device.id]);
-                  const online = !!presence[device.id]?.online;
+                  const phone = isPhone(device);
+                  const ready = phone || !!presence[device.id]?.online;
                   return (
                     <button
                       key={device.id}
                       type="button"
                       className="lt-tile"
-                      data-armed={online}
-                      disabled={!online || !!busy}
+                      data-armed={ready}
+                      disabled={!ready || !!busy}
+                      title={
+                        phone ? t.devicePhoneQueueHint.replace("{name}", device.name) : undefined
+                      }
                       onClick={() => sendTo(device)}
                     >
                       <Icon />
@@ -152,7 +160,7 @@ export function QuickSend({
                             className="inline-flex items-center gap-1"
                           >
                             <Check strokeWidth={2.5} />
-                            {t.deviceSent}
+                            {phone ? t.deviceQueued : t.deviceSent}
                           </span>
                         ) : (
                           <>

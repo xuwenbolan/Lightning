@@ -29,7 +29,7 @@ export function channelLabel(t: Dictionary, channel: ChannelKind): string {
 }
 
 export function platformIcon(platform: TrustedDevice["platform"]): LucideIcon {
-  if (platform === "ios") return Smartphone;
+  if (platform === "ios" || platform === "android") return Smartphone;
   if (platform === "mac_os") return Laptop;
   return Monitor;
 }
@@ -39,14 +39,21 @@ export function platformLabel(t: Dictionary, platform: TrustedDevice["platform"]
     windows: t.platformWindows,
     mac_os: t.platformMac,
     ios: t.platformIos,
+    android: t.platformAndroid,
     linux: t.platformLinux,
     unknown: t.platformUnknown,
   };
   return map[platform] ?? t.platformUnknown;
 }
 
-/** iPhones reach us through Shortcuts over the LAN bridge; they cannot be pushed to. */
+/** Desktops run a P2P node, so files can be pushed to them directly. */
 export const canPushTo = (device: TrustedDevice) => !!device.iroh_node_id;
+
+/**
+ * Phones reach us over the LAN bridge (browser page or Shortcuts) and have no P2P node. Sending
+ * to one queues the files; the phone downloads them when the user taps Download.
+ */
+export const isPhone = (device: TrustedDevice) => !device.iroh_node_id;
 
 export type DeviceStatus = { tone: "ok" | "off"; text: string };
 

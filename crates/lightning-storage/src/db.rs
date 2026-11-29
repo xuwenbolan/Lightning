@@ -1,7 +1,7 @@
 use crate::StorageError;
 use chrono::{DateTime, Utc};
 use lightning_proto::{
-    ClipboardItem, ShareRecord, ShareStatus, TransferProgressEvent, TrustedDevice,
+    ClipboardItem, OutboxItem, ShareRecord, ShareStatus, TransferProgressEvent, TrustedDevice,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -78,6 +78,13 @@ impl StateDb {
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS bridge_outbox (
+                id TEXT PRIMARY KEY,
+                target_device_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_outbox_target ON bridge_outbox(target_device_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_clipboard_created ON clipboard_history(pinned DESC, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_shares_status ON shares(status, created_at DESC);
             "#,
@@ -405,6 +412,74 @@ impl StateDb {
         )?;
         Ok(n > 0)
     }
+
+    // --- Bridge Outbox (desktop -> phone) ---
+
+    pub fn upsert_outbox(&self, item: &OutboxItem) -> Result<(), StorageError> {
+        let json = serde_json::to_string(item)?;
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO bridge_outbox (id, target_device_id, payload_json, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                target_device_id = excluded.target_device_id,
+                payload_json = excluded.payload_json
+            "#,
+            params![
+                item.id.to_string(),
+                item.target_device_id.to_string(),
+                json,
+                item.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Queued items, newest first; only those for `target` when given.
+    pub fn list_outbox(&self, target: Option<Uuid>) -> Result<Vec<OutboxItem>, StorageError> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let rows: Vec<String> = match target {
+            Some(id) => {
+                let mut stmt = conn.prepare(
+                    "SELECT payload_json FROM bridge_outbox WHERE target_device_id = ?1 ORDER BY created_at DESC",
+                )?;
+                let rows = stmt.query_map(params![id.to_string()], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<_, _>>()?
+            }
+            None => {
+                let mut stmt = conn
+                    .prepare("SELECT payload_json FROM bridge_outbox ORDER BY created_at DESC")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<_, _>>()?
+            }
+        };
+        rows.iter()
+            .map(|json| serde_json::from_str(json).map_err(StorageError::from))
+            .collect()
+    }
+
+    pub fn get_outbox(&self, id: Uuid) -> Result<Option<OutboxItem>, StorageError> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM bridge_outbox WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|j| serde_json::from_str(&j).map_err(StorageError::from))
+            .transpose()
+    }
+
+    pub fn delete_outbox(&self, id: Uuid) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let n = conn.execute(
+            "DELETE FROM bridge_outbox WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -435,6 +510,40 @@ mod tests {
         let found = db.find_device_by_token(&token).unwrap().expect("found");
         assert_eq!(found.name, "My iPhone");
         assert!(db.find_device_by_token("bad").unwrap().is_none());
+    }
+
+    #[test]
+    fn outbox_is_scoped_per_device() {
+        let db = StateDb::open_in_memory().unwrap();
+        let phone_a = Uuid::new_v4();
+        let phone_b = Uuid::new_v4();
+        let item = |target: Uuid, name: &str| OutboxItem {
+            id: Uuid::new_v4(),
+            target_device_id: target,
+            name: name.into(),
+            size_bytes: 3,
+            path: "/tmp/x".into(),
+            is_temp_archive: false,
+            downloads: 0,
+            last_downloaded_at: None,
+            created_at: Utc::now(),
+        };
+        let a = item(phone_a, "a.txt");
+        db.upsert_outbox(&a).unwrap();
+        db.upsert_outbox(&item(phone_b, "b.txt")).unwrap();
+
+        assert_eq!(db.list_outbox(None).unwrap().len(), 2);
+        let only_a = db.list_outbox(Some(phone_a)).unwrap();
+        assert_eq!(only_a, vec![a.clone()]);
+
+        let mut updated = a.clone();
+        updated.downloads = 1;
+        db.upsert_outbox(&updated).unwrap();
+        assert_eq!(db.get_outbox(a.id).unwrap().unwrap().downloads, 1);
+
+        assert!(db.delete_outbox(a.id).unwrap());
+        assert!(db.get_outbox(a.id).unwrap().is_none());
+        assert!(!db.delete_outbox(a.id).unwrap());
     }
 
     #[test]

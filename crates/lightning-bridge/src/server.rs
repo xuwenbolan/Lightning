@@ -3,8 +3,8 @@ use crate::tls::load_or_generate_tls;
 use crate::web_ui::LAN_WEB_HTML;
 use async_trait::async_trait;
 use axum::{
-    body::Bytes,
-    extract::{DefaultBodyLimit, Multipart, Query, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Multipart, Path as UrlPath, Query, State},
     http::{header, HeaderMap, Method, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -14,7 +14,7 @@ use chrono::Utc;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
 use hyper_util::service::TowerToHyperService;
-use lightning_proto::{ClipboardItem, ClipboardKind, TrustedDevice};
+use lightning_proto::{ClipboardItem, ClipboardKind, OutboxItem, TrustedDevice};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -32,6 +32,9 @@ use uuid::Uuid;
 pub const E2EE_CONTENT_TYPE: &str = "application/vnd.lightning.e2ee";
 const MAX_CLOCK_SKEW_SECS: i64 = 60;
 const NONCE_TTL: Duration = Duration::from_secs(120);
+/// How long a one-time outbox download link stays valid. Long enough to tap through the
+/// browser's download prompt, short enough that a leaked URL is useless.
+const DOWNLOAD_LINK_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -85,6 +88,19 @@ pub trait BridgeDelegate: Send + Sync {
         saved_path: PathBuf,
         bytes: u64,
     );
+    /// Files the desktop queued for `device`, newest first.
+    async fn list_outbox(&self, _device: &TrustedDevice) -> Vec<OutboxItem> {
+        Vec::new()
+    }
+    /// One queued item, only if it belongs to `device`.
+    async fn get_outbox_item(&self, device: &TrustedDevice, id: Uuid) -> Option<OutboxItem> {
+        self.list_outbox(device)
+            .await
+            .into_iter()
+            .find(|item| item.id == id)
+    }
+    /// Called when `device` starts downloading a queued item.
+    async fn on_outbox_download(&self, _device: &TrustedDevice, _item: &OutboxItem) {}
 }
 
 #[derive(Default)]
@@ -107,6 +123,44 @@ impl NonceReplayCache {
     }
 }
 
+/// One-time download links for outbox items. A browser download cannot carry an
+/// `Authorization` header, so the page asks for a short-lived single-use URL instead.
+#[derive(Default)]
+struct DownloadLinks {
+    links: Mutex<HashMap<String, DownloadLink>>,
+}
+
+struct DownloadLink {
+    device_id: Uuid,
+    item_id: Uuid,
+    expires: Instant,
+}
+
+impl DownloadLinks {
+    fn issue(&self, device_id: Uuid, item_id: Uuid) -> String {
+        let token = lightning_crypto::generate_pairing_token();
+        let mut map = self.links.lock().expect("download links lock");
+        let now = Instant::now();
+        map.retain(|_, link| link.expires > now);
+        map.insert(
+            token.clone(),
+            DownloadLink {
+                device_id,
+                item_id,
+                expires: now + DOWNLOAD_LINK_TTL,
+            },
+        );
+        token
+    }
+
+    /// Consumes `token`; returns the device it was issued to if it is fresh and for `item_id`.
+    fn redeem(&self, token: &str, item_id: Uuid) -> Option<Uuid> {
+        let mut map = self.links.lock().expect("download links lock");
+        let link = map.remove(token)?;
+        (link.item_id == item_id && link.expires > Instant::now()).then_some(link.device_id)
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     delegate: Arc<dyn BridgeDelegate>,
@@ -114,6 +168,7 @@ struct AppState {
     allow_insecure_http_bearer: bool,
     tls_fingerprint: Option<String>,
     nonces: Arc<NonceReplayCache>,
+    download_links: Arc<DownloadLinks>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +189,38 @@ struct HealthResponse {
     protocol: &'static str,
     tls_enabled: bool,
     tls_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OutboxEntry {
+    id: Uuid,
+    name: String,
+    size_bytes: u64,
+    downloads: u32,
+    created_at: chrono::DateTime<Utc>,
+}
+
+impl From<OutboxItem> for OutboxEntry {
+    fn from(item: OutboxItem) -> Self {
+        // Deliberately drops `path`: the phone never learns where the file lives on the desktop.
+        Self {
+            id: item.id,
+            name: item.name,
+            size_bytes: item.size_bytes,
+            downloads: item.downloads,
+            created_at: item.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct OutboxLinkResponse {
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadQuery {
+    t: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,6 +266,7 @@ pub fn build_router(
         allow_insecure_http_bearer,
         tls_fingerprint,
         nonces: Arc::new(NonceReplayCache::default()),
+        download_links: Arc::new(DownloadLinks::default()),
     };
     Router::new()
         .route("/", get(index_handler))
@@ -188,6 +276,9 @@ pub fn build_router(
             get(get_clipboard_handler).post(post_clipboard_handler),
         )
         .route("/api/v1/files", post(upload_files_handler))
+        .route("/api/v1/outbox", get(list_outbox_handler))
+        .route("/api/v1/outbox/{id}/link", post(outbox_link_handler))
+        .route("/api/v1/outbox/{id}/download", get(outbox_download_handler))
         .layer(DefaultBodyLimit::disable())
         .layer(
             CorsLayer::new()
@@ -595,6 +686,106 @@ async fn upload_files_handler(
     Ok(Json(UploadResponse { saved_files }))
 }
 
+async fn list_outbox_handler(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Json<Vec<OutboxEntry>>, StatusCode> {
+    let (device, _) = authenticate(&headers, &method, &uri, b"", &state).await?;
+    let items = state.delegate.list_outbox(&device).await;
+    Ok(Json(items.into_iter().map(OutboxEntry::from).collect()))
+}
+
+async fn outbox_link_handler(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<Uuid>,
+) -> Result<Json<OutboxLinkResponse>, StatusCode> {
+    let (device, _) = authenticate(&headers, &method, &uri, b"", &state).await?;
+    state
+        .delegate
+        .get_outbox_item(&device, id)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let token = state.download_links.issue(device.id, id);
+    Ok(Json(OutboxLinkResponse {
+        url: format!("/api/v1/outbox/{id}/download?t={token}"),
+    }))
+}
+
+/// Streams a queued file. Authenticated either by a one-time link token (`?t=`, for browser
+/// downloads) or by the usual headers (for scripted clients such as iOS Shortcuts).
+async fn outbox_download_handler(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<Uuid>,
+    Query(query): Query<DownloadQuery>,
+) -> Result<Response, StatusCode> {
+    let device = match query.t.as_deref() {
+        Some(token) => {
+            let device_id = state
+                .download_links
+                .redeem(token, id)
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            state
+                .delegate
+                .find_device_by_id(device_id)
+                .await
+                .ok_or(StatusCode::UNAUTHORIZED)?
+        }
+        None => authenticate(&headers, &method, &uri, b"", &state).await?.0,
+    };
+    let item = state
+        .delegate
+        .get_outbox_item(&device, id)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let file = tokio::fs::File::open(&item.path)
+        .await
+        .map_err(|_| StatusCode::GONE)?;
+    let len = file.metadata().await.map_err(|_| StatusCode::GONE)?.len();
+    state.delegate.on_outbox_download(&device, &item).await;
+
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::CONTENT_DISPOSITION, content_disposition(&item.name))
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// `attachment` with an ASCII fallback name plus the RFC 5987 UTF-8 name, so Chinese file
+/// names survive the download.
+fn content_disposition(name: &str) -> String {
+    let safe = sanitize_filename(name);
+    let ascii: String = safe
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' && c != ';' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut encoded = String::new();
+    for b in safe.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
 fn sanitize_filename(raw: &str) -> String {
     let base = Path::new(raw)
         .components()
@@ -655,6 +846,8 @@ mod tests {
         save_dir: PathBuf,
         latest: Mutex<Option<ClipboardItem>>,
         uploaded: Mutex<Vec<(String, u64)>>,
+        outbox: Vec<OutboxItem>,
+        served: Mutex<Vec<Uuid>>,
     }
 
     #[async_trait]
@@ -691,6 +884,165 @@ mod tests {
         ) {
             self.uploaded.lock().unwrap().push((file_name, bytes));
         }
+        async fn list_outbox(&self, device: &TrustedDevice) -> Vec<OutboxItem> {
+            self.outbox
+                .iter()
+                .filter(|i| i.target_device_id == device.id)
+                .cloned()
+                .collect()
+        }
+        async fn on_outbox_download(&self, _device: &TrustedDevice, item: &OutboxItem) {
+            self.served.lock().unwrap().push(item.id);
+        }
+    }
+
+    fn test_device(token: &str) -> TrustedDevice {
+        TrustedDevice {
+            id: Uuid::new_v4(),
+            name: "Realme Neo8".into(),
+            platform: DevicePlatform::Android,
+            iroh_node_id: None,
+            bridge_token_hash: Some(lightning_crypto::hash_token(token)),
+            bridge_key_hex: Some(hex::encode(lightning_crypto::derive_device_key(token))),
+            auto_accept_files: true,
+            sync_clipboard: true,
+            last_seen_at: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn outbox_item(target: Uuid, name: &str, path: PathBuf) -> OutboxItem {
+        OutboxItem {
+            id: Uuid::new_v4(),
+            target_device_id: target,
+            name: name.into(),
+            size_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+            path,
+            is_temp_archive: false,
+            downloads: 0,
+            last_downloaded_at: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_one_time_links_and_device_scoping() {
+        let dir = tempdir().unwrap();
+        let token = lightning_crypto::generate_pairing_token();
+        let device = test_device(&token);
+        let file_path = dir.path().join("secret-location.txt");
+        std::fs::write(&file_path, "hello phone").unwrap();
+        let mine = outbox_item(device.id, "照片 1.txt", file_path.clone());
+        let someone_elses = outbox_item(Uuid::new_v4(), "other.txt", file_path.clone());
+
+        let delegate = Arc::new(MockDelegate {
+            token: token.clone(),
+            device: device.clone(),
+            save_dir: dir.path().to_path_buf(),
+            latest: Mutex::new(None),
+            uploaded: Mutex::new(Vec::new()),
+            outbox: vec![mine.clone(), someone_elses.clone()],
+            served: Mutex::new(Vec::new()),
+        });
+        let handle = start_bridge(
+            BridgeStartOptions {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                enable_mdns: false,
+                enable_tls: false,
+                tls_cert_dir: None,
+                allow_insecure_http_bearer: true,
+            },
+            "0.1.0",
+            delegate.clone(),
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.local_addr);
+        let client = reqwest::Client::new();
+
+        // Listing needs auth, shows only this device's items, and never leaks the desktop path.
+        let unauth = client
+            .get(format!("{base}/api/v1/outbox"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+        let list = client
+            .get(format!("{base}/api/v1/outbox"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(list.contains(&mine.id.to_string()));
+        assert!(!list.contains(&someone_elses.id.to_string()));
+        assert!(!list.contains("secret-location"));
+
+        // Another device's item can't get a link.
+        let foreign = client
+            .post(format!("{base}/api/v1/outbox/{}/link", someone_elses.id))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), 404);
+
+        // A one-time link downloads exactly once, with the UTF-8 name preserved.
+        let link: serde_json::Value = client
+            .post(format!("{base}/api/v1/outbox/{}/link", mine.id))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let url = format!("{base}{}", link["url"].as_str().unwrap());
+        let first = client.get(&url).send().await.unwrap();
+        assert_eq!(first.status(), 200);
+        let disposition = first.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(disposition.contains("filename*=UTF-8''%E7%85%A7%E7%89%87%201.txt"));
+        assert_eq!(first.text().await.unwrap(), "hello phone");
+        let replay = client.get(&url).send().await.unwrap();
+        assert_eq!(replay.status(), 401);
+
+        // A link for one item can't be spent on another.
+        let link: serde_json::Value = client
+            .post(format!("{base}/api/v1/outbox/{}/link", mine.id))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let t = link["url"].as_str().unwrap().split("?t=").nth(1).unwrap();
+        let swapped = client
+            .get(format!(
+                "{base}/api/v1/outbox/{}/download?t={t}",
+                someone_elses.id
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(swapped.status(), 401);
+
+        // Scripted clients can download with the normal auth header instead of a link.
+        let direct = client
+            .get(format!("{base}/api/v1/outbox/{}/download", mine.id))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(direct.status(), 200);
+
+        assert_eq!(*delegate.served.lock().unwrap(), vec![mine.id, mine.id]);
+        handle.shutdown();
     }
 
     #[tokio::test]
@@ -717,6 +1069,8 @@ mod tests {
             save_dir: dir.path().to_path_buf(),
             latest: Mutex::new(None),
             uploaded: Mutex::new(Vec::new()),
+            outbox: Vec::new(),
+            served: Mutex::new(Vec::new()),
         });
 
         // 1. Non-TLS HTTP mode with default `allow_insecure_http_bearer = false`

@@ -129,7 +129,7 @@ export interface ClipboardItem {
   created_at: string;
 }
 
-export type DevicePlatform = "windows" | "mac_os" | "ios" | "linux" | "unknown";
+export type DevicePlatform = "windows" | "mac_os" | "ios" | "android" | "linux" | "unknown";
 
 export interface TrustedDevice {
   id: string;
@@ -164,7 +164,28 @@ export type AppEvent =
       suggest_openlist: boolean;
     }
   | { event: "update_ready"; version: string }
-  | { event: "device_presence"; devices: DevicePresence[] };
+  | { event: "device_presence"; devices: DevicePresence[] }
+  | { event: "outbox_updated"; items: OutboxItem[] };
+
+/** A file queued for a bridge-paired phone (mirrors `lightning_proto::OutboxItem`). */
+export interface OutboxItem {
+  id: string;
+  target_device_id: string;
+  name: string;
+  size_bytes: number;
+  path: string;
+  is_temp_archive: boolean;
+  downloads: number;
+  last_downloaded_at: string | null;
+  created_at: string;
+}
+
+/** Mirrors `lightning_core::PairLink`. */
+export interface PairLink {
+  address: string;
+  url: string;
+  qr_svg: string;
+}
 
 export interface PairingInfo {
   device: TrustedDevice;
@@ -174,6 +195,7 @@ export interface PairingInfo {
   tls_enabled: boolean;
   tls_fingerprint: string | null;
   local_host_hint: string;
+  pair_links: PairLink[];
 }
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -305,8 +327,18 @@ export const api = {
   async deleteClipboard(id: string): Promise<boolean> {
     return invoke<boolean>("delete_clipboard", { id });
   },
-  async pairIosDevice(name: string): Promise<PairingInfo> {
-    return invoke<PairingInfo>("pair_ios_device", { name });
+  async pairBridgeDevice(name: string, platform: "ios" | "android"): Promise<PairingInfo> {
+    return invoke<PairingInfo>("pair_bridge_device", { name, platform });
+  },
+  async queueForPhone(deviceId: string, paths: string[]): Promise<OutboxItem[]> {
+    return invoke<OutboxItem[]>("queue_for_phone", { deviceId, paths });
+  },
+  async listOutbox(): Promise<OutboxItem[]> {
+    if (!isTauri()) return [];
+    return invoke<OutboxItem[]>("list_outbox");
+  },
+  async removeOutboxItem(id: string): Promise<boolean> {
+    return invoke<boolean>("remove_outbox_item", { id });
   },
   async listDevices(): Promise<TrustedDevice[]> {
     if (!isTauri()) return [];

@@ -39,7 +39,7 @@ import {
   type TrustedDevice,
 } from "@/lib/tauri";
 import { dictionaries, type Dictionary, type SupportedLocale } from "@/lib/i18n";
-import { canPushTo, deviceStatus, fileIcon, platformIcon } from "@/lib/present";
+import { canPushTo, deviceStatus, fileIcon, isPhone, platformIcon } from "@/lib/present";
 import { formatBytes, isMod, shortcut } from "@/lib/utils";
 
 interface PickedItem {
@@ -208,10 +208,15 @@ export function SendPage({
     setSendError(null);
     setDeviceSends((s) => ({ ...s, [device.id]: { kind: "sending" } }));
     try {
-      await api.sendToDevice(device.id, paths);
+      if (isPhone(device)) {
+        // Phones have no P2P node: queue the files for the phone to download from the bridge page.
+        await api.queueForPhone(device.id, paths);
+      } else {
+        await api.sendToDevice(device.id, paths);
+        onShareCreated();
+      }
       setDeviceSends((s) => ({ ...s, [device.id]: { kind: "sent" } }));
       setItems([]);
-      onShareCreated();
       setTimeout(
         () =>
           setDeviceSends((s) => {
@@ -293,11 +298,11 @@ export function SendPage({
     .filter(Boolean)
     .join(" · ");
 
-  // Devices that can take a push right now come first; iPhones and offline devices after.
+  // Devices that can take files right now come first (online desktops, and phones, whose files
+  // wait in a queue); offline desktops after.
+  const available = (d: TrustedDevice) => isPhone(d) || (!!presence[d.id]?.online && canPushTo(d));
   const sortedDevices = [...devices].sort(
-    (a, b) =>
-      Number(!!presence[b.id]?.online && canPushTo(b)) -
-        Number(!!presence[a.id]?.online && canPushTo(a)) || a.name.localeCompare(b.name),
+    (a, b) => Number(available(b)) - Number(available(a)) || a.name.localeCompare(b.name),
   );
   const onlineCount = devices.filter((d) => presence[d.id]?.online).length;
 
@@ -679,8 +684,9 @@ function DeviceTile({
   onSend: () => void;
 }) {
   const Icon = platformIcon(device.platform);
-  const pushable = canPushTo(device);
-  const online = !!presence?.online;
+  const phone = isPhone(device);
+  // A phone's files are queued, so it can always take them; a desktop must be online.
+  const ready = phone || (canPushTo(device) && !!presence?.online);
   const st = deviceStatus(t, locale, device, presence);
 
   let statusLine: React.ReactNode = (
@@ -700,16 +706,16 @@ function DeviceTile({
     statusLine = (
       <span style={{ color: "var(--ok)" }} className="inline-flex items-center gap-1">
         <Check strokeWidth={2.5} />
-        {t.deviceSent}
+        {phone ? t.deviceQueued : t.deviceSent}
       </span>
     );
   } else if (send?.kind === "error") {
     statusLine = <span className="lt-danger-text lt-truncate">{t.deviceSendFailed}</span>;
   }
 
-  const title = !pushable
-    ? t.deviceIosReceiveHint
-    : !online
+  const title = phone
+    ? t.devicePhoneQueueHint.replace("{name}", device.name)
+    : !ready
       ? t.deviceOfflineHint
       : t.deviceSendHint.replace("{name}", device.name);
 
@@ -717,8 +723,8 @@ function DeviceTile({
     <button
       type="button"
       className="lt-tile"
-      disabled={!pushable || !online}
-      data-armed={armed && pushable && online}
+      disabled={!ready}
+      data-armed={armed && ready}
       title={send?.kind === "error" ? send.text : title}
       onClick={onSend}
     >
