@@ -4,7 +4,7 @@
 
 use crate::control::{BoxFuture, ControlDelegate, LightningControlProtocol, NoopControlDelegate};
 use crate::download::{DownloadOptions, RetryPolicy, ShareSource};
-use crate::node::{DiscoveryConfig, P2pNode, StoreConfig};
+use crate::node::{bind_loopback_tuned, DiscoveryConfig, P2pNode, StoreConfig};
 use crate::parallel::ParallelFetch;
 use crate::progress::{ProgressSink, TransferProgress};
 use crate::serve::{ServeEvent, ServeInfo, ServeObserver};
@@ -12,9 +12,9 @@ use crate::transport::{CongestionControl, TransportTuning};
 use crate::DataAccessAuthorizer;
 use iroh::{
     address_lookup::MemoryLookup,
-    endpoint::{presets, Connection, PathId},
+    endpoint::{Connection, PathId},
     protocol::{AcceptError, ProtocolHandler, Router},
-    Endpoint, RelayMode, SecretKey,
+    SecretKey,
 };
 use iroh_blobs::{
     api::{Store, TempTag},
@@ -319,14 +319,16 @@ async fn test_sender(
         }
     });
 
-    let endpoint = Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::generate())
-        .transport_config(TransportTuning::default().quic_config())
-        .relay_mode(RelayMode::Disabled)
-        .address_lookup(lookup.clone())
-        .bind()
-        .await
-        .unwrap();
+    // On loopback like the nodes it talks to (see `bind_loopback`): bound to every
+    // interface, it would advertise addresses a loopback-bound receiver cannot send to on
+    // macOS and Windows, and every download from it would stall.
+    let endpoint = bind_loopback_tuned(
+        SecretKey::generate(),
+        lookup.clone(),
+        &TransportTuning::default(),
+    )
+    .await
+    .unwrap();
     let passwords = Arc::new(Mutex::new(Vec::new()));
     let gatekeeper = Arc::new(Gatekeeper {
         allow: !matches!(behaviour, Behaviour::Refuse),
@@ -818,12 +820,8 @@ impl ProtocolHandler for Sink {
 }
 
 async fn sink_endpoint(lookup: &MemoryLookup, tuning: TransportTuning) -> Router {
-    let endpoint = Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::generate())
-        .transport_config(tuning.quic_config())
-        .relay_mode(RelayMode::Disabled)
-        .address_lookup(lookup.clone())
-        .bind()
+    // On loopback, so that the path does not depend on the machine (see `bind_loopback`).
+    let endpoint = bind_loopback_tuned(SecretKey::generate(), lookup.clone(), &tuning)
         .await
         .unwrap();
     let router = Router::builder(endpoint)
