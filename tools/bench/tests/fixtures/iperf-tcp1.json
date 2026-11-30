@@ -1,0 +1,102 @@
+{
+ "start": {
+  "connected": [
+   {
+    "socket": 5,
+    "local_host": "127.0.0.1",
+    "local_port": 34158,
+    "remote_host": "127.0.0.1",
+    "remote_port": 5299
+   }
+  ],
+  "version": "iperf 3.18",
+  "system_info": "Linux bench-host 6.12.0 x86_64",
+  "timestamp": {
+   "time": "Sun, 29 Nov 2026 15:00:00 GMT",
+   "timesecs": 1795964400
+  },
+  "connecting_to": {
+   "host": "127.0.0.1",
+   "port": 5299
+  },
+  "tcp_mss_default": 32768,
+  "target_bitrate": 0,
+  "fq_rate": 0,
+  "sock_bufsize": 0,
+  "sndbuf_actual": 16384,
+  "rcvbuf_actual": 131072,
+  "test_start": {
+   "protocol": "TCP",
+   "num_streams": 1,
+   "blksize": 131072,
+   "omit": 0,
+   "duration": 2,
+   "bytes": 0,
+   "blocks": 0,
+   "reverse": 0,
+   "tos": 0,
+   "target_bitrate": 0,
+   "bidir": 0,
+   "fqrate": 0,
+   "interval": 1
+  }
+ },
+ "intervals": [],
+ "end": {
+  "streams": [
+   {
+    "sender": {
+     "socket": 5,
+     "start": 0,
+     "end": 2.001175,
+     "seconds": 2.001175,
+     "bytes": 17103585280,
+     "bits_per_second": 68374171294.36456,
+     "retransmits": 15,
+     "max_snd_cwnd": 1899007,
+     "max_snd_wnd": 6192000,
+     "max_rtt": 33,
+     "min_rtt": 23,
+     "mean_rtt": 28,
+     "sender": true
+    },
+    "receiver": {
+     "socket": 5,
+     "start": 0,
+     "end": 2.001273,
+     "seconds": 2.001175,
+     "bytes": 17103585280,
+     "bits_per_second": 68370823091.102516,
+     "sender": true
+    }
+   }
+  ],
+  "sum_sent": {
+   "start": 0,
+   "end": 2.001175,
+   "seconds": 2.001175,
+   "bytes": 17103585280,
+   "bits_per_second": 68374171294.36456,
+   "retransmits": 15,
+   "sender": true
+  },
+  "sum_received": {
+   "start": 0,
+   "end": 2.001273,
+   "seconds": 2.001273,
+   "bytes": 17103585280,
+   "bits_per_second": 68370823091.102516,
+   "sender": true
+  },
+  "cpu_utilization_percent": {
+   "host_total": 99.53820792724754,
+   "host_user": 0.6033750260850117,
+   "host_system": 98.93473305422786,
+   "remote_total": 62.0884905519904,
+   "remote_user": 2.2942346580083854,
+   "remote_system": 59.79420592698522
+  },
+  "sender_tcp_congestion": "cubic",
+  "receiver_tcp_congestion": "cubic"
+ }
+}

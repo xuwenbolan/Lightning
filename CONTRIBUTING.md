@@ -1,34 +1,48 @@
-# Contributing to Lightning
+# 参与 Lightning 开发
 
-Thanks for helping. This file covers the checks a change has to pass and how a release is
-made. Architecture notes and the rules that keep the security model intact are in
-`CLAUDE.md`; security reports go through `SECURITY.md`, never through a public issue.
+感谢参与。本文说明一个改动要通过哪些检查，以及如何发布。架构说明和维持安全模型的规则在 `CLAUDE.md`；
+安全问题请按 `SECURITY.md` 报告，不要开公开 issue。
 
-## Setting up
+## 环境准备
 
-- **Rust**: `rust-toolchain.toml` pins the compiler (with rustfmt and clippy); rustup installs
-  it on the first `cargo` call in the checkout (or run `rustup toolchain install`).
-- **Node**: the version in `.node-version` (any version manager that reads it).
-- **Linux**: the desktop app links against WebKitGTK:
-  `sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`.
-- Or open the repository in the dev container (`.devcontainer/`), which has all of the above.
+- **Rust**：`rust-toolchain.toml` 固定了编译器版本（含 rustfmt 和 clippy）；在仓库里第一次运行 `cargo` 时
+  rustup 会自动安装（或者手动 `rustup toolchain install`）。
+- **Node**：`.node-version` 中的版本（任何能读这个文件的版本管理器都可以）。它自带的 npm 是 11.19 或更高，
+  能读下面说的安装脚本策略；npm 12 也可以。
+- **Linux**：桌面端链接 WebKitGTK：
+  `sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`。
+- 或者直接在 dev container（`.devcontainer/`）里打开仓库，以上都已装好。
 
-Install JavaScript dependencies with `npm ci` (not `npm install`), so you get what
-`package-lock.json` says.
+### npm 依赖与安装脚本
 
-## The checks
+用 `npm ci` 安装 JavaScript 依赖（不要用 `npm install`），装出来的就是 `package-lock.json` 记录的版本。
 
-CI (`.github/workflows/ci.yml`) runs these on Linux, Windows and macOS. Run them before you
-push:
+npm 12 默认不运行依赖的安装脚本（`preinstall` / `install` / `postinstall`），只运行 `package.json` 的
+`allowScripts` 允许的那些。`apps/desktop` 里的设置是：
+
+- `package.json` 的 `allowScripts`：目前没有任何依赖需要运行安装脚本（Vite 8 用 Rolldown 打包，esbuild 已不在依赖树里）。
+  只拒绝了 `fsevents`：2.3.3 的包里已经带了编译好的 `fsevents.node`，没有安装脚本，但锁文件里它带着安装脚本的标记，
+  不表态的话 macOS 上的 `npm ci` 会失败。条目只写包名、不写版本，Dependabot 升级时不需要跟着改。
+- `.npmrc` 的 `strict-allow-scripts=true`：任何**没有表态**的安装脚本都让 `npm ci` 直接失败，而不是在 npm 12 下被悄悄跳过、
+  在 npm 11 下被悄悄执行。这样本地（npm 12）和 CI（Node 24 自带的 npm 11.19）的结果完全一致。
+
+新增或升级的依赖带来了新的安装脚本时，`npm ci` 会报 `ESTRICTALLOWSCRIPTS` 并列出包名。先看清楚那个脚本做什么，
+再在 `allowScripts` 里写 `"<包名>": true`（需要执行）或 `false`（不需要），不要用 `--dangerously-allow-all-scripts`
+或 `--ignore-scripts` 绕过（`npm install-scripts ls` 可以列出还没表态的包）。`test_repo_policy.py` 会检查
+`allowScripts` 正好覆盖锁文件里所有带安装脚本的包，也会拒绝工作流里绕过策略的参数。
+
+## 检查
+
+CI（`.github/workflows/ci.yml`）在 Linux、Windows 和 macOS 上运行这些检查。推送前请先在本地跑一遍：
 
 ```bash
-# Rust workspace (core, CLI)
+# Rust workspace（核心库、CLI）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# Desktop app: apps/desktop/src-tauri is its own Cargo workspace, so the commands above
-# never compile it. Build the frontend first; the Tauri macros embed ../dist.
+# 桌面端：apps/desktop/src-tauri 是独立的 Cargo workspace，上面的命令不会编译它。
+# 先构建前端：Tauri 的宏在编译时嵌入 ../dist。
 cd apps/desktop
 npm ci
 npm run typecheck && npm run build && npm test
@@ -38,152 +52,121 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cd .. && npm run tauri -- build --debug --no-bundle -- --locked
 
-# Release tooling and repository rules (Python 3.11+, no packages needed)
+# 发布工具和仓库规则（Python 3.11+，不需要额外的包）
 python3 packaging/scripts/check_versions.py
 python3 -m unittest discover -s packaging/scripts/tests
+
+# 基准测试脚本（只在改了 tools/bench 时需要）
+python3 -m unittest discover -s tools/bench/tests
 ```
 
-Warnings are errors. Do not silence a lint with `#[allow(...)]` to get a change through; fix
-what it points at.
+警告即错误。不要为了让改动通过而用 `#[allow(...)]` 压掉 lint，修它指出的问题。
 
-A few rules that reviews check (details in `CLAUDE.md`):
+评审会检查的几条规则（详见 `CLAUDE.md`）：
 
-- Lower crates never depend on upper ones (`proto` < `crypto` < `storage` < `net` / `bridge`
-  < `core` < CLI and desktop).
-- A raw share link on the data protocol without a lease must keep failing. Changes to
-  sharing or transfers keep the test for this green.
-- Telemetry events are a closed list without personal data. Names, node ids, file names, URLs,
-  clipboard text and secrets stay out of telemetry and out of info-level logs.
-- `apps/desktop/src/lib/tauri.ts` mirrors the Rust types the frontend sees by hand. A change
-  to those types or to a command signature updates it, and `generate_handler!`, in the same
-  change.
-- Settings files, databases, links and control messages written by an earlier release must
-  keep loading: new fields get serde defaults, and the frozen fixture tests are not edited.
+- 下层 crate 不依赖上层（`proto` < `crypto` < `storage` < `net` / `bridge` < `core` < CLI 和桌面端）。
+- 在数据协议上，没有租约的原始分享链接必须一直下载失败，对已配对设备也一样。改分享或传输时保持这条测试为绿。
+- 遥测事件是封闭的列表，不含个人数据。名字、节点 ID、文件名、URL、剪贴板内容和密钥不进遥测，也不进 info 级日志。
+- `apps/desktop/src/lib/tauri/` 手工镜像了前端用到的 Rust 类型。改这些类型或命令签名时，在同一个改动里同步
+  更新它和 `generate_handler!`。
+- 旧版本写下的设置文件、数据库、链接和控制消息必须仍能读取：新字段带 serde 默认值，冻结的样本测试不要改。
 
-### Dependencies
+### 依赖
 
-Dependabot proposes updates weekly. The Advisories workflow checks both Cargo lock files and
-npm every day and on every change to a manifest or lock file. If it fails, upgrade the
-dependency. If that is not possible and the vulnerable code cannot be reached from Lightning,
-add the advisory to `.cargo/audit.toml` with the reason and what will remove the entry; the
-tests in `packaging/scripts/tests/test_repo_policy.py` hold the code to that reason.
+Dependabot 每周提出更新。Advisories 工作流每天、以及每次改动清单或锁文件时，检查两个 Cargo 锁文件和 npm。
+它失败时，升级那个依赖。如果升级不了、而且有漏洞的代码在 Lightning 里根本走不到，就把该公告加进
+`.cargo/audit.toml`，写明理由和什么情况下可以删掉这一条；`packaging/scripts/tests/test_repo_policy.py`
+里的测试会让代码一直符合这个理由。
 
-The Tauri crates and the `@tauri-apps/*` npm packages must stay on the same minor version
-(the Tauri CLI refuses to build otherwise), so their minor updates are made by hand, all
-together.
+Tauri 的 crate 和 `@tauri-apps/*` npm 包必须保持相同的次版本号（否则 Tauri CLI 拒绝构建），所以它们的次版本升级
+手工进行，一起升。
 
-GitHub Actions are pinned to commit SHAs. To change one, look the SHA up
-(`git ls-remote https://github.com/<owner>/<action> refs/tags/<version>`; for an annotated
-tag use the `^{}` line) and keep the version in the comment after it.
+GitHub Actions 固定到 commit SHA。要更换一个，先查出 SHA
+（`git ls-remote https://github.com/<owner>/<action> refs/tags/<version>`；带注释的 tag 取 `^{}` 那一行），
+并在后面的注释里保留版本号。
 
-## Releasing
+## 发布（Releasing）
 
-Releases are built, signed and published by `.github/workflows/release.yml` when a tag
-`v<version>` is pushed. `<version>` is the app version, the same in every manifest (currently
-`0.1.0`, so the first release is `v0.1.0`). The legacy Go tags `v0.0.1` and `v0.0.2` sort below
-it. A tag with a pre-release part (`v0.2.0-rc.1`) is published as a pre-release: the in-app
-updater and the Homebrew tap only follow stable releases.
+推送 tag `v<version>` 时，由 `.github/workflows/release.yml` 构建、签名并发布。`<version>` 是应用版本，
+所有清单里都一样。旧 Go 版本的 tag `v0.0.1` 和 `v0.0.2` 排在 `v0.1.0` 前面。带预发布后缀的 tag（`v0.2.0-rc.1`）
+发布为 pre-release：应用内更新和 Homebrew Tap 只跟随正式版。各种签名的背景见
+[docs/release-signing-and-homebrew.md](docs/release-signing-and-homebrew.md)。
 
-### Each release
+### 每次发布
 
-1. Set the new version in every place that has a copy. The check lists them and says which
-   one is off:
-   - `Cargo.toml` (`[workspace.package] version`) and `apps/desktop/src-tauri/Cargo.toml`
-   - `apps/desktop/src-tauri/tauri.conf.json` (unless it reads `../package.json`)
-   - `apps/desktop/package.json` and `package-lock.json`
-     (`npm version <version> --no-git-tag-version` in `apps/desktop` updates both)
-   - both `Cargo.lock` files: `cargo update --workspace` in the root and in
-     `apps/desktop/src-tauri`
-2. Rename `## [Unreleased]` in `CHANGELOG.md` to `## [<version>] - <date>` and start a new
-   empty `## [Unreleased]` above it. That section is the release text and what the in-app
-   updater shows.
-3. `python3 packaging/scripts/check_versions.py --tag v<version>` must pass. Merge the change.
-4. Optional but cheap: run the release workflow by hand (*Actions > Release > Run workflow*,
-   branch `main`, signing `release-keys`) once the change is merged. It does everything
-   except publish, so a wrong or missing secret shows up now rather than after the tag.
-5. Tag the merged commit and push the tag: `git tag v<version> && git push origin v<version>`.
+1. 在每个有版本号副本的地方改成新版本。检查脚本会列出它们，并指出哪个不对：
+   - `Cargo.toml`（`[workspace.package] version`）和 `apps/desktop/src-tauri/Cargo.toml`
+   - `apps/desktop/src-tauri/tauri.conf.json`（除非它读取 `../package.json`）
+   - `apps/desktop/package.json` 和 `package-lock.json`
+     （在 `apps/desktop` 里执行 `npm version <version> --no-git-tag-version` 会同时改这两个）
+   - 两个 `Cargo.lock`：分别在根目录和 `apps/desktop/src-tauri` 里执行 `cargo update --workspace`
+2. 把 `CHANGELOG.md` 里的 `## [Unreleased]` 改成 `## [<version>] - <日期>`，并在上面新开一个空的 `## [Unreleased]`。
+   这一节就是发布说明，也是应用内更新显示的内容。
+3. `python3 packaging/scripts/check_versions.py --tag v<version>` 必须通过。合并这个改动。
+4. 可选但很便宜：合并后手动运行发布工作流（*Actions › Release › Run workflow*，分支 `main`，signing 选
+   `release-keys`）。它除了发布什么都做，所以 Secret 写错或缺失现在就能发现，而不是打了 tag 之后。
+5. 给合并后的 commit 打 tag 并推送：`git tag v<version> && git push origin v<version>`。
 
-The workflow then checks the tag against every version source and the updater key, runs CI
-(skipped when CI already passed for exactly that commit on a push to `main`) and the advisory
-check (always) for the tagged commit, builds Windows x64 and macOS Apple silicon,
-verifies every update package against the key the app ships with, writes one `latest.json`,
-`SHA256SUMS.txt` and the release notes, uploads all of it to a **draft** release, checks that
-GitHub holds every file unchanged, and only then publishes. If any step fails nothing is
-public. Fix the cause and push the tag again (delete it first: `git push --delete origin
-v<version>`); a draft left by the failed run is replaced. A release that was published is
-never replaced: fix forward with a new version.
+之后工作流会：用每一个版本来源和更新公钥核对 tag；对这个 commit 跑 CI（如果 `main` 上这次提交的 push 已经跑过 CI
+并且通过，就跳过）和依赖安全检查（每次都跑）；构建 Windows x64 和 macOS Apple Silicon；用应用内置的公钥校验每个
+更新包；写一份 `latest.json`、`SHA256SUMS.txt` 和发布说明，全部上传到一个**草稿**发布，核对 GitHub 上的每个文件
+都没有变，然后才公开。任何一步失败都不会有东西公开。修好原因后重新推送 tag（先删掉：
+`git push --delete origin v<version>`），失败的那次留下的草稿会被替换。已经公开的发布永远不会被替换：用新版本号向前修。
 
-### Building on your own Mac and Windows PC
+### 用自己的 Mac 和 Windows 电脑构建
 
-Most of a release's time is spent queued for GitHub's macOS runners. While you release, your
-own Apple-silicon Mac and Windows 11 PC can take the two build legs instead: run
-`packaging/runner/release-runner.sh` on the Mac and `packaging/runner/release-runner.ps1` on
-Windows, wait for "runner 已上线", then push the tag. Each registers an ephemeral runner for one
-job, routes only the release build to it (the `MACOS_RUNNER` / `WINDOWS_RUNNER` repository
-variables), and on exit removes the runner, the variable and its temporary directory. CI never
-uses these machines. Prerequisites, what stays behind and the security notes are in
-[docs/release-signing-and-homebrew.md](docs/release-signing-and-homebrew.md) (section 5).
+发布的大部分时间花在排队等 GitHub 的 macOS runner 上。发布期间可以让自己的 Apple 芯片 Mac 和 Windows 11 电脑接手
+两路构建：在 Mac 上运行 `packaging/runner/release-runner.sh`，在 Windows 上运行 `packaging/runner/release-runner.ps1`，
+等出现「runner 已上线」后再推送 tag。每个脚本注册一个只跑一个任务的临时 runner，只把发布构建派给它（仓库变量
+`MACOS_RUNNER` / `WINDOWS_RUNNER`），退出时删除 runner、变量和临时目录。CI 永远不使用这些机器。前置条件、会留下什么
+以及安全说明见 [docs/release-signing-and-homebrew.md](docs/release-signing-and-homebrew.md) 第 5 节。
 
-### Rehearsal
+### 演练
 
-*Run workflow* with signing `throwaway` needs no secrets and works from any branch: it signs
-with an updater key made up for that run and leaves the files as an artifact of the run. Those
-builds can never update themselves; do not hand them out.
+*Run workflow* 选 signing `throwaway` 时不需要任何 Secret，可以从任何分支运行：它用这次运行临时生成的更新密钥签名，
+产物作为这次运行的 artifact 保留。这些构建永远无法自我更新，不要发给别人。
 
-### One-time setup (repository owner)
+### 一次性设置（仓库所有者）
 
-Secrets can be repository secrets or, better, secrets of an environment named `release`
-(*Settings > Environments*). Under *Deployment branches and tags* choose *Selected branches and
-tags* and allow the tag pattern `v*` and the branch `main` (the `release-keys` rehearsal runs
-from `main`), so that a workflow run from any other branch cannot reach them. A required
-reviewer on the environment is optional: every release then waits for one approval per build
-leg and one for the tap.
+Secret 可以是仓库 Secret，最好放在名为 `release` 的环境里（*Settings › Environments*）。在 *Deployment branches and
+tags* 里选 *Selected branches and tags*，允许 tag 模式 `v*` 和分支 `main`（`release-keys` 演练从 `main` 运行），这样从
+其他分支运行的工作流拿不到它们。环境上可以再加一个必需的审核人（可选）：那样每次发布的每条构建线和 Tap 都要等一次批准。
+（本仓库的环境 `release` 和下面标为已配置的 Secret 都已设置好。）
 
-**Updater signing key (required before the first release).** `plugins.updater.pubkey` in
-`tauri.conf.json` is a placeholder, and the release workflow refuses to build while it is.
-Generate the key pair once, on a trusted machine, outside the repository:
+**更新签名密钥（已配置）。** `tauri.conf.json` 的 `plugins.updater.pubkey` 是应用内置的更新公钥，发布工作流在它还是
+占位符时拒绝构建（`python3 packaging/scripts/check_updater_config.py` 可以检查）。密钥对只在一台可信的机器上、
+仓库之外生成一次：
 
 ```bash
 cd apps/desktop && npm ci
 npm run tauri -- signer generate -w ~/.tauri/lightning-updater.key
 ```
 
-Put the one line in `lightning-updater.key.pub` into `plugins.updater.pubkey` and commit it.
-Add the secrets `TAURI_SIGNING_PRIVATE_KEY` (the content of `lightning-updater.key`) and
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Back the private key and its password up offline: if
-they are lost, no installed copy can ever be updated again.
+把 `lightning-updater.key.pub` 里的那一行写进 `plugins.updater.pubkey` 并提交，再添加 Secret
+`TAURI_SIGNING_PRIVATE_KEY`（`lightning-updater.key` 的内容）和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥和密码要离线
+备份：丢失后任何已安装的副本都无法再更新。
 
-**macOS code signing (optional, recommended).** Without it the app is ad-hoc signed:
-Gatekeeper blocks the first launch, and macOS treats every update as a new app (it asks for
-the Local Network permission again). Set all three or none:
-`MACOS_CERT_P12` (the certificate and its key exported as `.p12`, base64-encoded),
-`MACOS_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY` (the certificate's common name). A
-self-signed certificate keeps the app's identity stable across updates but does not satisfy
-Gatekeeper; only a **Developer ID Application** certificate (Apple Developer Program) does.
+**macOS 代码签名（已配置自签名证书）。** 不配置时应用是 ad-hoc 签名：Gatekeeper 拦截首次打开，而且 macOS 把每次更新
+都当成新应用（重新询问「本地网络」权限）。三项要么都设，要么都不设：`MACOS_CERT_P12`（证书连同私钥导出的 `.p12`，
+base64 编码）、`MACOS_CERT_PASSWORD`、`MACOS_SIGNING_IDENTITY`（证书的通用名称）。自签名证书让应用身份跨更新保持稳定，
+但不能让 Gatekeeper 放行；只有 **Developer ID Application** 证书（Apple Developer Program）可以。
 
-**macOS notarization (needs a Developer ID certificate).** Set all three or none: `APPLE_ID`,
-`APPLE_PASSWORD` (an app-specific password for that Apple ID), `APPLE_TEAM_ID`. With these the
-release is notarized, the cask drops its Gatekeeper caveat and the release notes say so. The
-workflow refuses a half configuration rather than building something other than intended.
+**macOS 公证（需要 Developer ID 证书）。** 三项要么都设，要么都不设：`APPLE_ID`、`APPLE_PASSWORD`（这个 Apple ID 的
+App 专用密码）、`APPLE_TEAM_ID`。设了之后发布会经过公证，cask 去掉 Gatekeeper 提示，发布说明也会写明。只配置一半时，
+工作流会拒绝，而不是构建出和预期不同的东西。
 
-**Windows code signing (optional).** Not set up yet. Without it SmartScreen warns about an
-unknown publisher on first install. It needs an Authenticode certificate (OV/EV) or an Azure
-Trusted Signing account; then set `bundle.windows.signCommand` (or `certificateThumbprint`) in
-`tauri.conf.json` and pass the credentials to the *Bundle and sign* step of `release.yml`
-(the marked place there). The release notes report whether the installer is signed.
+**Windows 代码签名（可选）。** 尚未配置。不配置时 SmartScreen 在首次安装时提示未知发布者。需要 Authenticode 证书
+（OV/EV）或 Azure Trusted Signing 账号；然后在 `tauri.conf.json` 里设置 `bundle.windows.signCommand`
+（或 `certificateThumbprint`），并把凭据交给 `release.yml` 中 *Bundle and sign* 这一步（那里有标注）。
+发布说明会报告安装包是否已签名。
 
-**Homebrew tap (optional).** Create a public repository such as `<owner>/homebrew-tap` and give
-the workflow write access to it with a deploy key that has write access
-(`HOMEBREW_TAP_DEPLOY_KEY`, the private key; the push goes over SSH). Also set `HOMEBREW_TAP_REPO`
-(`<owner>/homebrew-tap`). After each stable
-release the workflow fills in `packaging/homebrew/Casks/lightning.rb`, checks that its download
-URL serves the DMG that was built, and pushes it. Users then run
-`brew install --cask <owner>/tap/lightning`.
+**Homebrew Tap（已配置）。** 需要一个公开仓库，例如 `<owner>/homebrew-tap`，并用一把允许写入的部署密钥让工作流
+推送（`HOMEBREW_TAP_DEPLOY_KEY`，私钥；经 SSH 推送），再设置 `HOMEBREW_TAP_REPO`（`<owner>/homebrew-tap`）。每次正式
+发布后，工作流填好 `packaging/homebrew/Casks/lightning.rb`，确认下载 URL 提供的就是这次构建的 DMG，再推送。用户之后
+执行 `brew install --cask <owner>/tap/lightning`。
 
 ### Android
 
-Not built by CI yet. Once the Android project exists under
-`apps/desktop/src-tauri/gen/android`, it gets a CI job next to `desktop` in `ci.yml` and a
-release leg next to `build` in `release.yml` (both places are marked), with its own signing
-keystore that only the owner can create. Never commit a keystore or `key.properties`;
-`.gitignore` excludes them.
+CI 还不构建 Android。等 Android 工程出现在 `apps/desktop/src-tauri/gen/android` 后，在 `ci.yml` 里 `desktop` 旁边加一个
+CI 任务，在 `release.yml` 里 `build` 旁边加一条发布构建线（两处都有标注），并使用只有所有者能创建的签名 keystore。
+不要提交 keystore 或 `key.properties`；`.gitignore` 已经排除了它们。

@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUpFromLine, Plus, X } from "lucide-react";
+import { ArrowUpFromLine, Search } from "lucide-react";
 import { DeviceTile } from "@/components/DeviceTile";
 import { ErrorText } from "@/components/ErrorText";
+import { PersonTile } from "@/components/PersonTile";
 import {
   Group,
-  IconButton,
   PushButton,
-  Row,
+  SearchField,
   Section,
-  SectionHead,
   Segmented,
   StatusText,
 } from "@/components/ui/primitives";
@@ -19,21 +18,40 @@ import { useCopy, useFileDrop, useLatest, useTauriEvent } from "@/lib/hooks";
 import { dictionaries, fmt, type SupportedLocale } from "@/lib/i18n";
 import { pathsFromText } from "@/lib/links";
 import { baseName } from "@/lib/paths";
-import { canReceiveNow, fileIcon, isPhone } from "@/lib/present";
+import { liveSendFor } from "@/lib/people";
+import { isPhone } from "@/lib/present";
 import { DEFAULT_LINK_OPTIONS, shareRequest } from "@/lib/share-request";
-import { api, type AppBootstrapState, type ShareRecord, type TrustedDevice } from "@/lib/tauri";
+import { summaryText } from "@/lib/summary";
+import {
+  api,
+  defaultStorage,
+  type AppBootstrapState,
+  type OutgoingOffer,
+  type ShareRecord,
+} from "@/lib/tauri";
 import { isImeEnter, isMod, shortcut } from "@/lib/utils";
 import type { CoreData } from "@/state/core-data";
-import type { DeviceSend } from "@/state/transfer";
+import {
+  filterTargets,
+  recentTargets,
+  targetDropKey,
+  targetId,
+  targetName,
+  type SendTarget,
+} from "@/state/requests-model";
+import { useNow } from "@/state/requests";
 
 /** After a send or a copied link, the window says so for this long and then gets out of the way. */
-const DONE_HIDE_MS = 1400;
+const DONE_HIDE_MS = 1200;
+/** Targets shown before the search field is used. */
+const SHOWN_TARGETS = 8;
 
 /**
- * Quick Send: a small always-on-top window for one thing, getting files to a device or into a
- * link. It opens from the global shortcut, the tray menu and Explorer's "Send with Lightning",
- * so it takes files every way a window can: the paths Explorer hands over, a drop, the file
- * dialog, pasted paths. Every opening starts empty; Esc puts it away.
+ * Quick Send: a small always-on-top window for one thing, getting files to a device, to a
+ * person or into a link (design-w2 4.5). It opens from the global shortcut, the tray menu and
+ * Explorer's "Send with Lightning", so it takes files every way a window can: the paths
+ * Explorer hands over, a drop, the file dialog, pasted paths. Every opening starts empty; Esc
+ * puts it away, and a send that was started carries on.
  */
 export function QuickSend({
   locale,
@@ -45,20 +63,24 @@ export function QuickSend({
   data: CoreData;
 }) {
   const t = dictionaries[locale];
-  const { devices, presence } = data;
-  const openlistConfigured = state.config.openlist.endpoint_url.trim() !== "";
+  const { devices, presence, contacts, contactPresence, outgoing, transfers } = data;
+  const cloudConfigured = defaultStorage(state.config.storage) !== null;
+  const now = useNow(5000);
 
   const [items, setItems] = useState<PickedItem[]>([]);
   const [mode, setMode] = useState(DEFAULT_LINK_OPTIONS.mode);
+  const [query, setQuery] = useState("");
   const [created, setCreated] = useState<{ share: ShareRecord; copied: boolean } | null>(null);
   const [creating, setCreating] = useState(false);
-  const [sends, setSends] = useState<Record<string, DeviceSend>>({});
-  const [sentTo, setSentTo] = useState<TrustedDevice | null>(null);
+  const [starting, setStarting] = useState<string | null>(null);
+  const [sent, setSent] = useState<string | null>(null);
   const [problem, setProblem] = useState<Problem | null>(null);
   const [dropHover, setDropHover] = useState<string | null | undefined>(undefined);
-  const busy = creating || Object.values(sends).some((send) => send.kind === "sending");
+  const busy = creating || starting !== null;
   /** The files on screen were sent or turned into a link: what arrives next is a new batch. */
-  const batchDone = created !== null || sentTo !== null;
+  const batchDone = created !== null || sent !== null;
+  const search = useRef<HTMLInputElement>(null);
+  const grid = useRef<HTMLDivElement>(null);
 
   const hideTimer = useRef<number | undefined>(undefined);
   const hide = useCallback(() => {
@@ -83,9 +105,10 @@ export function QuickSend({
     setItems([]);
     setCreated(null);
     setCreating(false);
-    setSends({});
-    setSentTo(null);
+    setStarting(null);
+    setSent(null);
     setProblem(null);
+    setQuery("");
     setMode(DEFAULT_LINK_OPTIONS.mode);
   }, []);
 
@@ -117,32 +140,63 @@ export function QuickSend({
     if (label === "quick-send") reset();
   });
 
-  async function pick(folder: boolean) {
+  // With files on hand, typing goes straight into the search.
+  const hasItems = items.length > 0;
+  useEffect(() => {
+    if (hasItems && !batchDone) search.current?.focus();
+  }, [hasItems, batchDone]);
+
+  async function pick(folder: boolean, replace = false) {
     try {
-      addItems(await pickPaths(folder));
+      const picked = await pickPaths(folder);
+      if (replace && picked.length > 0) {
+        reset();
+        setItems(picked);
+      } else {
+        addItems(picked);
+      }
     } catch (error) {
       // The dialog is a permission of the window (handoff/web.md asks for it here).
       setProblem(toProblem(error));
     }
   }
 
-  async function sendTo(device: TrustedDevice, paths = items.map((item) => item.path)) {
-    if (paths.length === 0 || busy) return;
+  /**
+   * Send `paths` to `target`. `newBatch`: the files were dropped after the last batch was done
+   * and have just replaced it (this render's `busy` / `batchDone` still describe the old one).
+   */
+  async function sendTo(
+    target: SendTarget,
+    paths = items.map((item) => item.path),
+    { newBatch = false } = {},
+  ) {
+    if (paths.length === 0 || (!newBatch && (busy || batchDone))) return;
     const mine = session.current;
+    const name = targetName(target);
     setProblem(null);
-    setSends((all) => ({ ...all, [device.id]: { kind: "sending" } }));
+    setStarting(targetId(target));
     try {
-      if (isPhone(device)) await api.queueForPhone(device.id, paths);
-      else await api.sendToDevice(device.id, paths);
+      let offer: OutgoingOffer | null = null;
+      if (target.kind === "person") offer = await api.sendToContact(target.contact.id, paths);
+      else if (isPhone(target.device)) await api.queueForPhone(target.device.id, paths);
+      else offer = await api.sendToDevice(target.device.id, paths);
       if (mine !== session.current) return;
-      setSends((all) => ({ ...all, [device.id]: { kind: "sent" } }));
-      setSentTo(device);
+      // Said once the send is on its way; the tile keeps following it until the window hides.
+      setSent(
+        offer === null
+          ? fmt(t.deviceQueuedFor, { name })
+          : offer.state === "queued"
+            ? fmt(t.annQueued, { name })
+            : offer.state === "accepted"
+              ? fmt(t.annAccepted, { name })
+              : fmt(t.annWaiting, { name }),
+      );
       hideSoon();
     } catch (error) {
-      if (mine !== session.current) return;
-      const failure = toProblem(error);
-      setSends((all) => ({ ...all, [device.id]: { kind: "error", problem: failure } }));
-      setProblem(failure);
+      // The window stays open with the reason.
+      if (mine === session.current) setProblem(toProblem(error));
+    } finally {
+      if (mine === session.current) setStarting(null);
     }
   }
 
@@ -162,7 +216,7 @@ export function QuickSend({
       // Put away before the link was ready: the user has moved on, and their clipboard is
       // left alone. The share itself is listed in the main window's Activity.
       if (mine !== session.current) return;
-      const copied = await copyText(share.share_uri);
+      const copied = await copyText(share.share_uri, { kind: "own_share_link" });
       if (mine !== session.current) return;
       setCreated({ share, copied });
       // With the link on the clipboard there is nothing left to do here. If the clipboard
@@ -178,21 +232,26 @@ export function QuickSend({
     }
   }
 
+  const all = recentTargets(devices, contacts, outgoing, presence, contactPresence);
+  const filtered = filterTargets(all, query);
+  const shown = query.trim() ? filtered : filtered.slice(0, SHOWN_TARGETS);
+
   useFileDrop({
     onHover: setDropHover,
     onLeave: () => setDropHover(undefined),
     onDrop: async (paths, target) => {
       const dropped = await describePaths(paths);
-      const device = target?.startsWith("device:")
-        ? devices.find((d) => `device:${d.id}` === target)
-        : undefined;
-      const all = batchDone ? dropped : mergeItems(items, dropped);
+      const onto = target ? all.find((candidate) => targetDropKey(candidate) === target) : undefined;
+      const newBatch = batchDone;
+      const everything = newBatch ? dropped : mergeItems(items, dropped);
+      // After a batch was done this starts a new one (a new session) before the send below.
       addItems(dropped);
-      // Dropped onto a device: that is where everything in the window goes.
-      if (device) {
+      // Dropped onto a target: that is where everything in the window goes.
+      if (onto) {
         void sendTo(
-          device,
-          all.map((item) => item.path),
+          onto,
+          everything.map((item) => item.path),
+          { newBatch },
         );
       }
     },
@@ -212,8 +271,10 @@ export function QuickSend({
         void now.pick(e.shiftKey);
       }
     }
-    // Paths copied as text ("Copy as Pathname" in Finder, "Copy as path" in Explorer).
+    // Paths copied as text ("Copy as Pathname" in Finder, "Copy as path" in Explorer). Text
+    // pasted into the search field stays there.
     async function onPaste(e: ClipboardEvent) {
+      if (e.target instanceof HTMLInputElement) return;
       const paths = pathsFromText(e.clipboardData?.getData("text") ?? "");
       if (paths.length === 0) return;
       e.preventDefault();
@@ -227,13 +288,39 @@ export function QuickSend({
     };
   }, [keys]);
 
-  const copyLink = useCopy({ copied: t.copied, failed: t.copyFailed });
+  const copyLink = useCopy({ copied: t.copied, failed: t.copyFailed }, { kind: "own_share_link" });
 
-  const ready = (d: TrustedDevice) => canReceiveNow(d, presence[d.id]);
-  const targets = [...devices].sort(
-    (a, b) => Number(ready(b)) - Number(ready(a)) || a.name.localeCompare(b.name),
-  );
+  /** Arrow keys move by tile in the grid; ↑ from the first row goes back to the search. */
+  function onGridKey(e: React.KeyboardEvent) {
+    const tiles = [...(grid.current?.querySelectorAll<HTMLElement>(".lt-tile") ?? [])];
+    const at = tiles.indexOf(document.activeElement as HTMLElement);
+    if (at < 0) return;
+    const columns = tiles.filter((tile) => tile.offsetTop === tiles[0].offsetTop).length || 1;
+    const steps: Record<string, number> = {
+      ArrowRight: 1,
+      ArrowLeft: -1,
+      ArrowDown: columns,
+      ArrowUp: -columns,
+    };
+    const step = steps[e.key];
+    if (step === undefined) return;
+    e.preventDefault();
+    const next = at + step;
+    if (next < 0) search.current?.focus();
+    else tiles[Math.min(next, tiles.length - 1)]?.focus();
+  }
+
   const dragging = dropHover !== undefined;
+  const first = items[0];
+  const itemsText = first
+    ? summaryText(t, locale, {
+        name: baseName(first.path),
+        file_count: items.length,
+        total_bytes: 0,
+        is_dir: first.folder,
+        top_names: items.map((item) => baseName(item.path)),
+      })
+    : "";
 
   let status: React.ReactNode = <StatusText />;
   if (problem) {
@@ -244,19 +331,13 @@ export function QuickSend({
     ) : (
       <StatusText tone="danger">{t.copyFailed}</StatusText>
     );
-  } else if (sentTo) {
-    status = (
-      <StatusText tone="ok">
-        {fmt(isPhone(sentTo) ? t.deviceQueuedFor : t.deviceSentTo, { name: sentTo.name })}
-      </StatusText>
-    );
-  } else if (items.length > 0) {
-    status = <StatusText>{fmt(t.itemsSelected, { n: items.length })}</StatusText>;
+  } else if (sent) {
+    status = <StatusText tone="ok">{sent}</StatusText>;
   }
 
   return (
     <div className="lt-app lt-popup" data-tauri-drag-region>
-      <div className="lt-popup-body">
+      <div className="lt-popup-body lt-qs-body">
         {items.length === 0 ? (
           <div className="lt-drop" data-active={dragging || undefined}>
             <ArrowUpFromLine className="lt-drop-icon" strokeWidth={1.5} aria-hidden />
@@ -273,131 +354,127 @@ export function QuickSend({
               </PushButton>
             </div>
           </div>
+        ) : created && !created.copied ? (
+          // The link exists but could not be put on the clipboard: show it, with a button
+          // whose click is a fresh user gesture.
+          <Section>
+            <Group>
+              <div className="lt-row lt-row-stack">
+                <div className="lt-link-field">
+                  <span className="lt-mono lt-secondary lt-truncate lt-selectable flex-1">
+                    {created.share.share_uri}
+                  </span>
+                  <PushButton
+                    autoFocus
+                    onClick={async () => {
+                      if (!(await copyLink.copy(created.share.share_uri))) return;
+                      setCreated({ ...created, copied: true });
+                      hideSoon();
+                    }}
+                  >
+                    {t.copyLink}
+                  </PushButton>
+                </div>
+              </div>
+            </Group>
+          </Section>
         ) : (
           <>
-            <Section>
-              <Group active={dragging && dropHover === null}>
-                <div className="lt-filelist" role="list" aria-label={t.selectedFiles}>
-                  {items.map((item) => {
-                    const Icon = fileIcon(item.path, item.folder);
-                    const name = baseName(item.path);
-                    return (
-                      <Row
-                        role="listitem"
-                        key={item.path}
-                        title={item.path}
-                        leading={
-                          <Icon className="lt-secondary h-4 w-4 shrink-0" strokeWidth={1.5} />
-                        }
-                        label={name}
-                      >
-                        {!batchDone && (
-                          <IconButton
-                            aria-label={fmt(t.removeItemNamed, { name })}
-                            title={t.removeItem}
-                            disabled={busy}
-                            onClick={() =>
-                              setItems((current) => current.filter((i) => i.path !== item.path))
-                            }
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </IconButton>
-                        )}
-                      </Row>
-                    );
-                  })}
-                </div>
-                {!batchDone && (
-                  <div className="lt-row lt-row-links">
-                    <button
-                      type="button"
-                      className="lt-link"
-                      title={shortcut("O")}
-                      disabled={busy}
-                      onClick={() => pick(false)}
-                    >
-                      <Plus strokeWidth={2} aria-hidden />
-                      {t.addFilesShort}
-                    </button>
-                    <button
-                      type="button"
-                      className="lt-link"
-                      title={shortcut("O", { shift: true })}
-                      disabled={busy}
-                      onClick={() => pick(true)}
-                    >
-                      <Plus strokeWidth={2} aria-hidden />
-                      {t.addFolderShort}
-                    </button>
-                  </div>
-                )}
-              </Group>
-            </Section>
-
-            {created && !created.copied ? (
-              // The link exists but could not be put on the clipboard: show it, with a button
-              // whose click is a fresh user gesture.
-              <Section>
-                <Group>
-                  <div className="lt-row lt-row-stack">
-                    <div className="lt-link-field">
-                      <span className="lt-mono lt-secondary lt-truncate lt-selectable flex-1">
-                        {created.share.share_uri}
-                      </span>
-                      <PushButton
-                        autoFocus
-                        onClick={async () => {
-                          if (!(await copyLink.copy(created.share.share_uri))) return;
-                          setCreated({ ...created, copied: true });
-                          hideSoon();
-                        }}
-                      >
-                        {t.copyLink}
-                      </PushButton>
-                    </div>
-                  </div>
-                </Group>
-              </Section>
+            <div className="lt-qs-head" data-active={(dragging && dropHover === null) || undefined}>
+              <span className="lt-truncate" title={items.map((item) => item.path).join("\n")}>
+                {itemsText}
+              </span>
+              {!batchDone && (
+                <button
+                  type="button"
+                  className="lt-link"
+                  title={shortcut("O")}
+                  disabled={busy}
+                  onClick={() => void pick(false, true)}
+                >
+                  {t.qsChange}
+                </button>
+              )}
+            </div>
+            {all.length === 0 ? (
+              <div className="lt-qs-empty">
+                <p className="lt-secondary">{t.qsNoTargets}</p>
+                <PushButton onClick={() => void api.showMainWindow().catch(() => {})}>
+                  {t.qsOpenApp}
+                </PushButton>
+              </div>
             ) : (
               <>
-                {targets.length > 0 && (
-                  <Section>
-                    <SectionHead title={t.myDevices} />
-                    <div className="lt-tiles">
-                      {targets.map((device) => (
+                <SearchField
+                  ref={search}
+                  icon={<Search aria-hidden />}
+                  placeholder={t.pickerSearch}
+                  aria-label={t.pickerSearch}
+                  value={query}
+                  disabled={batchDone}
+                  onChange={(e) => setQuery(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    const field = e.currentTarget;
+                    const atEnd = field.selectionStart === field.value.length;
+                    if (e.key === "Enter" && !isImeEnter(e) && !isMod(e)) {
+                      e.preventDefault();
+                      if (filtered[0]) void sendTo(filtered[0]);
+                    } else if (
+                      (e.key === "ArrowDown" || (e.key === "ArrowRight" && atEnd)) &&
+                      shown.length > 0
+                    ) {
+                      e.preventDefault();
+                      grid.current?.querySelector<HTMLElement>(".lt-tile")?.focus();
+                    }
+                  }}
+                />
+                {shown.length === 0 ? (
+                  <p className="lt-secondary lt-small">{fmt(t.pickerEmpty, { q: query.trim() })}</p>
+                ) : (
+                  <div
+                    ref={grid}
+                    className="lt-tiles lt-qs-grid"
+                    role="group"
+                    aria-label={t.qsTargets}
+                    onKeyDown={onGridKey}
+                  >
+                    {shown.map((target) => {
+                      const id = targetId(target);
+                      const send = liveSendFor(outgoing, target.kind, id, now);
+                      const hover = dropHover === targetDropKey(target);
+                      return target.kind === "device" ? (
                         <DeviceTile
-                          key={device.id}
+                          key={id}
                           t={t}
                           locale={locale}
-                          device={device}
-                          presence={presence[device.id]}
-                          send={sends[device.id]}
-                          armed
-                          dropHover={dropHover === `device:${device.id}`}
+                          device={target.device}
+                          presence={presence[id]}
+                          send={send}
+                          transfers={transfers}
+                          starting={starting === id ? { kind: "sending" } : undefined}
+                          armed={!busy && !batchDone}
+                          dropHover={hover}
                           busy={busy || batchDone}
-                          onSend={() => sendTo(device)}
+                          onSend={() => void sendTo(target)}
                         />
-                      ))}
-                    </div>
-                  </Section>
+                      ) : (
+                        <PersonTile
+                          key={id}
+                          t={t}
+                          locale={locale}
+                          contact={target.contact}
+                          presence={contactPresence[id]}
+                          send={send}
+                          transfers={transfers}
+                          starting={starting === id ? { kind: "sending" } : undefined}
+                          armed={!busy && !batchDone}
+                          dropHover={hover}
+                          onSend={() => void sendTo(target)}
+                        />
+                      );
+                    })}
+                  </div>
                 )}
-
-                <Section note={openlistConfigured ? undefined : t.quickOpenlistNote}>
-                  <SectionHead title={t.linkTitle} />
-                  <Segmented
-                    label={t.linkMethod}
-                    value={mode}
-                    onChange={setMode}
-                    options={[
-                      { value: "p2p_seeding", label: t.methodDirect },
-                      {
-                        value: "open_list_archive",
-                        label: t.methodOpenList,
-                        disabled: !openlistConfigured,
-                      },
-                    ]}
-                  />
-                </Section>
               </>
             )}
           </>
@@ -406,14 +483,25 @@ export function QuickSend({
 
       <footer className="lt-actionbar">
         {status}
-        <PushButton
-          variant="primary"
-          disabled={!canCreate}
-          onClick={createLink}
-          title={shortcut("Enter")}
-        >
-          {creating ? t.creatingShare : t.quickCreateBtn}
-        </PushButton>
+        {items.length > 0 && (
+          <div className="lt-actionbar-actions">
+            {cloudConfigured && (
+              <Segmented
+                label={t.linkMethod}
+                value={mode}
+                onChange={setMode}
+                options={[
+                  { value: "p2p_seeding", label: t.methodDirect },
+                  { value: "open_list_archive", label: t.methodCloud },
+                ]}
+              />
+            )}
+            {/* The tiles are the main way out of this window; a link is the alternative. */}
+            <PushButton disabled={!canCreate} onClick={createLink} title={shortcut("Enter")}>
+              {creating ? t.creatingShare : t.createLink}
+            </PushButton>
+          </div>
+        )}
       </footer>
     </div>
   );

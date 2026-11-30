@@ -23,6 +23,21 @@ use std::time::{Duration, Instant};
 /// copies stay on this machine's clipboard only.
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 
+/// What text Lightning copies for the user is
+/// ([`LightningService::copy_for_user_as`](crate::LightningService::copy_for_user_as)). Closed
+/// on purpose: anything not named here (a token, an invite, a key, a password) is
+/// [`Private`](Self::Private), which is never recorded or synced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CopyKind {
+    /// Never recorded, never synced.
+    #[default]
+    Private,
+    /// A link to one of this device's own shares: never recorded, but also put on the
+    /// clipboards of the user's other desktops (an ephemeral push, on the local network
+    /// only). Checked here: text that is not exactly such a link is treated as `Private`.
+    OwnShareLink,
+}
+
 /// How long a write of ours is remembered for the watcher to recognise. It normally sees the
 /// write on its next look (well under a second); this only bounds the leftovers of writes it
 /// never saw because something else was copied first.

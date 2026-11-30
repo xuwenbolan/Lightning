@@ -62,6 +62,7 @@ async fn a_failed_receive_of_any_ticket_kind_ends_failed_and_frees_the_counter()
         is_zip: false,
         total_bytes: 10,
         fetch_url: None,
+        fetch_parts: Vec::new(),
     }
     .encode_uri()
     .unwrap();

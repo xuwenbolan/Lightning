@@ -1,0 +1,30 @@
+[package]
+name = "lightning-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Lightning's secret store: the operating system's keychain, or a private file where there is none"
+
+# At the bottom of the crate layering with lightning-proto: it knows nothing of Lightning
+# beyond the shape of its key names. lightning-core keeps proxy passwords in it, and the
+# storage backends their credentials.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# Secrets are wiped from memory when the value returned is dropped. Already linked.
+zeroize = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The login keychain (generic passwords). Already linked by rustls-native-certs.
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+# Windows Credential Manager (generic credentials). Already linked.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[dev-dependencies]
+tempfile.workspace = true

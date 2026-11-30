@@ -23,7 +23,6 @@ use lightning_proto::{
     PairedPeer, PeerInfo, DEVICE_CODE_PREFIX,
 };
 use lightning_storage::StorageError;
-use rand::RngCore;
 use serde::Serialize;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -113,7 +112,7 @@ impl InvitesState {
     /// A new invite with a fresh secret, valid from `now`.
     fn issue(&self, kind: PairKind, now: Instant) -> (Uuid, [u8; SECRET_BYTES]) {
         let mut secret = [0u8; SECRET_BYTES];
-        rand::thread_rng().fill_bytes(&mut secret);
+        rand::fill(&mut secret);
         let id = Uuid::new_v4();
         let mut pending = self.pending();
         pending.retain(|invite| invite.is_live(now));

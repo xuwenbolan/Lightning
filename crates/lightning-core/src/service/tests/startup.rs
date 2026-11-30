@@ -1,4 +1,5 @@
 use super::*;
+use lightning_net::RelayChoice;
 use tempfile::tempdir;
 
 /// A relay URL is free text in Settings, and iroh refuses to start on one it cannot parse:
@@ -9,14 +10,21 @@ fn an_unusable_relay_url_is_left_out_and_reported() {
     let discovery_for = |relay: Option<&str>| {
         let mut config = AppConfig::default();
         config.network.custom_relay_url = relay.map(String::from);
-        let (discovery, notice) = production_discovery(&config);
-        let DiscoveryConfig::Production {
-            custom_relay_url, ..
-        } = discovery
-        else {
+        let (discovery, notice) = production_discovery(&config, &NetEnv::direct());
+        let DiscoveryConfig::Production { relays, .. } = discovery else {
             panic!("production discovery expected");
         };
-        (custom_relay_url, notice)
+        let url = match relays {
+            RelayChoice::Default => None,
+            RelayChoice::Custom {
+                relays,
+                with_defaults,
+            } => {
+                assert!(!with_defaults, "the single relay replaces n0's");
+                Some(relays[0].url.clone())
+            }
+        };
+        (url, notice)
     };
 
     for typo in [
@@ -36,6 +44,34 @@ fn an_unusable_relay_url_is_left_out_and_reported() {
     );
     assert_eq!(discovery_for(None), (None, None));
     assert_eq!(discovery_for(Some("  ")), (None, None));
+
+    // The same for an entry of the list: the usable ones are kept, next to n0's.
+    let mut config = AppConfig::default();
+    config.network.relays = vec![
+        crate::config::RelayEntry {
+            url: "relay.example.com".into(),
+            auth_token: None,
+        },
+        crate::config::RelayEntry {
+            url: "https://ok.example.com".into(),
+            auth_token: Some("t".into()),
+        },
+    ];
+    let (discovery, notice) = production_discovery(&config, &NetEnv::direct());
+    assert_eq!(notice, Some(StartupNotice::RelayUrlIgnored));
+    let DiscoveryConfig::Production { relays, .. } = discovery else {
+        panic!("production discovery expected");
+    };
+    assert_eq!(
+        relays,
+        RelayChoice::Custom {
+            relays: vec![lightning_net::RelaySpec {
+                url: "https://ok.example.com".into(),
+                auth_token: Some("t".into()),
+            }],
+            with_defaults: true,
+        }
+    );
 }
 
 #[test]

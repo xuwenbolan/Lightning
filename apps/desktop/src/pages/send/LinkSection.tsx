@@ -27,8 +27,8 @@ export function LinkSection({
   setOptions,
   open,
   setOpen,
-  openlistConfigured,
-  onOpenListSetup,
+  cloudConfigured,
+  onCloudSetup,
 }: {
   t: Dictionary;
   locale: SupportedLocale;
@@ -36,12 +36,12 @@ export function LinkSection({
   setOptions: (patch: Partial<LinkOptions>) => void;
   open: boolean;
   setOpen: (open: boolean) => void;
-  openlistConfigured: boolean;
-  onOpenListSetup: () => void;
+  cloudConfigured: boolean;
+  onCloudSetup: () => void;
 }) {
-  const viaOpenList = options.mode === "open_list_archive";
+  const viaCloud = options.mode === "open_list_archive";
   const limit = parseDownloadLimit(options.maxDownloads);
-  const limitInvalid = !viaOpenList && !options.burnAfterRead && !limit.ok;
+  const limitInvalid = !viaCloud && !options.burnAfterRead && !limit.ok;
   const limitHelp = useId();
   const panel = useId();
 
@@ -53,12 +53,12 @@ export function LinkSection({
   };
   // One-line answer to "who can open this, and for how long?" shown while the options are folded.
   const limitsSummary = [
-    !viaOpenList &&
+    !viaCloud &&
       (options.password.trim() ? t.limitsSummaryPassword : t.limitsSummaryNoPassword),
     options.ttlHours
       ? fmt(t.limitsSummaryExpiry, { t: expiryLabel[options.ttlHours] ?? options.ttlHours })
       : t.limitsSummaryNever,
-    !viaOpenList &&
+    !viaCloud &&
       (options.burnAfterRead
         ? t.limitBurn
         : !limit.ok
@@ -79,25 +79,25 @@ export function LinkSection({
         onChange={(mode) => setOptions({ mode })}
         options={[
           { value: "p2p_seeding", label: t.methodDirect },
-          { value: "open_list_archive", label: t.methodOpenList },
+          { value: "open_list_archive", label: t.methodCloud },
         ]}
       />
-      {viaOpenList && !openlistConfigured ? (
+      {viaCloud && !cloudConfigured ? (
         // The method stays selectable so it can be discovered; what is missing is said here,
         // with the way to fix it, instead of failing after "Create Link".
         <p className="lt-note">
-          {t.openlistSetupNeeded}{" "}
-          <button type="button" className="lt-link lt-link-inline" onClick={onOpenListSetup}>
-            {t.openlistSetupAction}
+          {t.cloudSetupNeeded}{" "}
+          <button type="button" className="lt-link lt-link-inline" onClick={onCloudSetup}>
+            {t.cloudSetupAction}
           </button>
         </p>
       ) : (
-        <p className="lt-note">{viaOpenList ? t.methodOpenListDesc : t.methodDirectDesc}</p>
+        <p className="lt-note">{viaCloud ? t.methodCloudDesc : t.methodDirectDesc}</p>
       )}
 
       <div className="lt-inline-bar">
         <span className="lt-facts">
-          {viaOpenList && options.encryption === "plain_direct" ? (
+          {viaCloud && options.encryption === "plain_direct" ? (
             <span className="lt-fact">
               <Unlock strokeWidth={2} aria-hidden />
               {t.factPlain}
@@ -125,7 +125,7 @@ export function LinkSection({
       {open && (
         <div id={panel} className="lt-appear">
           <Group>
-            {viaOpenList && (
+            {viaCloud && (
               <Row label={t.encryptUpload} description={t.encryptUploadDesc}>
                 <Toggle
                   label={t.encryptUpload}
@@ -134,7 +134,7 @@ export function LinkSection({
                 />
               </Row>
             )}
-            {!viaOpenList && (
+            {!viaCloud && (
               <Row label={t.limitPassword}>
                 <Field
                   type="password"
@@ -160,7 +160,7 @@ export function LinkSection({
                 <option value="">{t.expiryNever}</option>
               </Select>
             </Row>
-            {!viaOpenList && (
+            {!viaCloud && (
               <>
                 <Row
                   label={t.limitDownloads}
@@ -196,7 +196,7 @@ export function LinkSection({
               </>
             )}
           </Group>
-          {viaOpenList && <p className="lt-note">{t.limitsOpenListNote}</p>}
+          {viaCloud && <p className="lt-note">{t.limitsCloudNote}</p>}
         </div>
       )}
     </Section>

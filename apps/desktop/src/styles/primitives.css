@@ -1,0 +1,561 @@
+@layer components {
+  /* ---------- Grouped form ---------- */
+
+  .lt-section + .lt-section {
+    margin-top: 22px;
+  }
+  .lt-section-title {
+    padding: 0 2px 8px;
+    font-weight: 600;
+  }
+  /* A page's sections that are not each a <Section> (Activity's groups): the same gap. */
+  .lt-section-title:not(:first-child) {
+    margin-top: 22px;
+  }
+  /* A section title with an action at its end (Activity's "Clear Finished"). */
+  .lt-section-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 4px;
+  }
+  .lt-section-title-row > h3 {
+    font: inherit;
+  }
+  .lt-section-title-row > :not(h3) {
+    font-weight: 400;
+  }
+  /* A second group in the same section (a destructive action kept apart). */
+  .lt-group + .lt-group-after {
+    margin-top: 12px;
+  }
+  .lt-group {
+    overflow: hidden;
+    border: var(--hl) solid var(--hair);
+    border-radius: var(--r-group);
+    background: var(--surface);
+    box-shadow: var(--surface-shadow);
+  }
+  .lt-row {
+    position: relative;
+    display: flex;
+    min-height: var(--row-h);
+    align-items: center;
+    gap: 10px;
+    padding: 7px var(--row-px);
+  }
+  .lt-row + .lt-row::before,
+  .lt-qr-wrap + .lt-row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: var(--sep-inset);
+    right: var(--sep-inset);
+    height: var(--hl);
+    background: var(--hair);
+  }
+  .lt-row[data-indent="true"] {
+    padding-left: calc(var(--row-px) + 26px);
+  }
+  .lt-row[data-indent="true"]::before {
+    left: calc(var(--row-px) + 26px);
+  }
+  /* The text column of a row. Its width is a floor for the text, not a size: a flex item's
+     automatic minimum is min(this width, the width of its content), so a short label never
+     reserves more than it needs, a long one is cut no shorter than this, and the column still
+     grows to fill a wide row. When a row runs out of room, this column gives up its spare
+     space first (the large shrink factor); only then do the fields and values beside it
+     shrink, and the label is the last thing to be truncated. */
+  .lt-row-main {
+    width: min(14em, 50%);
+    flex: 1 1000 auto;
+  }
+  /* `width: max-content` makes a short description count at its one-line width in that
+     minimum (so a field shrinks before the description wraps); the 100% min and max keep the
+     box itself as wide as the column, where the text wraps as usual. */
+  .lt-row-desc {
+    width: max-content;
+    min-width: 100%;
+    max-width: 100%;
+    margin-top: 2px;
+    font-size: var(--fs-small);
+    line-height: 1.4;
+    color: var(--label-2);
+  }
+  .lt-row-trailing {
+    display: flex;
+    min-width: 0;
+    flex: 0 1 auto;
+    align-items: center;
+    gap: 8px;
+  }
+  .lt-row-trailing > .lt-field {
+    min-width: 4em;
+  }
+  /* Row variants: content stacked under the label line, a bar of text buttons, trailing actions. */
+  .lt-row-stack {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .lt-row-links {
+    gap: 2px;
+    padding-left: 6px;
+  }
+  .lt-row-end {
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  /* A read-only value (code, key, ID) at the end of a row: capped, truncated, selectable. */
+  .lt-value {
+    min-width: 0;
+    max-width: 240px;
+    overflow: hidden;
+    font-family: var(--font-mono);
+    font-size: var(--fs-small);
+    color: var(--label-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  /* Pairing QR: always dark-on-white so phone cameras read it in dark mode too. */
+  .lt-qr-wrap {
+    display: flex;
+    justify-content: center;
+    padding: 16px var(--row-px);
+  }
+  .lt-qr {
+    display: block;
+    width: 196px;
+    height: 196px;
+    padding: 6px;
+    border-radius: 12px;
+    background: #fff;
+    box-shadow: 0 0 0 var(--hl) var(--hair);
+  }
+  /* Numbered instructions (the iPhone setup guide): a small round figure leading each row. */
+  .lt-step-num {
+    display: inline-flex;
+    width: 20px;
+    height: 20px;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: var(--fill-2);
+    font-size: var(--fs-small);
+    font-weight: 600;
+    color: var(--label-2);
+  }
+  .lt-steps .lt-truncate {
+    white-space: normal;
+  }
+  /* Several QR codes side by side (the pre-made Shortcuts), each with its caption. */
+  .lt-qr-grid {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 16px;
+    padding: 16px var(--row-px);
+  }
+  .lt-qr-grid + .lt-row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: var(--sep-inset);
+    right: var(--sep-inset);
+    height: var(--hl);
+    background: var(--hair);
+  }
+  .lt-qr-tile {
+    display: flex;
+    width: 148px;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    text-align: center;
+  }
+  .lt-qr-tile > .lt-qr {
+    width: 132px;
+    height: 132px;
+  }
+  .lt-qr-caption {
+    font-size: var(--fs-small);
+    line-height: 1.4;
+    color: var(--label-2);
+  }
+  .lt-disclosure > summary {
+    list-style: none;
+  }
+  .lt-disclosure > summary:not(.lt-row) {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .lt-disclosure > summary::-webkit-details-marker {
+    display: none;
+  }
+  /* One disclosure everywhere (People's Blocked, Activity's Ignored, Network's rules): a
+     leading chevron that turns 90° when open. ::after because rows draw hairlines with ::before. */
+  .lt-disclosure > summary::after {
+    content: "";
+    order: -1;
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    margin: 0 2px 0 1px;
+    border-right: 1.5px solid var(--label-2);
+    border-bottom: 1.5px solid var(--label-2);
+    transform: rotate(-45deg);
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .lt-disclosure[open] > summary::after {
+    transform: rotate(45deg);
+  }
+  /* The same disclosure as a button heading a section that folds (Activity's "Ended Shares"),
+     where the section's own action stays outside the fold. */
+  .lt-fold {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: -2px;
+    padding: 0 2px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: default;
+  }
+  .lt-fold::before {
+    content: "";
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    margin: 0 2px 0 1px;
+    border-right: 1.5px solid var(--label-2);
+    border-bottom: 1.5px solid var(--label-2);
+    transform: rotate(-45deg);
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .lt-fold[aria-expanded="true"]::before {
+    transform: rotate(45deg);
+  }
+  .lt-note {
+    padding: 8px 2px 0;
+    font-size: var(--fs-small);
+    line-height: 1.5;
+    color: var(--label-2);
+  }
+  .lt-seg + .lt-note {
+    padding-top: 6px;
+  }
+  /* A note that leads its page instead of trailing a group. */
+  .lt-note-lead {
+    padding: 0 2px 14px;
+  }
+  .lt-secondary {
+    color: var(--label-2);
+  }
+  .lt-small {
+    font-size: var(--fs-small);
+  }
+  .lt-ok-text {
+    color: var(--ok-text);
+  }
+  .lt-danger-text {
+    color: var(--danger);
+  }
+
+  /* Feedback next to the thing it is about (bottom bars, row results, section notes). Unlike a
+     label it wraps, so an error can be read whole, and it can be selected and copied. */
+  .lt-status {
+    min-width: 0;
+    font-size: var(--fs-small);
+    line-height: 1.4;
+    color: var(--label-2);
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .lt-status[data-tone="ok"] {
+    color: var(--ok-text);
+  }
+  .lt-status[data-tone="danger"] {
+    color: var(--danger);
+  }
+  /* "Details" after an error: the raw text from the core, one click away. */
+  .lt-status-more {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    margin-left: 6px;
+    border-radius: 4px;
+    color: var(--label-2);
+    vertical-align: baseline;
+  }
+  .lt-status-more:hover {
+    color: var(--label);
+  }
+  .lt-status-more:focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
+  .lt-status-more .lt-chevron {
+    width: 11px;
+    height: 11px;
+  }
+  .lt-status-detail {
+    display: block;
+    margin-top: 2px;
+    font-family: var(--font-mono);
+    font-size: var(--fs-small);
+    color: var(--label-2);
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  /* In a bar the message takes the free width. Six lines hold any realistic error whole; past
+     that it scrolls, so the bar can never push the default button out of the window. */
+  .lt-bottombar .lt-status,
+  .lt-actionbar .lt-status {
+    max-height: calc(1.4em * 6);
+    flex: 1 1 auto;
+    overflow-y: auto;
+  }
+
+  /* ---------- Controls ---------- */
+
+  .lt-btn {
+    display: inline-flex;
+    height: var(--ctl-h);
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 0 10px;
+    border-radius: var(--r-ctl);
+    background: var(--control);
+    box-shadow: var(--control-edge);
+    color: var(--label);
+    white-space: nowrap;
+  }
+  .lt-btn:active:not(:disabled) {
+    background: color-mix(in srgb, var(--control) 100%, rgb(var(--ink)) 6%);
+    filter: brightness(0.96);
+  }
+  .lt-btn:disabled {
+    opacity: 0.45;
+  }
+  /* Fluent push buttons answer the pointer; macOS ones do not. */
+  html[data-platform="windows"] .lt-btn:hover:not(:active, :disabled) {
+    background: color-mix(in srgb, var(--control) 100%, rgb(var(--ink)) 4%);
+  }
+  .lt-btn-primary {
+    background: var(--tint-fill);
+    box-shadow:
+      inset 0 0.5px 0 rgb(255 255 255 / 0.16),
+      0 0.5px 1.5px rgb(0 0 0 / 0.22);
+    color: var(--on-tint);
+    font-weight: 500;
+  }
+  .lt-btn-primary:active:not(:disabled) {
+    background: var(--tint-fill);
+    filter: brightness(1.25);
+  }
+  /* The accent button answers by deepening, never by fading: a lighter or translucent fill
+     would take its white label below 4.5:1. */
+  html[data-platform="windows"] .lt-btn-primary:hover:not(:active, :disabled) {
+    background: color-mix(in srgb, var(--tint-fill) 90%, #000);
+  }
+  .dark .lt-btn-primary:active:not(:disabled) {
+    filter: brightness(0.85);
+  }
+  .lt-btn-primary:disabled {
+    background: var(--fill-2);
+    box-shadow: none;
+    color: var(--label-3);
+    opacity: 1;
+  }
+  .lt-btn-lg {
+    height: var(--ctl-h-lg);
+    padding: 0 14px;
+  }
+  html[data-platform="windows"] .lt-btn {
+    padding: 0 12px;
+  }
+  html[data-platform="windows"] .lt-btn-lg {
+    padding: 0 20px;
+  }
+
+  /* The confirming half of a two-step destructive action; nothing is red at rest. */
+  .lt-btn-danger {
+    color: var(--danger);
+  }
+  /* The confirmation under a pasted invite, before it is used. */
+  .lt-invite-confirm {
+    margin-top: 8px;
+  }
+  /* The question names the inviter; it wraps instead of losing the name. */
+  .lt-invite-confirm .lt-truncate {
+    white-space: normal;
+  }
+  /* Groups Cancel / Confirm for key handling without adding a box to the row's layout. */
+  .lt-confirm {
+    display: contents;
+  }
+
+  .lt-icon-btn {
+    display: inline-flex;
+    width: var(--ctl-h);
+    height: var(--ctl-h);
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--r-ctl);
+    color: var(--label-2);
+  }
+  .lt-icon-btn:hover {
+    background: var(--fill-2);
+    color: var(--label);
+  }
+
+  /* Switch — macOS small switch by default. */
+  .lt-switch {
+    position: relative;
+    width: 32px;
+    height: 18px;
+    flex-shrink: 0;
+    border-radius: 9px;
+    background: rgb(var(--ink) / 0.15);
+    box-shadow: inset 0 0 0 0.5px rgb(var(--ink) / 0.06);
+    transition: background var(--dur-fast);
+  }
+  .lt-switch::after {
+    content: "";
+    position: absolute;
+    top: 1px;
+    left: 1px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow:
+      0 0 0 0.5px rgb(0 0 0 / 0.06),
+      0 1px 2px rgb(0 0 0 / 0.24);
+    transition:
+      transform var(--dur) var(--ease-out),
+      background var(--dur-fast);
+  }
+  .lt-switch[aria-checked="true"] {
+    background: var(--tint-fill);
+  }
+  .lt-switch[aria-checked="true"]::after {
+    transform: translateX(14px);
+    background: var(--on-tint);
+  }
+  .lt-switch:disabled {
+    opacity: 0.4;
+  }
+  html[data-platform="windows"] .lt-switch {
+    width: 40px;
+    height: 20px;
+    border-radius: 10px;
+    background: transparent;
+    box-shadow: inset 0 0 0 1px rgb(var(--ink) / 0.55);
+  }
+  html[data-platform="windows"] .lt-switch::after {
+    top: 4px;
+    left: 4px;
+    width: 12px;
+    height: 12px;
+    background: rgb(var(--ink) / 0.62);
+    box-shadow: none;
+  }
+  html[data-platform="windows"] .lt-switch[aria-checked="true"] {
+    background: var(--tint-fill);
+    box-shadow: none;
+  }
+  html[data-platform="windows"] .lt-switch[aria-checked="true"]::after {
+    transform: translateX(20px);
+    background: var(--on-tint);
+  }
+
+  /* Text field: a bezel of its own on both platforms (a borderless, right-aligned value read
+     as plain text in the macOS rows, and nobody saw it was editable). */
+  .lt-field {
+    height: var(--ctl-h);
+    min-width: 0;
+    padding: 0 6px;
+    border-radius: var(--r-ctl);
+    background: var(--control);
+    box-shadow: var(--control-edge);
+    color: var(--label);
+    text-align: left;
+    /* A field squeezed by a narrow row ends its value or placeholder with an ellipsis. */
+    text-overflow: ellipsis;
+    outline: none;
+  }
+  /* Preferred widths by what the field holds: a number, a short name, text, a URL, a share link. */
+  .lt-field[data-width="xs"] {
+    width: 64px;
+  }
+  .lt-field[data-width="sm"] {
+    width: 160px;
+  }
+  .lt-field[data-width="md"] {
+    width: 220px;
+  }
+  .lt-field[data-width="lg"] {
+    width: 260px;
+  }
+  .lt-field[data-width="xl"] {
+    width: 380px;
+  }
+  /* Not --label-3: a placeholder says what goes in the field (tokens.test.mjs). */
+  .lt-field::placeholder {
+    color: var(--label-2);
+  }
+  .lt-field:focus {
+    box-shadow: var(--focus);
+  }
+  /* A value that cannot be saved: a red ring, also while focused (the reason is in the row). */
+  .lt-field[aria-invalid="true"],
+  html[data-platform="windows"] .lt-field[aria-invalid="true"],
+  html[data-platform="windows"] .lt-field[aria-invalid="true"]:focus {
+    box-shadow:
+      0 0 0 1px var(--danger),
+      0 0 0 3px color-mix(in srgb, var(--danger) 25%, transparent);
+  }
+  .lt-field:disabled {
+    color: var(--label-3);
+    opacity: 0.6;
+  }
+  .lt-field[type="number"]::-webkit-inner-spin-button {
+    display: none;
+  }
+  html[data-platform="windows"] .lt-field {
+    padding: 0 10px;
+    background: var(--control);
+    box-shadow: var(--textbox-edge);
+    text-align: left;
+  }
+  html[data-platform="windows"] .lt-field:focus {
+    box-shadow: var(--textbox-edge-focus);
+  }
+
+  /* The window before its content has loaded (see LaunchShell in App.tsx). */
+  .lt-launch {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--label-2);
+  }
+  .lt-launch svg {
+    width: 16px;
+    height: 16px;
+  }
+}

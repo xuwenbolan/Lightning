@@ -13,19 +13,25 @@ export function ErrorText({
   t,
   problem,
   text,
+  peer,
   live,
+  tone = "danger",
   className,
 }: {
   t: Dictionary;
   problem: Problem;
   /** What failed, when the caller knows better than the code (the updater's step). */
   text?: string;
+  /** The device or person on the other side, for the sentences that name them. */
+  peer?: string | null;
   live?: boolean;
+  /** "neutral" for an outcome that is not the product failing (cancelled, interrupted). */
+  tone?: "danger" | "neutral";
   className?: string;
 }) {
   return (
-    <StatusText tone="danger" live={live} className={className}>
-      {text ?? problemText(t, problem)}
+    <StatusText tone={tone === "danger" ? "danger" : undefined} live={live} className={className}>
+      {text ?? problemText(t, problem, peer)}
       {problem.detail && (
         <Detail
           // A different failure starts from its own default again.

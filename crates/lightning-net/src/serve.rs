@@ -11,6 +11,7 @@
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, ChunkRangesSeq};
 use lightning_proto::ChannelKind;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -68,6 +69,9 @@ pub struct ServeInfo {
     pub root_hash: String,
     /// The lease scopes (share ids) that allowed the fetch when it started.
     pub scopes: Vec<Uuid>,
+    /// The path the connection runs on as of this event (LAN, direct, relay), and its
+    /// round-trip time: looked at again with every `Progress`, since a connection that
+    /// starts on the relay usually goes direct a moment later.
     pub channel: ChannelKind,
     pub rtt_ms: Option<u32>,
 }
@@ -164,53 +168,176 @@ pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 /// How far a served download has got, counted in bytes of the share's files.
 ///
 /// The provider reports positions inside the blob it is sending, not amounts, and a receiver
-/// that resumes asks only for what it is missing. So progress is where the transfer stands:
-/// every file it has moved past counts in full, the current one up to the last position
-/// sent. For a resumed download that is the truth too, since what was skipped is what the
-/// receiver already has.
+/// may ask for any part of a file, on several streams at once (a parallel download asks for
+/// one chunk range of one large file per stream). So the meter follows each request on its
+/// own and counts what each one moved since its first position in a file. A file a request
+/// moved past to the next one counts in full: a request goes through its files in order, so
+/// whatever of that file it did not send, the receiver did not ask for because it has it.
+///
+/// A receiver first checks the share's size: that request brings the last block of every
+/// file (all of a small one) and is not counted while it might still be the end of it
+/// ([`asks_for_file_bytes`]). Once a request for file content follows, what it brought is
+/// counted too, through [`probed`](Self::probed) and [`accept_probe`](Self::accept_probe).
+///
+/// What a resumed download had before it started is not counted, so the sender's figure can
+/// fall short of the receiver's by what an earlier try brought; it never runs ahead of what
+/// was sent, and it never goes back.
 #[derive(Debug, Default)]
 pub(crate) struct Meter {
-    /// Size of the file blobs the transfer has moved past.
-    passed: u64,
-    index: u64,
-    size: u64,
-    position: u64,
+    /// By request: the file it is sending and how far it got in it.
+    cursors: HashMap<u64, Cursor>,
+    /// By index in the request (files from [`FIRST_FILE_INDEX`]): what was sent of each.
+    files: HashMap<u64, FileTally>,
+    /// Files of the size check, with the bytes it sent of each, until a fetch follows it.
+    probe: HashMap<u64, (u64, u64)>,
     last_report: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Cursor {
+    index: u64,
+    /// Where in the file this request was at its last report; `None` before its first.
+    position: Option<u64>,
+    /// Where the request's range in this file ends, when known.
+    end: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct FileTally {
+    size: u64,
+    moved: u64,
+    /// What the size check sent of it.
+    probed: u64,
+    through: bool,
+}
+
+impl FileTally {
+    fn counted(&self) -> u64 {
+        if self.through {
+            self.size
+        } else {
+            (self.moved + self.probed).min(self.size)
+        }
+    }
+}
+
+/// The unit the provider sends a file in: a report's chunk began at most this far back.
+const BLOCK_BYTES: u64 = 16 * 1024;
+
+/// The bytes a GET asks for in one blob: from the start of its first range to the end of its
+/// last (`None`: to the end of the blob).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub start: u64,
+    pub end: Option<u64>,
+}
+
+/// Where a GET's range begins and ends in each blob it asks for, by index in the request.
+///
+/// Kept as the request's own run-length form and looked up when a blob starts: the other
+/// side chooses how far its request reaches before it repeats, and a request of a few bytes
+/// can skip millions of blobs. Spelling that out per blob would cost time and memory the
+/// other side decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestStarts(ChunkRangesSeq);
+
+impl RequestStarts {
+    pub(crate) fn of(ranges: &ChunkRangesSeq) -> Self {
+        Self(ranges.clone())
+    }
+
+    pub(crate) fn at(&self, index: u64) -> Option<Span> {
+        // A binary search over the request's runs.
+        let bounds = self.0[index].boundaries();
+        let byte = |chunk: u64| chunk.saturating_mul(1024);
+        bounds.first().map(|start| Span {
+            start: byte(start.0),
+            // An even count of boundaries ends in a closed range.
+            end: bounds
+                .len()
+                .is_multiple_of(2)
+                .then(|| byte(bounds[bounds.len() - 1].0)),
+        })
+    }
+}
+
 impl Meter {
-    pub(crate) fn blob_started(&mut self, index: u64, size: u64) {
-        self.pass_current();
-        self.index = index;
-        self.size = size;
-    }
-
-    pub(crate) fn position(&mut self, end_offset: u64) {
-        self.position = end_offset.min(self.size);
-    }
-
-    /// A request ended. One that sent everything has also finished its last blob.
-    pub(crate) fn request_ended(&mut self, sent_all: bool) {
-        if sent_all {
-            self.pass_current();
+    /// The size check began sending a file: what it sends of it is its last block.
+    pub(crate) fn probed(&mut self, index: u64, size: u64) {
+        if index >= FIRST_FILE_INDEX && size > 0 {
+            let last_block = size - (size - 1) / BLOCK_BYTES * BLOCK_BYTES;
+            self.probe.insert(index, (size, last_block));
         }
     }
 
-    fn pass_current(&mut self) {
-        if self.index >= FIRST_FILE_INDEX {
-            self.passed += self.size;
+    /// A request for file content arrived: the size check before it was part of the
+    /// download after all.
+    pub(crate) fn accept_probe(&mut self) {
+        for (index, (size, sent)) in self.probe.drain() {
+            let file = self.files.entry(index).or_default();
+            file.size = size;
+            file.probed = sent;
         }
-        self.index = 0;
-        self.size = 0;
-        self.position = 0;
+    }
+
+    /// `start` is where the request's range in this file begins, when known: the provider's
+    /// progress reports are notifications that may be dropped, the first one included.
+    pub(crate) fn blob_started(&mut self, request: u64, index: u64, size: u64, span: Option<Span>) {
+        self.accept_probe();
+        self.move_on(request);
+        if index < FIRST_FILE_INDEX {
+            return;
+        }
+        self.files.entry(index).or_default().size = size;
+        self.cursors.insert(
+            request,
+            Cursor {
+                index,
+                position: span.map(|s| s.start.min(size)),
+                end: span.map(|s| s.end.unwrap_or(size).min(size)),
+            },
+        );
+    }
+
+    pub(crate) fn position(&mut self, request: u64, end_offset: u64) {
+        let Some(cursor) = self.cursors.get_mut(&request) else {
+            return;
+        };
+        let file = self.files.entry(cursor.index).or_default();
+        let end = end_offset.min(file.size);
+        // The first report of a request in a file ends its first chunk, which starts on a
+        // block boundary: where the range it asked for begins.
+        let from = cursor
+            .position
+            .unwrap_or_else(|| end.saturating_sub(1) / BLOCK_BYTES * BLOCK_BYTES);
+        file.moved += end.saturating_sub(from);
+        cursor.position = Some(from.max(end));
+    }
+
+    /// A request ended. One that sent everything also sent the rest of its range, whose
+    /// last reports may have been dropped.
+    pub(crate) fn request_ended(&mut self, request: u64, sent_all: bool) {
+        let Some(cursor) = self.cursors.remove(&request) else {
+            return;
+        };
+        if let (true, Some(end), Some(position)) = (sent_all, cursor.end, cursor.position) {
+            if let Some(file) = self.files.get_mut(&cursor.index) {
+                file.moved += end.saturating_sub(position);
+            }
+        }
+    }
+
+    /// The request goes on to its next file: the one it was in is through.
+    fn move_on(&mut self, request: u64) {
+        if let Some(cursor) = self.cursors.remove(&request) {
+            if let Some(file) = self.files.get_mut(&cursor.index) {
+                file.through = true;
+            }
+        }
     }
 
     pub(crate) fn bytes_sent(&self) -> u64 {
-        if self.index >= FIRST_FILE_INDEX {
-            self.passed + self.position
-        } else {
-            self.passed
-        }
+        self.files.values().map(FileTally::counted).sum()
     }
 
     /// Whether a progress report is due at `now`; if so, it counts as made.
@@ -230,33 +357,152 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_meter_counts_files_only_and_where_the_transfer_stands() {
+    fn the_meter_counts_files_only_and_what_was_sent() {
         let mut meter = Meter::default();
         // The hash sequence and the collection metadata do not count.
-        meter.blob_started(0, 96);
-        meter.position(96);
-        meter.blob_started(1, 40);
-        meter.position(40);
+        meter.blob_started(1, 0, 96, None);
+        meter.position(1, 96);
+        meter.blob_started(1, 1, 40, None);
+        meter.position(1, 40);
         assert_eq!(meter.bytes_sent(), 0);
 
-        meter.blob_started(2, 1000);
-        meter.position(400);
+        meter.blob_started(1, 2, 1000, None);
+        meter.position(1, 400);
         assert_eq!(meter.bytes_sent(), 400);
         // The next file starting means the previous one is through.
-        meter.blob_started(3, 500);
+        meter.blob_started(1, 3, 500, None);
         assert_eq!(meter.bytes_sent(), 1000);
-        meter.position(500);
-        meter.request_ended(true);
+        meter.position(1, 500);
+        meter.request_ended(1, true);
         assert_eq!(meter.bytes_sent(), 1500);
 
-        // A resumed request starts in the middle of a file: the position is what counts.
+        // A resumed request starts in the middle of a file: what it sends is what counts.
         let mut resumed = Meter::default();
-        resumed.blob_started(2, 1000);
-        resumed.position(900);
-        assert_eq!(resumed.bytes_sent(), 900);
+        resumed.blob_started(1, 2, 100_000, None);
+        resumed.position(1, 2 * BLOCK_BYTES + 1000);
+        assert_eq!(resumed.bytes_sent(), 1000);
+        resumed.position(1, 90_000);
+        assert_eq!(resumed.bytes_sent(), 90_000 - 2 * BLOCK_BYTES);
         // Cut short there, the file is not counted as through.
-        resumed.request_ended(false);
-        assert_eq!(resumed.bytes_sent(), 900);
+        resumed.request_ended(1, false);
+        assert_eq!(resumed.bytes_sent(), 90_000 - 2 * BLOCK_BYTES);
+    }
+
+    #[test]
+    fn a_dropped_first_report_loses_nothing_when_the_start_is_known() {
+        let size = 8 * BLOCK_BYTES;
+        let ranges = ChunkRangesSeq::from_ranges([
+            ChunkRanges::empty(),
+            ChunkRanges::empty(),
+            ChunkRanges::chunks(32..64),
+        ]);
+        let starts = RequestStarts::of(&ranges);
+        assert_eq!(
+            starts.at(2),
+            Some(Span {
+                start: 2 * BLOCK_BYTES,
+                end: Some(4 * BLOCK_BYTES)
+            })
+        );
+        assert_eq!(starts.at(0), None);
+        let mut meter = Meter::default();
+        meter.blob_started(1, 2, size, starts.at(2));
+        // The reports for the first two blocks of the range never arrived.
+        meter.position(1, 3 * BLOCK_BYTES);
+        assert_eq!(meter.bytes_sent(), BLOCK_BYTES);
+        // Nor did the last one: the request completing says it was sent.
+        meter.request_ended(1, true);
+        assert_eq!(meter.bytes_sent(), 2 * BLOCK_BYTES);
+
+        // A whole collection: every file from its start, however many there are.
+        let all = RequestStarts::of(&ChunkRangesSeq::all());
+        let whole = Some(Span {
+            start: 0,
+            end: None,
+        });
+        assert_eq!(all.at(2), whole);
+        assert_eq!(all.at(1_000), whole);
+        // A request reaching far before it repeats is not walked to its end.
+        let far = ChunkRangesSeq::from_ranges_infinite(
+            std::iter::repeat_n(ChunkRanges::empty(), 3).chain([ChunkRanges::all()]),
+        );
+        assert_eq!(RequestStarts::of(&far).at(5), whole);
+    }
+
+    #[test]
+    fn a_request_that_skips_far_costs_nothing_to_look_into() {
+        // On the wire a request is runs of (blobs to skip, ranges): a few bytes can skip
+        // 2^40 blobs. Nothing per skipped blob may be spent on it.
+        let near = ChunkRangesSeq::from_ranges_infinite([
+            ChunkRanges::empty(),
+            ChunkRanges::empty(),
+            ChunkRanges::all(),
+        ]);
+        let mut wire = serde_json::to_value(&near).unwrap();
+        assert_eq!(wire[0][0], 2, "{wire}");
+        wire[0][0] = serde_json::json!(1u64 << 40);
+        let far: ChunkRangesSeq = serde_json::from_value(wire).unwrap();
+        let started = Instant::now();
+        let starts = RequestStarts::of(&far);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(starts.at(1 << 39), None);
+        assert_eq!(
+            starts.at((1 << 40) + 5),
+            Some(Span {
+                start: 0,
+                end: None
+            })
+        );
+    }
+
+    #[test]
+    fn what_the_size_check_sent_counts_once_a_fetch_follows() {
+        let mut meter = Meter::default();
+        // A small file whole, and the last block of a large one.
+        meter.probed(2, 100);
+        meter.probed(3, 4 * BLOCK_BYTES + 10);
+        assert_eq!(meter.bytes_sent(), 0, "maybe the receiver stops here");
+        meter.blob_started(
+            7,
+            3,
+            4 * BLOCK_BYTES + 10,
+            Some(Span {
+                start: 0,
+                end: Some(4 * BLOCK_BYTES),
+            }),
+        );
+        assert_eq!(meter.bytes_sent(), 110);
+        for block in 1..=4 {
+            meter.position(7, block * BLOCK_BYTES);
+        }
+        meter.request_ended(7, true);
+        assert_eq!(meter.bytes_sent(), 4 * BLOCK_BYTES + 110);
+    }
+
+    #[test]
+    fn parallel_ranges_of_one_file_add_up_and_never_count_twice() {
+        let size = 8 * BLOCK_BYTES;
+        let mut meter = Meter::default();
+        // Four requests, each for a quarter of one file, reporting in any order.
+        for request in 0..4u64 {
+            meter.blob_started(request, 2, size, None);
+        }
+        let mut seen = 0;
+        for step in 1..=2u64 {
+            for request in [3u64, 1, 0, 2] {
+                let start = request * 2 * BLOCK_BYTES;
+                meter.position(request, start + step * BLOCK_BYTES);
+                let now = meter.bytes_sent();
+                assert!(now >= seen, "went back from {seen} to {now}");
+                seen = now;
+            }
+        }
+        assert_eq!(meter.bytes_sent(), size);
+        for request in 0..4 {
+            meter.request_ended(request, true);
+        }
+        // Ranges ending do not make the file count twice.
+        assert_eq!(meter.bytes_sent(), size);
     }
 
     #[test]

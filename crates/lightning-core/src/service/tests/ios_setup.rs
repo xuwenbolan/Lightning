@@ -211,7 +211,7 @@ async fn shortcut_credentials_carry_a_setup_code_and_announce_their_first_use() 
         url.starts_with("https://") && url.contains(".local:"),
         "{url}"
     );
-    assert_eq!(url, credentials.addresses.last().unwrap());
+    assert_eq!(url, credentials.addresses.first().unwrap());
     assert!(credentials.setup_qr_svg.starts_with("<?xml"));
 
     // First request with the token: announced once.

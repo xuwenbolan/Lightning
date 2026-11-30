@@ -11,6 +11,7 @@
 //! v3 is base32 in lowercase: no `_` (which chat apps turn into italics), no `+` or `/`, and
 //! a link that someone retyped or a phone capitalised still reads.
 
+use crate::relays::{known_relay_id, known_relay_url};
 use crate::share::{LightningTicket, TicketError, TICKET_URI_PREFIX};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -35,6 +36,12 @@ pub struct CompactShareTicket {
 
 /// The format of the binary payload. Anything else is a link from a newer version.
 const FORMAT_P2P_SHARE: u8 = 1;
+/// A cloud archive ([`LightningTicket::Cloud`]): the format byte, then the ticket as JSON.
+/// 0.1.0 reads only [`FORMAT_P2P_SHARE`] and calls anything else "made by a newer version
+/// of Lightning" (`TicketError::UnsupportedVersion`, error code `unsupported_ticket`), which
+/// is why cloud links are written in this form and not as v2 JSON (that 0.1.0 would call
+/// damaged).
+const FORMAT_CLOUD: u8 = 2;
 const FLAG_DIR: u8 = 0b0000_0001;
 const FLAG_PASSWORD: u8 = 0b0000_0010;
 const RELAY_MASK: u8 = 0b0000_1100;
@@ -42,6 +49,9 @@ const RELAY_NONE: u8 = 0b0000_0000;
 /// One of n0's public relays, stored as its region label (`euc1-1`).
 const RELAY_N0: u8 = 0b0000_0100;
 const RELAY_URL: u8 = 0b0000_1000;
+/// A relay of [`crate::relays::KNOWN_RELAYS`], stored as its one-byte id. Links from before
+/// this existed use the two other forms, and still decode.
+const RELAY_ID: u8 = 0b0000_1100;
 const KNOWN_FLAGS: u8 = FLAG_DIR | FLAG_PASSWORD | RELAY_MASK;
 const FIXED_LEN: usize = 2 + 16 + 32 + 32;
 
@@ -58,20 +68,30 @@ impl CompactShareTicket {
         if self.requires_password {
             flags |= FLAG_PASSWORD;
         }
-        let relay = match self.relay_url.as_deref() {
+        let id_byte: [u8; 1];
+        let relay: Option<&[u8]> = match self.relay_url.as_deref() {
             None => None,
-            Some(url) => Some(match n0_region(url) {
-                Some(region) => {
+            // n0's relays keep their region label although they have ids too: 0.1.0 reads
+            // only the label and URL forms and refuses a link with an id as malformed, and
+            // almost every link names one of n0's relays. An id is written only for a known
+            // relay that has no older short form.
+            Some(url) => Some(match (n0_region(url), known_relay_id(url)) {
+                (Some(region), _) => {
                     flags |= RELAY_N0;
-                    region
+                    region.as_bytes()
                 }
-                None => {
+                (None, Some(id)) => {
+                    flags |= RELAY_ID;
+                    id_byte = [id];
+                    &id_byte
+                }
+                (None, None) => {
                     flags |= RELAY_URL;
-                    url
+                    url.as_bytes()
                 }
             }),
         };
-        let mut bytes = Vec::with_capacity(FIXED_LEN + 1 + relay.map_or(0, str::len));
+        let mut bytes = Vec::with_capacity(FIXED_LEN + 1 + relay.map_or(0, <[u8]>::len));
         bytes.push(FORMAT_P2P_SHARE);
         bytes.push(flags);
         bytes.extend_from_slice(self.share_id.as_bytes());
@@ -80,7 +100,7 @@ impl CompactShareTicket {
         if let Some(relay) = relay {
             let len = u8::try_from(relay.len()).map_err(|_| TicketError::Malformed)?;
             bytes.push(len);
-            bytes.extend_from_slice(relay.as_bytes());
+            bytes.extend_from_slice(relay);
         }
         Ok(format!(
             "{COMPACT_TICKET_URI_PREFIX}{}",
@@ -111,6 +131,12 @@ impl CompactShareTicket {
         let tail = &bytes[FIXED_LEN..];
         let relay_url = match flags & RELAY_MASK {
             RELAY_NONE if tail.is_empty() => None,
+            // One length byte saying 1, and the id. An id this build does not know is a
+            // relay of a newer one: the hint is dropped, the link still works.
+            RELAY_ID => match tail {
+                [1, id] => known_relay_url(*id).map(String::from),
+                _ => return Err(TicketError::Malformed),
+            },
             kind @ (RELAY_N0 | RELAY_URL) => {
                 // Exactly one length-prefixed string and nothing after it: a link with text
                 // glued to its end must not decode as a link with a longer relay name.
@@ -165,6 +191,9 @@ impl LightningTicket {
     pub fn decode_uri(uri: &str) -> Result<Self, TicketError> {
         let trimmed = uri.trim();
         if let Some(payload) = strip_prefix_ignore_case(trimmed, COMPACT_TICKET_URI_PREFIX) {
+            if let Some(cloud) = decode_cloud_payload(payload) {
+                return cloud;
+            }
             return CompactShareTicket::decode_payload(payload).map(LightningTicket::P2pCompact);
         }
         let payload = strip_prefix_ignore_case(trimmed, TICKET_URI_PREFIX)
@@ -196,6 +225,34 @@ impl LightningTicket {
             LightningTicket::decode_uri,
         )
     }
+}
+
+/// A cloud ticket as a v3 link: `lightning://v3/` + base32(`FORMAT_CLOUD` + JSON).
+pub(crate) fn encode_cloud_uri(ticket: &LightningTicket) -> Result<String, TicketError> {
+    let mut bytes = vec![FORMAT_CLOUD];
+    serde_json::to_writer(&mut bytes, ticket)?;
+    Ok(format!(
+        "{COMPACT_TICKET_URI_PREFIX}{}",
+        base32_encode(&bytes)
+    ))
+}
+
+/// The cloud ticket in a v3 payload, if the payload is one (`None`: another format).
+fn decode_cloud_payload(payload: &str) -> Option<Result<LightningTicket, TicketError>> {
+    let bytes = base32_decode(payload)?;
+    let (&format, json) = bytes.split_first()?;
+    if format != FORMAT_CLOUD {
+        return None;
+    }
+    Some(match serde_json::from_slice::<LightningTicket>(json) {
+        Ok(ticket @ LightningTicket::Cloud { .. }) => Ok(ticket),
+        // Only cloud tickets are written this way; a cloud ticket a newer version extended
+        // in a way this one cannot read fails like any other newer link.
+        Ok(_) => Err(TicketError::Malformed),
+        Err(err) if err.is_data() => Err(TicketError::UnsupportedVersion),
+        // Cut short or damaged on the way.
+        Err(_) => Err(TicketError::Malformed),
+    })
 }
 
 /// A link prefix and the alphabet of the payload after it.
@@ -389,8 +446,9 @@ pub struct LinkDescription {
 pub enum LinkKind {
     /// From the sender's device.
     P2p,
-    /// From an OpenList server.
-    OpenList,
+    /// From cloud storage (OpenList, WebDAV). Sent as `open_list`, the name 0.1.0 knows.
+    #[serde(rename = "open_list")]
+    Cloud,
 }
 
 #[cfg(test)]
@@ -476,9 +534,9 @@ mod tests {
                 Err(TicketError::Malformed)
             ));
         }
-        // A format this version does not know.
+        // A format this version does not know (2 is a cloud link's).
         let mut newer = base32_decode(payload).unwrap();
-        newer[0] = 2;
+        newer[0] = 3;
         assert!(matches!(
             LightningTicket::decode_uri(&format!(
                 "{COMPACT_TICKET_URI_PREFIX}{}",
@@ -486,6 +544,48 @@ mod tests {
             )),
             Err(TicketError::UnsupportedVersion)
         ));
+    }
+
+    #[test]
+    fn relay_ids_decode_and_unknown_ids_only_lose_the_hint() {
+        // n0's relays have ids, but are written as their region label, which 0.1.0 reads.
+        let uri = sample(Some("https://aps1-1.relay.n0.iroh.link"))
+            .encode_uri()
+            .unwrap();
+        let bytes = base32_decode(&uri[COMPACT_TICKET_URI_PREFIX.len()..]).unwrap();
+        assert_eq!(bytes[1] & RELAY_MASK, RELAY_N0);
+        assert_eq!(&bytes[FIXED_LEN..], b"\x06aps1-1");
+
+        let with_tail = |tail: &[u8]| {
+            let mut newer = bytes[..FIXED_LEN].to_vec();
+            newer[1] = (newer[1] & !RELAY_MASK) | RELAY_ID;
+            newer.extend_from_slice(tail);
+            LightningTicket::decode_uri(&format!(
+                "{COMPACT_TICKET_URI_PREFIX}{}",
+                base32_encode(&newer)
+            ))
+        };
+        // An id this build knows names its relay.
+        let LightningTicket::P2pCompact(back) = with_tail(&[1, 4]).unwrap() else {
+            panic!("not a compact ticket");
+        };
+        assert_eq!(
+            back.relay_url.as_deref(),
+            Some("https://aps1-1.relay.n0.iroh.link./")
+        );
+        // A relay a newer build knows and this one does not: the link works without a hint.
+        let LightningTicket::P2pCompact(newer) = with_tail(&[1, 250]).unwrap() else {
+            panic!("not a compact ticket");
+        };
+        assert_eq!(newer.relay_url, None);
+        assert_eq!(newer.root_hash, [0x3c; 32]);
+        // Anything else after the flag is damage.
+        for broken in [&[][..], &[1], &[2, 4, 4], &[1, 4, 0], &[0]] {
+            assert!(
+                matches!(with_tail(broken), Err(TicketError::Malformed)),
+                "{broken:?}"
+            );
+        }
     }
 
     #[test]
@@ -584,6 +684,7 @@ mod tests {
                 "deep/".repeat(1000),
                 "s".repeat(64)
             )),
+            fetch_parts: Vec::new(),
         };
         let long_uri = long.encode_uri().unwrap();
         assert!(long_uri.len() < MAX_LINK_CHARS);

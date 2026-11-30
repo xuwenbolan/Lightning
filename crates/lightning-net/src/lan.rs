@@ -17,7 +17,7 @@
 //! out) and is not enough to fetch anything.
 
 use iroh::{address_lookup::MemoryLookup, Endpoint, EndpointAddr, EndpointId};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use tracing::{debug, warn};
@@ -153,7 +153,7 @@ impl HeardPeers {
 }
 
 /// The address another node announced, if the announcement is one of ours and not our own.
-fn announced_addr(info: &ServiceInfo, own_id: EndpointId) -> Option<EndpointAddr> {
+fn announced_addr(info: &ResolvedService, own_id: EndpointId) -> Option<EndpointAddr> {
     let id: EndpointId = info.get_property_val_str(KEY_ID)?.parse().ok()?;
     if id == own_id {
         return None;
@@ -163,14 +163,19 @@ fn announced_addr(info: &ServiceInfo, own_id: EndpointId) -> Option<EndpointAddr
         .get_property_val_str(KEY_V6_PORT)
         .and_then(|p| p.parse::<u16>().ok());
     let mut addr = EndpointAddr::new(id);
-    for ip in info.get_addresses().iter().take(MAX_ADDRS_PER_PEER) {
+    for ip in info
+        .get_addresses()
+        .iter()
+        .map(|ip| ip.to_ip_addr())
+        .take(MAX_ADDRS_PER_PEER)
+    {
         let socket = match ip {
-            IpAddr::V4(_) => SocketAddr::new(*ip, v4_port),
+            IpAddr::V4(_) => SocketAddr::new(ip, v4_port),
             // A link-local address is useless without the interface it belongs to, which an
             // announcement does not say.
             IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => continue,
             IpAddr::V6(_) => match v6_port {
-                Some(port) => SocketAddr::new(*ip, port),
+                Some(port) => SocketAddr::new(ip, port),
                 None => continue,
             },
         };
@@ -185,7 +190,7 @@ mod tests {
     use super::*;
     use iroh::SecretKey;
 
-    fn announcement(id: &str, addresses: &str, v6_port: Option<&str>) -> ServiceInfo {
+    fn announcement(id: &str, addresses: &str, v6_port: Option<&str>) -> ResolvedService {
         let mut properties = HashMap::from([(KEY_ID.to_owned(), id.to_owned())]);
         if let Some(port) = v6_port {
             properties.insert(KEY_V6_PORT.to_owned(), port.to_owned());
@@ -199,6 +204,7 @@ mod tests {
             properties,
         )
         .unwrap()
+        .as_resolved_service()
     }
 
     #[test]

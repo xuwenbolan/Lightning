@@ -90,7 +90,7 @@ repository = "https://github.com/acme/Lightning"
         {
             "productName": "Lightning",
             "version": version,
-            "bundle": {"createUpdaterArtifacts": True, "macOS": {"minimumSystemVersion": "13.0"}},
+            "bundle": {"createUpdaterArtifacts": True, "macOS": {"minimumSystemVersion": "13.3"}},
             "plugins": {
                 "updater": {
                     "pubkey": pubkey,

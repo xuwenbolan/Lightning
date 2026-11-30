@@ -20,10 +20,16 @@
    packaging/ios-shortcuts/sign.sh
    ```
 
-   它先运行 `build_shortcuts.py` 生成 `unsigned/*.shortcut`（不进 git），再对每个文件执行
-   `shortcuts sign --mode anyone --input unsigned/X.shortcut --output signed/X.shortcut`，并检查输出以 `AEA1` 开头（签名后的快捷指令是 Apple Encrypted Archive）。`--mode anyone` 让任何人都能导入；签名里带有签名者 Apple ID 的证书信息，介意的话改用下面第 3 步的 iCloud 链接，不提交签名文件。
+   它先运行 `build_shortcuts.py` 生成 `unsigned/*.shortcut`（不进 git），再把每个文件复制到临时目录、改成中文名，执行
+   `shortcuts sign --mode anyone --input <临时目录>/发送剪贴板.shortcut --output <临时目录>/out/发送剪贴板.shortcut`，并检查输出以 `AEA1` 开头（签名后的快捷指令是 Apple Encrypted Archive）。通过检查后同一份结果存两处：
+   - `signed/send-clipboard.shortcut` 等（文件名保持 ASCII，`lightning-core` 用 `include_bytes!` 引用它们；应用从电脑提供下载时以中文名 `发送剪贴板.shortcut` 发给手机）；
+   - `named/发送剪贴板.shortcut`、`named/拉取剪贴板.shortcut`、`named/发送文件.shortcut`（不进 git），用来 AirDrop 或在 Mac 上导入。
 
-2. **试用**：把 `signed/` 里的文件 AirDrop 到 iPhone（或在 Mac 上双击导入「快捷指令」），按向导走一遍：扫连接二维码、发送剪贴板、拉取剪贴板、在照片里多选几张用分享菜单「发送文件」。
+   为什么要中文文件名：快捷指令文件里没有名字，「快捷指令」App 导入文件时以文件名作为快捷指令的名字。所以直接导入 `signed/` 里的文件会得到 `send-clipboard` 这样的名字，导入 `named/` 里的就是「发送剪贴板」。iCloud 链接用的是分享时资料库里那个快捷指令的名字，所以分享前要确认名字是中文的（从 `named/` 导入就是）。
+
+   `--mode anyone` 让任何人都能导入；签名里带有签名者 Apple ID 的证书信息，介意的话改用下面第 3 步的 iCloud 链接，不提交签名文件。
+
+2. **试用**：把 `named/` 里的文件 AirDrop 到 iPhone（或在 Mac 上双击导入「快捷指令」），按向导走一遍：扫连接二维码、发送剪贴板、拉取剪贴板、在照片里多选几张用分享菜单「发送文件」。
 
 3. **通过 iCloud 分享**（推荐，向导默认用它）：在 iPhone 或 Mac 的「快捷指令」里导入签名后的文件，对每个快捷指令选「共享」→「拷贝 iCloud 链接」。链接形如 `https://www.icloud.com/shortcuts/<32 位十六进制>`。
 

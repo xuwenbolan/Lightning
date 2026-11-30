@@ -10,8 +10,8 @@
 //! transfer by its task id ([`LightningService::cancel_transfer`]). Stopping is dropping the
 //! work's future: every step below cleans up on drop (staging folders, store pins, imports).
 
+use super::cloud::receive_cloud_direct;
 use super::offers::ReceiveOptions;
-use super::openlist::receive_openlist_direct;
 use super::LightningService;
 use crate::error::{AppError, ErrorCode};
 use crate::events::AppEvent;
@@ -161,6 +161,16 @@ impl ActiveTransfer {
     pub(crate) fn with_peer(mut self, peer: Option<TransferPeer>) -> Self {
         if peer.is_some() {
             self.event.peer = peer;
+            self.state.publish_transfer(&self.event);
+        }
+        self
+    }
+
+    /// Name the direct send or request this transfer carries (`offer_id` on its events),
+    /// from here on and in the row already shown.
+    pub(crate) fn with_offer(mut self, offer_id: Option<Uuid>) -> Self {
+        if offer_id.is_some() {
+            self.event.offer_id = offer_id;
             self.state.publish_transfer(&self.event);
         }
         self
@@ -465,9 +475,11 @@ impl LightningService {
             LightningTicket::P2p { name, .. } => name.as_str(),
             LightningTicket::P2pCompact(_) => "",
             LightningTicket::OpenListE2ee { file_name, .. }
-            | LightningTicket::OpenListDirect { file_name, .. } => file_name,
+            | LightningTicket::OpenListDirect { file_name, .. }
+            | LightningTicket::Cloud { file_name, .. } => file_name,
         };
         let mut transfer = ActiveTransfer::begin(&self.state, TransferDirection::Receive, name)
+            .with_offer(options.offer_id)
             .with_peer(options.peer.clone());
 
         // Each kind only produces a result. Closing the row and recording telemetry happen
@@ -480,26 +492,33 @@ impl LightningService {
                 self.receive_p2p(&mut transfer, &ticket, password, &out_dir, &options.limits)
                     .await,
             ),
-            ticket @ LightningTicket::OpenListE2ee { .. } => (
-                ShareMode::OpenListArchive,
-                ChannelKind::OpenList,
-                Some(TransferFailure::OpenlistReceiveFailed),
+            LightningTicket::Cloud { key_b64: None, .. } => (
+                ShareMode::CloudArchive,
+                ChannelKind::Cloud,
+                None,
+                receive_cloud_direct(),
+            ),
+            ticket @ (LightningTicket::OpenListE2ee { .. } | LightningTicket::Cloud { .. }) => (
+                ShareMode::CloudArchive,
+                ChannelKind::Cloud,
+                Some(TransferFailure::CloudReceiveFailed),
                 {
                     let (sink, watching) = ProgressSink::new();
+                    let task_id = transfer.task_id();
                     transfer
                         .run(
                             Some(watching),
-                            self.receive_openlist_e2ee(&ticket, sink, &out_dir),
+                            self.receive_cloud_e2ee(&ticket, task_id, sink, &out_dir),
                         )
                         .await
                 },
             ),
             // Nothing was attempted, so there is nothing for telemetry to count.
             LightningTicket::OpenListDirect { .. } => (
-                ShareMode::OpenListArchive,
-                ChannelKind::OpenList,
+                ShareMode::CloudArchive,
+                ChannelKind::Cloud,
                 None,
-                receive_openlist_direct(),
+                receive_cloud_direct(),
             ),
         };
 
@@ -566,6 +585,7 @@ impl LightningService {
             retry: self.state.transfers.retry,
             progress,
             limits: limits.clone(),
+            parallel: self.state.config().network.parallel_fetch(),
             ..DownloadOptions::default()
         };
         let download = async {
@@ -581,7 +601,7 @@ impl LightningService {
                 task_id: transfer.task_id(),
                 channel: dl.channel,
                 rtt_ms: dl.rtt_ms,
-                suggest_openlist: true,
+                suggest_cloud: true,
             });
         }
         Ok(Received {
@@ -667,6 +687,8 @@ fn single_top_level(out_dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
 impl CoreState {
     /// Store a transfer's current state and tell the frontend.
     pub(crate) fn publish_transfer(&self, event: &TransferProgressEvent) {
+        // Whether it went through a proxy, decided once for the stored row and the event.
+        let event = &self.net.stamped(event);
         if let Err(err) = self.db.upsert_transfer(event) {
             warn!(%err, task_id = %event.task_id, "could not store a transfer row");
         }
@@ -675,7 +697,8 @@ impl CoreState {
 
     /// Tell the frontend about a transfer without storing it: progress between two states.
     pub(crate) fn announce_transfer(&self, event: &TransferProgressEvent) {
-        let _ = self.events.send(AppEvent::TransferProgress(event.clone()));
+        let event = self.net.stamped(event);
+        let _ = self.events.send(AppEvent::TransferProgress(event));
     }
 
     /// Close every transfer the previous run left unfinished: nothing will ever finish it.

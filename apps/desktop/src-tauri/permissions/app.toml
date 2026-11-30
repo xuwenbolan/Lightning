@@ -3,7 +3,7 @@
 
 [[set]]
 identifier = "app-shared"
-description = "What every window reads to draw itself, copying a link or key for the user, and hiding itself."
+description = "What every window reads to draw itself, copying a link or key for the user, hiding itself, and bringing the main window up (with a request focused)."
 permissions = [
   "allow-get-app-state",
   "allow-get-update-status",
@@ -12,6 +12,7 @@ permissions = [
   "allow-list-clipboard",
   "allow-list-devices",
   "allow-list-device-presence",
+  "allow-list-contact-presence",
   "allow-refresh-device-presence",
   "allow-list-outbox",
   "allow-list-contacts",
@@ -20,6 +21,7 @@ permissions = [
   "allow-get-bridge-status",
   "allow-copy-text",
   "allow-hide-current-window",
+  "allow-show-main-window",
 ]
 
 [[set]]
@@ -95,8 +97,17 @@ permissions = [
   "allow-start-ios-setup",
   "allow-cancel-ios-setup",
   "allow-phone-page-links",
-  "allow-test-openlist",
-  "allow-check-openlist",
+  "allow-get-storage-settings",
+  "allow-save-storage-backend",
+  "allow-delete-storage-backend",
+  "allow-set-storage-password",
+  "allow-test-storage",
+  "allow-get-network-status",
+  "allow-test-network",
+  "allow-get-proxy-credentials",
+  "allow-set-proxy-password",
+  "allow-list-relay-tokens",
+  "allow-set-relay-token",
   "allow-export-diagnostics",
   "allow-reveal-transfer",
   "allow-open-transfer",

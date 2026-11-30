@@ -1,0 +1,31 @@
+@layer components {
+  /* ---------- Keyboard focus ---------- */
+
+  /* One rule for every focusable control, last in the layer and !important, because the ring
+     shares `box-shadow` with state styles of higher specificity (the selected segment, the
+     Windows switch, select and recorder) and must win over all of them. Text fields keep their
+     own focus styles above. */
+  :is(
+      .lt-btn,
+      .lt-icon-btn,
+      .lt-switch,
+      .lt-seg-item,
+      .lt-nav-item,
+      .lt-link,
+      .lt-fold,
+      .lt-tile,
+      .lt-list-item,
+      .lt-action,
+      .lt-recorder,
+      .lt-select select
+    ):focus-visible {
+    outline: none;
+    box-shadow: var(--focus) !important;
+  }
+  /* A row inside a clipping group draws its ring on the inside. */
+  .lt-disclosure > summary:focus-visible,
+  .lt-row-focusable:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-inset) !important;
+  }
+}

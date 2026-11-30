@@ -2,7 +2,7 @@
 
 [package]
 name = "lightning-desktop"
-version = "0.1.2"
+version = "0.2.0"
 description = "Lightning v2 — Cross-ecosystem P2P & OpenList transfer desktop app"
 authors = ["Lightning Contributors"]
 edition = "2021"
@@ -39,7 +39,7 @@ tauri-plugin-updater = "2"
 # key is one it could verify a package with (see `updater::signing_key_is_usable`).
 minisign-verify = "0.3"
 base64 = "0.23"
-window-vibrancy = "0.6"
+window-vibrancy = "0.8"
 # Native message box for startup failures, when no webview may exist yet. Already in the tree
 # through tauri-plugin-dialog, which also picks its Linux backend; no features of our own.
 rfd = { version = "0.17", default-features = false }
@@ -57,7 +57,7 @@ percent-encoding = "2"
 png = "0.18"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-winreg = "0.55"
+winreg = "0.56"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

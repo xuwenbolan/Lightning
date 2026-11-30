@@ -108,13 +108,13 @@ pub(super) fn spawn_offer_rounds(svc: &Arc<LightningService>) {
 /// Delete the OpenList copies of stopped shares in the background, retrying failures.
 /// The first round runs right away: copies that a previous run could not delete, or that
 /// expired while the app was closed, are dealt with without holding up startup.
-pub(super) fn spawn_openlist_cleanup(svc: &Arc<LightningService>) {
+pub(super) fn spawn_cloud_cleanup(svc: &Arc<LightningService>) {
     drop(spawn_periodic(
         svc,
         OPENLIST_CLEANUP_INTERVAL,
         FirstRound::Now,
         |svc| async move {
-            svc.run_openlist_cleanup_once().await;
+            svc.run_cloud_cleanup_once().await;
         },
     ));
 }
@@ -149,7 +149,10 @@ pub(super) fn spawn_housekeeping(svc: &Arc<LightningService>) {
     ));
 }
 
-/// Keep trusted devices' online state fresh.
+/// Keep the online state of trusted devices and of People fresh.
+///
+/// Two loops: a People round pings a few at a time and can take several ping timeouts
+/// when many are offline, which must not hold back the devices' round.
 pub(super) fn spawn_presence_refresh(svc: &Arc<LightningService>) {
     drop(spawn_periodic(
         svc,
@@ -157,10 +160,23 @@ pub(super) fn spawn_presence_refresh(svc: &Arc<LightningService>) {
         FirstRound::Now,
         |svc| async move {
             let presence = svc.refresh_presence().await;
-            // A device or person that is back online gets what was queued for it now, not
-            // at the next retry.
-            let mut online = svc.online_device_nodes(&presence);
-            online.extend(svc.refresh_contact_presence().await);
+            // A device that is back online gets what was queued for it now, not at the
+            // next retry.
+            let online = svc.online_device_nodes(&presence);
+            if !online.is_empty() {
+                svc.offer_to(&online).await;
+            }
+        },
+    ));
+    // Looks every PRESENCE_INTERVAL; a round runs only when one is due (about once a
+    // minute, counted from the last round, explicit ones included).
+    drop(spawn_periodic(
+        svc,
+        PRESENCE_INTERVAL,
+        FirstRound::Now,
+        |svc| async move {
+            // So does a person.
+            let online = svc.refresh_contact_presence_if_due().await;
             if !online.is_empty() {
                 svc.offer_to(&online).await;
             }

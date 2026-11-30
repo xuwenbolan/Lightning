@@ -4,20 +4,25 @@
 mod authorize;
 mod blob_store;
 mod clipboard_sync;
+mod cloud;
+mod cloud_links;
 mod config_update;
 mod describe;
 mod devices;
 mod end_to_end;
 mod housekeeping;
 mod ios_setup;
+mod network;
 mod offers;
-mod openlist;
 mod pairing;
 mod pairing_outbox;
 mod people;
+mod presence_routes;
+mod relay_tokens;
 mod share_policy;
 mod shares;
 mod startup;
+mod storage;
 mod transfer_lifecycle;
 mod transfers;
 

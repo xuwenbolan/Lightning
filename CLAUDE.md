@@ -12,8 +12,8 @@ CI 在 ubuntu、windows、macos 上运行以下命令，必须全部通过：
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings   # 警告视为错误
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings   # 警告视为错误；--locked 不改锁文件
+cargo test --workspace --locked
 ```
 
 - 单个 crate 的测试：`cargo test -p lightning-net`
@@ -24,7 +24,7 @@ cargo test --workspace
 
 ```bash
 cd apps/desktop
-npm ci
+npm ci               # 不要用 npm install；依赖的安装脚本只按 package.json 的 allowScripts 执行（见下）
 npm run build        # tsc --noEmit && vite build
 npm test             # node --test 的前端测试（需要 Node 22.18+，CI 用 .node-version 的 24）
 npm run typecheck
@@ -34,7 +34,11 @@ npm run tauri -- build --debug --no-bundle   # 完整的桌面端构建（CSP �
 
 `apps/desktop/src-tauri` **不在** Cargo workspace 内：它声明了自己的空 `[workspace]`，并构建到自己的 `target/`。因此 `cargo clippy --workspace` 和 `cargo test --workspace` 不会编译它，需要单独检查：`cd apps/desktop/src-tauri && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked`；macOS 专用代码在 Linux 上用 `mac-check.sh` 做类型检查。CI 在三个系统上都构建桌面端。
 
-发布与仓库检查：`python3 -m unittest discover -s packaging/scripts/tests`、`python3 packaging/scripts/check_versions.py`（各处版本号、rust-version、cask）。推送 `v*` 标签即发布（`.github/workflows/release.yml`，不用 tauri-action；`workflow_dispatch` 是演练模式），流程见 CONTRIBUTING.md。
+npm 安装脚本：`apps/desktop/.npmrc` 设了 `strict-allow-scripts=true`，`package.json` 的 `allowScripts` 只有 `"fsevents": false`（拒绝）；其余依赖都没有安装脚本。新依赖带来未表态的安装脚本时 `npm ci` 直接失败；审过之后在 `allowScripts` 里写 `true` 或 `false`，不要用 `--ignore-scripts` / `--dangerously-allow-all-scripts` 绕过。`test_repo_policy.py` 检查它正好覆盖锁文件里所有带安装脚本的包，且没有一个被允许。
+
+发布与仓库检查：`python3 -m unittest discover -s packaging/scripts/tests`、`python3 packaging/scripts/check_versions.py`（各处版本号、rust-version、macOS 最低版本与 cask）。推送 `v<应用版本>` 标签即发布（`.github/workflows/release.yml`，不用 tauri-action；`workflow_dispatch` 是演练模式：`throwaway` 不用任何 Secret，`release-keys` 用真实 Secret 签名但不发布，`secrets-only` 不构建、只把每个 Secret 用一次），流程见 CONTRIBUTING.md 的「发布」，签名背景见 `docs/release-signing-and-homebrew.md`。Secret 都在 GitHub 环境 `release` 里；Homebrew Tap 只用部署密钥 `HOMEBREW_TAP_DEPLOY_KEY`（加 `HOMEBREW_TAP_REPO`）经 SSH 推送。构建默认在 GitHub 的运行器上，所有者运行 `packaging/runner/release-runner.*` 时改在他自己的 Mac / Windows 上（`MACOS_RUNNER` / `WINDOWS_RUNNER`）。macOS 最低版本是 13.3（`tauri.conf.json`；界面需要 Safari 16.4 的 WebKit），cask 只能写到 `:ventura`。
+
+文档：用户指南 `docs/user-guide.md`，设计文档 `docs/storage-backends.md`、`docs/proxy-and-routes.md`（开头写明哪些已实现）；网络与速度的说明 `docs/network-speed.md`，仓库文档一律用简体中文。阶段 0 基准测试脚本在 `tools/bench/`（`python3 -m unittest discover -s tools/bench/tests`），只是脚本，不部署任何东西。
 
 ## 架构
 
@@ -45,9 +49,18 @@ lightning-proto      纯类型：SharePolicy/ShareRecord、LightningTicket（URI
                      不含 IP 的 lightning://v3/ 紧凑链接 + find_in_text 从整段文字里找链接）、
                      ControlMessage + CONTROL_ALPN、ClipboardItem、TrustedDevice、TelemetryEvent
 lightning-crypto     BLAKE3、XChaCha20-Poly1305 分块流式加密（E2EE 存档）、Argon2/Token
+lightning-secrets    通用密钥库 SecretStore（macOS 钥匙串、Windows 凭据管理器，其他系统 0600 文件），
+                     键名 lightning/<区域>/<名字>（代理密码 lightning/proxy/<host>:<port>）
+lightning-netenv     网络环境：系统代理快照（macOS SCDynamicStore、Windows WinINET/WinHTTP、GNOME/KDE、环境变量）
+                     及变化通知、ProxyPlan（按目的地选路）、唯一的 HTTP 客户端工厂 NetEnv::http_client、
+                     给 iroh 用的本地中继隧道 RelayTunnel、TUN 检测（tun.rs）、按目的地测量的
+                     代理/直连选择与回退（select.rs，经 RouteCacheStore 按网络缓存）、
+                     由系统求值的 PAC（pac.rs，WinHTTP / CFNetwork）
 lightning-storage    SQLite 状态库（rusqlite，Arc<Mutex<Connection>>，db/mod.rs 管连接和迁移，
                      每张表一个文件 db/*.rs）、
-                     防 Zip Slip 的流式打包、OpenList WebDAV 后端、
+                     防 Zip Slip 的流式打包、云存储后端（backend.rs 的 StorageBackend + LinkIssuer；
+                     webdav.rs 的 WebDavBackend 只能存取，openlist.rs 的 OpenListBackend 再加服务端签名链接；
+                     archive.rs 打包加密上传、fetch.rs 无账号的链接下载、parts.rs 大存档的分片并行上传与提前下载）、
                      safe_path.rs（对端给的文件名：清洗、不重名的落盘名、临时文件名）
 lightning-net        iroh P2pNode：iroh-blobs + 自定义控制协议（lightning/ctrl/1）。
                      node.rs（启动、blob store 的打开/挪开重建、node.key、访问器、控制消息）、
@@ -56,7 +69,9 @@ lightning-net        iroh P2pNode：iroh-blobs + 自定义控制协议（lightni
                      断线按 RetryPolicy 重试并从已有数据续传，暂存目录 + 不覆盖地落盘、超时、丢弃 future 即取消）、
                      progress.rs（ProgressSink：下层随时写最新进度，上层按自己的节奏取样）、
                      lan.rs（mDNS 局域网发现，写入节点的地址提示 MemoryLookup）、authorizer.rs（DataAccessAuthorizer +
-                     provider 事件闸门）、control.rs（控制协议）、error.rs（NetError）
+                     provider 事件闸门）、control.rs（控制协议）、error.rs（NetError）、
+                     proxy.rs / route.rs（iroh 的 HTTP 流量经 lightning-netenv 的中继隧道）、
+                     transport.rs（QUIC 窗口与拥塞控制）、parallel.rs（大文件多流并行下载）
 lightning-bridge     Axum 局域网 HTTP 服务 + mDNS + 供 iOS 快捷指令使用的内置网页
 lightning-core       LightningService：编排以上所有模块
 lightning-cli / apps/desktop/src-tauri   基于 LightningService 的薄前端
@@ -70,8 +85,12 @@ lightning-cli / apps/desktop/src-tauri   基于 LightningService 的薄前端
 service/mod.rs       LightningService 的装配、关闭、配置和小型访问器
 service/shares.rs    创建 / 恢复 P2P 分享，撤销 / 过期清理 / 列出分享
 service/authorize.rs 下载授权（CoreState::authorize_share）与数据层租约的发放
-service/openlist.rs  OpenList：归档上传、接收、撤销时删除远端文件、连接测试
-service/transfers.rs 接收 ticket（分派 + P2P 接收；OpenList 的接收函数在 openlist.rs），
+service/cloud.rs     云投递：归档上传、Cloud ticket、接收、撤销 / 过期时删除远端文件、清理重试
+service/storage.rs   [storage] 后端的增删改、密码（SecretStore）、build_backend、test_storage、旧 [openlist] 迁移
+service/network.rs   NetState（代理计划、路线记录）、NetworkStatus、连接测试、代理密码、updater_route
+service/relay_tokens.rs    network.relays 的令牌：只在 SecretStore，启动时把文件里的移进去
+service/contact_presence.rs  联系人（People）的在线状态
+service/transfers.rs 接收 ticket（分派 + P2P 接收；云投递的接收函数在 cloud.rs），
                      ActiveTransfer（活动计数 + Activity 行 + run：节流进度、按 task id 取消）
 service/peers.rs     记住信任桌面上次的地址，启动时交给节点
 service/devices.rs   信任桌面、在线状态
@@ -83,7 +102,8 @@ service/outbox.rs    发给手机的待取队列
 service/clipboard_sync.rs  剪贴板监听、历史、收发同步
 service/background.rs      周期任务（spawn_periodic）
 service/tests/       驱动完整服务的集成测试，每个功能一个文件
-config/              配置类型（mod.rs）与 config.toml 的读写和修复（file.rs）
+config/              配置类型（mod.rs；proxy.rs 是 network.proxy.*，speed.rs 是中继列表与 QUIC 参数，
+                     storage.rs 是 [storage]）、config.toml 的读写和修复（file.rs）、校验（validate.rs）
 error.rs             ErrorCode / AppError：给前端的机器可读错误码
 events.rs            AppEvent、StartupNotice
 ```
@@ -97,6 +117,9 @@ events.rs            AppEvent、StartupNotice
 - 日志里不写完整的 node id、分享 id 或根哈希（三者合起来就是一张可用的 ticket）：用 `fmt_short()` / 短 id。
 - 数据目录只给当前用户（`lightning-core/src/private_files.rs`，每次启动都检查并修复旧安装）：Unix 上目录 0700、私密文件 0600；Windows 上数据目录有一份受保护（不继承上级）的 DACL，只有当前用户（进程令牌的 SID）和 SYSTEM 完全控制，带 OI|CI，目录里新建的一切自动继承（`windows_acl.rs`），不含 Administrators。在数据目录里新建文件不需要额外代码，但不要从别处把文件挪进来（挪动保留原 ACL）；失败只记 warning，并写进诊断包的 `data_dir_protection`。收到的文件（下载目录）不改权限。
 - 传输用 `ActiveTransfer::begin`（发送前的准备用 `begin_preparing`，成功后 `prepared` 删掉该行），以 `complete` / `fail` 结束；提前返回、取消、panic 都会在 Drop 里收尾。耗时的工作放进 `transfer.run(progress, work)`：进度约每秒 5 次推给前端（只在状态 / 阶段变化时写库），`LightningService::cancel_transfer(task_id)` 让它以 `cancelled` 结束。被取消的工作就是被丢弃的 future，所以下层每一步都必须在 Drop 时清理干净。已完成的工作不会因同时到来的取消被丢弃；工作在 `TransferProgress::committing` 置位后（接收在给文件起最终名字）不再可取消，会跑完。
+- 密码和令牌（存储后端、代理、`network.relays` 的 `auth_token`）只存在 `lightning-secrets` 的 `SecretStore` 里（`lightning/storage/<id>`、`lightning/proxy/<host>:<port>`、`lightning/relay/<host>:<port>`），绝不写进 config.toml、不发给前端；`RelayEntry::auth_token` 是 `skip_serializing`，启动时 `load_relay_tokens` 把文件里还写着的令牌移进密钥库。`start` 用系统钥匙串（`SecretStore::system`），`start_with_options`（测试）用数据目录里的文件（`secrets.json`），不碰系统钥匙串。密钥库调用都放在 `spawn_blocking` 里（钥匙串可能弹窗）。
+- 隐私开关（`PRIVACY_TOGGLES`）在没写这个键的旧 config.toml 里读作关闭；`privacy.share_presence` 不在其中，0.1.0 升级上来时保持开启（`config/file.rs` 用 0.1.0 的夹具测试）。
+- 云存储：core 只经 `service/storage.rs` 的 `build_backend(kind, settings, &NetEnv)` 构造后端，其余代码只看 `StorageBackend` trait；撤销和清理只在 `ShareRecord.storage_id` 指向的后端上做。OpenList 的 `/d/` 签名只由服务端签发。新分享的云链接是 `LightningTicket::Cloud`，写成 `lightning://v3/` + base32（格式字节 2 + JSON）：0.1.0 对它报 `unsupported_ticket`（"更新版本生成的链接"），夹具在 `lightning-proto/tests/fixtures/cloud/`；0.1.0 的 `open_list_e2ee` / `open_list_direct` 和 v2 JSON 的 `cloud` 都要能读。Rust 名改成了 Cloud，序列化名（`open_list_archive`、`open_list`、`openlist_*` 错误码）保持 0.1.0 的写法。
 - 新分享的链接是 `SeededContent::link`（v3，只有节点 id + relay 提示，不含 IP）；发给信任设备的 offer 用 `device_offer_uri`（v2，带地址，0.1.0 也能读）。读链接一律 `LightningTicket::find_in_text` / `ShareSource::from_ticket`，两种版本都要支持。
 - 用户会遇到的失败要带错误码：`AppError::new(code, ..)` 或 `.with_code(code)`；下层 crate 的类型化错误由 `ErrorCode::of` 自动归类。
 
@@ -123,26 +146,32 @@ events.rs            AppEvent、StartupNotice
 
 身份（`PeerInfo`，`lightning-proto/src/peer.rs`）是对方自称的显示文字，收到即清洗（去掉控制和格式字符、截到 64 个字符），永远不用来做判断；身份只看连接的节点 ID。`privacy.share_identity` 关闭时任何地方都不发送 `PeerInfo`。链接传输成功后（接收方在 `download_from_peer`，发送方在下载送达时）为对方建立"建议的联系人"（`service/contacts.rs`），信任设备和被拉黑的联系人除外。名字和节点 ID 不进 info 日志和遥测。
 
-剪贴板同步：`LightningService::start` 会额外启动 `spawn_clipboard_watcher`（先看系统的变更计数，变了才读内容；`start_with_options` 不启动，测试不会碰真实剪贴板）。密码管理器标记为隐藏/临时的内容（macOS `org.nspasteboard.*`、Windows `ExcludeClipboardContentFromMonitorProcessing` 等、Linux `x-kde-passwordManagerHint`，见 `clipboard/os/`）不记录、不同步。新的本地复制经 `share_local_clipboard_text` 记入历史，并以 `ClipboardPush` 发给开启了 `sync_clipboard` 的信任桌面。剪贴板只在同一局域网内同步：发送方用 `send_control_to_node_on_lan` 在要承载内容的那条连接上确认走的是到局域网地址的直连（`lightning_net::connection_on_lan`：回环、私有/链路本地 IPv4、IPv6 ULA/链路本地或本机网卡所在子网，不含 100.64.0.0/10），否则一个字节都不发；接收方的 `on_clipboard_push` 拿到同样判断的 `on_lan`，为假就拒绝，信任设备也一样，中继、代理和公网路径都不同步（`DevicePresence::on_lan` 供前端说明原因）。Lightning 自己替用户复制的内容（token、链接、邀请码、密钥）必须走 `LightningService::copy_for_user`，永不记录或同步。桌面和手机发来的条目都走同一个 `CoreState::accept_remote_clipboard`：检查 `clipboard.enabled`、（仅桌面）`sync_with_trusted_devices`、设备级开关、类型和大小，只取文本，其余字段在本地重算。回环由写入时登记的哈希（`SystemClipboard` 的 own writes）、`ClipboardEchoGuard` 和"与最新一条哈希相同则跳过"共同防止。"最新一条"按本机插入顺序（`seq`），不按置顶或对方时钟。目前只同步文本（≤ 1 MiB，`MAX_CLIPBOARD_TEXT_BYTES`）。Android/iOS 上不编译 arboard 和监听线程。
+剪贴板同步：`LightningService::start` 会额外启动 `spawn_clipboard_watcher`（先看系统的变更计数，变了才读内容；`start_with_options` 不启动，测试不会碰真实剪贴板）。密码管理器标记为隐藏/临时的内容（macOS `org.nspasteboard.*`、Windows `ExcludeClipboardContentFromMonitorProcessing` 等、Linux `x-kde-passwordManagerHint`，见 `clipboard/os/`）不记录、不同步。新的本地复制经 `share_local_clipboard_text` 记入历史，并以 `ClipboardPush` 发给开启了 `sync_clipboard` 的信任桌面。复制本机自己分享的链接（`is_own_share_link`）不记入历史，但仍以 `ClipboardPush { ephemeral: true }` 发出（同样的开关、大小上限和局域网限制）；只发给 `Pong.ephemeral_clipboard` 为真的设备（按节点缓存在 `DevicesState::trusted_back`，0.1.0 不会说，会把它记进历史，所以不发）。接收方经 `accept_ephemeral_clipboard`：与普通条目同样检查，只 `system.set_private_text`（登记为本机写入，监听不记录、不回发；系统剪贴板历史也跳过）并置 `unrecorded`，不写历史、不发 `ClipboardReceived`。剪贴板只在同一局域网内同步：发送方用 `send_control_to_node_on_lan` 在要承载内容的那条连接上确认走的是到局域网地址的直连（`lightning_net::connection_on_lan`：回环、私有/链路本地 IPv4、IPv6 ULA/链路本地或本机网卡所在子网，不含 100.64.0.0/10），否则一个字节都不发；接收方的 `on_clipboard_push` 拿到同样判断的 `on_lan`，为假就拒绝，信任设备也一样，中继、代理和公网路径都不同步（`DevicePresence::on_lan` 供前端说明原因）。Lightning 自己替用户复制的内容（token、链接、邀请码、密钥）必须走 `LightningService::copy_for_user`，永不记录或同步。唯一的例外是本机自己分享的链接：桌面端 `copy_text` 带 `kind`（`validate::copy_kind`，封闭的 `CopyKind`，缺省 `private`），只有 `own_share_link` 经 `copy_for_user_as` / `sync_copied_for_user` 以上述 ephemeral 推送发给其他桌面，且核心会复查整段文字恰好是一条本机分享的链接（`decode_uri` + `is_own_share_link`），否则按 `private` 处理。前端只在分享行 / 详情的复制按钮和创建分享后的自动复制里用 `own_share_link`（`copy.test.mjs` 锁定这些文件）；token、邀请、密钥、凭据一律不传 `kind`。桌面和手机发来的条目都走同一个 `CoreState::accept_remote_clipboard`：检查 `clipboard.enabled`、（仅桌面）`sync_with_trusted_devices`、设备级开关、类型和大小，只取文本，其余字段在本地重算。回环由写入时登记的哈希（`SystemClipboard` 的 own writes）、`ClipboardEchoGuard` 和"与最新一条哈希相同则跳过"共同防止。"最新一条"按本机插入顺序（`seq`），不按置顶或对方时钟。目前只同步文本（≤ 1 MiB，`MAX_CLIPBOARD_TEXT_BYTES`）。Android/iOS 上不编译 arboard 和监听线程。
 
 ### 局域网 bridge
 - 只在已配对手机或正在显示配对码时监听（`start_phone_pairing` 会启动它，起不来就以 `bridge_*` 错误码拒绝；配对码过期 / 取消后没人用就停掉，`stop_bridge_if_unused`）；状态是 `BridgeStatus`，变化时发 `AppEvent::BridgeStatus`。端口被占用不会悄悄换端口。
 - 手机配对（`service/pairing.rs`，D5）：二维码里只有一次性配对码（10 分钟、只能用一次、内存里只存哈希）+ 桌面 id + 证书公钥指纹；手机经 `POST /api/v1/pair`（`bridge/src/pair.rs`，有错误次数限制）领取后才创建设备，结果以 `AppEvent::PhonePairing` 通知。`relink_phone` 发绑定到已有设备的码，领取时在一次 `update_device` 里换 token 和密钥，保留 id、队列和设置。快捷指令领不了码，用 `create_shortcut_credentials` 显式创建。不要再把长期 token 放进链接。
-- TLS（`bridge/src/tls.rs`）：密钥一直沿用（公钥 SHA-256 是稳定的指纹 / pin），证书随本机地址、设备名和到期时间用同一把密钥重新签发，握手时取当前证书，无需重启。同一把密钥上有两张证书，按 SNI 选择：按 `<label>.local` 连接时是由每台桌面自己的根证书签发、只写 `<label>.local` / `localhost` 的证书（根证书带 critical Name Constraints：DNS 只允许这两个名字，IP 只允许 0.0.0.0/32 与 ::/128，即不允许任何地址；改名要重签根证书并以 `StartupNotice::IosProfileOutdated` 提示），按 IP 连接时是 0.1.x 的自签名证书；iPhone 经设置向导（`/api/v1/setup/{token}`，一次性令牌，只接受 GET，向导打开时才存在）安装并信任根证书。
+- TLS（`bridge/src/tls.rs`）：密钥一直沿用（公钥 SHA-256 是稳定的指纹 / pin），证书随本机地址、设备名和到期时间用同一把密钥重新签发，握手时取当前证书，无需重启。同一把密钥上有两张证书，按 SNI 选择：按 `<label>.local` 连接时是由每台桌面自己的根证书签发、只写 `<label>.local` / `localhost` 的证书（根证书带 critical Name Constraints：DNS 只允许这两个名字，IP 只允许 0.0.0.0/32 与 ::/128，即不允许任何地址；改名要重签根证书并以 `StartupNotice::IosProfileOutdated` 提示），按 IP 连接时是 0.1.x 的自签名证书；iPhone 经设置向导（`/api/v1/setup/{token}`，一次性令牌，只接受 GET，向导打开时才存在）安装并信任根证书。浏览器只能首次使用即信任，文案和文档不要声称浏览器能固定证书。协议细节见 `docs/phone-pairing.md`。
 - 认证只看请求头（`bridge/src/auth.rs` 的 route layer），认证前不读请求体；连接数、握手 / 请求头 / 空闲超时在 `listener.rs`；Host / Origin 校验与安全响应头在 `http.rs`。
 - 签名通道是 v2（`signed.rs`，`Signer` 是参考客户端）：请求和响应都加密并签名，覆盖查询串和内容类型，epoch 每次启动都变。
 - 手机网页在 `bridge/src/web/`（无构建步骤，CSP 不允许内联脚本和样式；中英文案都在 `app.js` 的 `STRINGS` 里，两种语言的键必须一致，有测试检查）。改页面时用 `cargo run -p lightning-core --example phone_page -- <空目录>` 起一个回环地址上的临时桌面端来试。
 - 上传按 D2 写临时文件再改名（`lightning_storage::safe_path`）；网页用可续传上传（`bridge/src/resumable.rs`，`/api/v1/uploads`，按 `Upload-Offset` 分段、断线续传，仅 Bearer）；下载链接可重复使用（滑动过期），支持 Range；经链接的下载要等各次响应送出的字节覆盖整个文件才算完成（探测末尾字节不算），不经链接时只有一次送出整个文件的响应才算。
 
+### 代理与网络环境
+设计见 `docs/proxy-and-routes.md`。所有 reqwest 客户端都必须经 `NetEnv::http_client(purpose)` 构建（`lightning-netenv` 的 `every_http_client_comes_from_the_factory` 测试会扫描源码），不要自己 `Client::builder()` 或设代理。本机、局域网、`.local` 等名字和 198.18.0.0/15 永不走代理；`http://` 源站带凭据时不得经过非本机代理（`check_credentials`，`StorageError::CleartextThroughProxy`）。iroh 的 HTTP(S) 流量（中继、HTTPS 探测、pkarr）固定指向本机的 `RelayTunnel`，由它按当前中继路线直连或经代理转发，所以改代理设置不用重建 endpoint；`network.proxy.p2p_direct` 只在启动时生效。服务的 `NetState`（`service/network.rs`）跟随 `update_config` 更新计划，变化时发 `AppEvent::NetworkStatus`。
+`auto` 模式下系统代理是"代理或直连"的选择，由探测和每个真实连接（工厂客户端上的 connector layer、中继隧道）决定并在失败时回退；`system`/`manual` 模式严格照设置。检测到 TUN 时 `auto` 不再叠加显式代理。分享链接里的第三方主机从不探测。`proxy_only` 规则下没有代理就什么都不发（`RouteKind::Blocked`）。代理密码只存 `SecretStore`，不进 config.toml。桌面端的 updater 不用我们的客户端，它的代理由 `LightningService::updater_route` 给出（没有代理时 `no_proxy`，不让 reqwest 自己读环境变量）。
+
+中继与速度（见 `docs/network-speed.md`）：`network.relays`（最多 16 个，带可选令牌）和 `default_relays` 组成 `RelayChoice`，`custom_relay_url` 仍表示"只用这一个"；`quic_windows`、`congestion_control` 下次启动生效，`parallel_streams`（1–16）下次下载生效。`network.*` 都不是隐私开关。
+
 ### 投递模式
-`ShareMode`：`p2p_instant`、`p2p_seeding`（iroh-blobs），以及 `open_list_archive`（上传到 WebDAV，分 `e2ee` 流式加密和 `plain_direct` 直链两种）。`LightningService::receive_ticket` 根据解码出的 `LightningTicket` 变体分派处理。
+`ShareMode`：`p2p_instant`、`p2p_seeding`（iroh-blobs），以及 `CloudArchive`（序列化为 `open_list_archive`：上传到用户自己的 WebDAV / OpenList，分 `e2ee` 流式加密和 `plain_direct` 直链两种；plain 需要能签发链接的后端，纯 WebDAV 的 E2EE 只给同一账号的设备，`CloudSource::OwnBackend`）。E2EE 密文超过 64 MiB 时分片存放（最多 16 片），上传最多 4 片并行，接收最多提前 3 片。`LightningService::receive_ticket` 根据解码出的 `LightningTicket` 变体分派处理。
 
 ### 桌面端
 - 启动是异步的（`src-tauri/src/startup.rs`）：窗口先隐藏着加载，核心起来后才显示该显示的窗口；在此之前调用的命令一直挂起到核心就绪，启动失败时弹原生错误对话框并以 1 退出。三个窗口（`main`、`quick-popup`、`quick-send`）在 `tauri.conf.json` 中是 `"create": false`，由 `window::create_all` 创建；窗口只隐藏不关闭，显示和隐藏都走 `window.rs`（发 `lightning://window-shown` / `window-hidden`）。
-- 事件名都在 `src-tauri/src/events.rs`：`lightning://event`（转发 `service.subscribe()` 的每个 `AppEvent`）、`resync`（事件通道溢出后让前端全部重取）、`config-changed`、`window-shown`、`window-hidden`、`quick-send-paths`、`update-status`、`update-ready`、`navigate`。命令在 `commands.rs`，参数在 `validate.rs` 校验；每个窗口能调用的命令和插件权限按窗口分开（capabilities + `build.rs` 的 `COMMANDS`，`acl_tests.rs` 检查），生产页面带 CSP。
-- `src/lib/tauri.ts` 中是**手写的** Rust serde 类型的 TypeScript 镜像（`ShareMode`、`ChannelKind` 等 snake_case 枚举，`AppConfig` 等）以及 `invoke` 封装。修改 `lightning-proto`、`lightning-core`（`AppEvent`、`AppConfig`）中的 serde 类型或命令签名时，要同步更新 `tauri.ts` 和 `generate_handler!` 列表。
+- 事件名都在 `src-tauri/src/events.rs`：`lightning://event`（转发 `service.subscribe()` 的每个 `AppEvent`）、`resync`（事件通道溢出后让前端全部重取）、`config-changed`、`window-shown`、`window-hidden`、`quick-send-paths`、`update-status`、`update-ready`、`navigate`。命令在 `commands/`（`mod.rs` 放 `DesktopState`，每个功能一个文件），参数在 `validate.rs` 校验；每个窗口能调用的命令和插件权限按窗口分开（capabilities + `build.rs` 的 `COMMANDS`，`acl_tests.rs` 检查），生产页面带 CSP。
+- `src/lib/tauri/` 中是**手写的** Rust serde 类型的 TypeScript 镜像（`types.ts`：`ShareMode`、`ChannelKind` 等 snake_case 枚举，`AppConfig` 等）以及按功能分文件的 `invoke` 封装，`index.ts` 把它们合成同一个 `api`，调用方仍从 `@/lib/tauri` 导入。修改 `lightning-proto`、`lightning-core`（`AppEvent`、`AppConfig`）中的 serde 类型或命令签名时，要同步更新 `tauri/` 和 `generate_handler!` 列表。
 - 文件缩略图：`src-tauri/src/thumbnail.rs` 注册 `thumb` URI scheme，用系统能力渲染（macOS `QLThumbnailGenerator`，Windows `IShellItemImageFactory`，只要内容预览、不要类型图标），前端用 `FileThumb` + `thumbnailSrc()`。只允许预览出现在传输记录 `local_path` 或分享 `source_paths` 中的路径。`local_path` 只在本机使用，不得发给对端。
-- 前端在 `App.tsx` 中按路由区分窗口（如 `/?view=quick-popup`）。中英文案在 `src/lib/i18n.ts`；命令的拒绝统一经 `src/lib/errors.ts` 变成本地化文字。
+- 前端在 `App.tsx` 中按路由区分窗口（如 `/?view=quick-popup`）。中英文案在 `src/lib/i18n/`（每个功能一个文件，`index.ts` 合并，调用方仍从 `@/lib/i18n` 导入）；样式在 `src/styles/`，由 `index.css` 按层叠顺序导入；设置页每个分类一个文件（`pages/settings/`）；命令的拒绝统一经 `src/lib/errors.ts` 变成本地化文字。
 
 ### 遥测
 `lightning-proto/src/telemetry.rs` 中的 `TelemetryEvent` 是封闭白名单，设计上无法表示任何 PII。不要添加 IP、设备名、文件名、剪贴板内容、URL、凭据、NodeID 或密码等字段；用粗粒度分桶（如 `SizeBucket`）代替精确值。必须尊重 `DO_NOT_TRACK=1`。

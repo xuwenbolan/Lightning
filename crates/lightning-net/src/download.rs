@@ -37,14 +37,16 @@ use crate::content_check::ContentLimits;
 use crate::error::{NetError, NetStage};
 use crate::manifest::{ShareManifest, MANIFEST_NAME, MAX_MANIFEST_BYTES};
 use crate::node::{classify_connection, P2pNode};
+use crate::parallel::{self, FileState, ParallelFetch, Shared, Workers};
 use crate::progress::{ProgressSink, ProgressStage};
 use crate::serve::DeliveryGuard;
+use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl};
 use iroh_blobs::{
     api::{
-        blobs::BlobStatus,
+        blobs::{Bitfield, BlobStatus},
         proto::ExportProgressItem,
         remote::{GetProgress, GetProgressItem},
         Store, TempTag,
@@ -141,6 +143,8 @@ pub struct DownloadOptions {
     /// What this side takes: checked on the sizes the sender's provider proves, before any
     /// file content is fetched.
     pub limits: ContentLimits,
+    /// How large files are fetched: over several streams, and from the source's mirrors.
+    pub parallel: ParallelFetch,
 }
 
 impl Default for DownloadOptions {
@@ -151,6 +155,7 @@ impl Default for DownloadOptions {
             progress: ProgressSink::none(),
             requester: None,
             limits: ContentLimits::default(),
+            parallel: ParallelFetch::default(),
         }
     }
 }
@@ -179,6 +184,29 @@ const CHANNEL_SAMPLE_EVERY: Duration = Duration::from_millis(250);
 pub struct ShareSource {
     addr: EndpointAddr,
     root: Hash,
+    /// Other senders of the same content, each under a share of its own.
+    mirrors: Vec<Mirror>,
+}
+
+/// Another sender of a share's content: the node and the share it has it under. A mirror
+/// authorises its own share like any sender, and grants its own lease.
+#[derive(Clone)]
+struct Mirror {
+    addr: EndpointAddr,
+    share_id: Uuid,
+    /// The password of the mirror's own share. Never the link's: that one is for the link's
+    /// sender, and a mirror is some other node.
+    password: Option<String>,
+}
+
+impl std::fmt::Debug for Mirror {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mirror")
+            .field("addr", &self.addr)
+            .field("share_id", &self.share_id)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl ShareSource {
@@ -195,6 +223,7 @@ impl ShareSource {
         Ok(Self {
             addr: ticket.addr().clone(),
             root: ticket.hash(),
+            mirrors: Vec::new(),
         })
     }
 
@@ -224,6 +253,7 @@ impl ShareSource {
                     Self {
                         addr,
                         root: Hash::from_bytes(compact.root_hash),
+                        mirrors: Vec::new(),
                     },
                 ))
             }
@@ -234,6 +264,42 @@ impl ShareSource {
     /// The node id of the sender.
     pub fn node_id(&self) -> String {
         self.addr.id.to_string()
+    }
+
+    /// Also fetch from the sender of `link`, a P2P link to the same content (another device
+    /// that shares the same files), authorising with `password` (the password of that link's
+    /// share, if it has one; the download's own password is never sent to a mirror). Only
+    /// large files are fetched from more than one sender (see [`ParallelFetch`]); a mirror
+    /// that refuses, cannot be reached or breaks off is left out and costs nothing but the
+    /// try. The link's sender remains the one that counts: it is asked first, and the
+    /// download fails when it fails.
+    pub fn with_mirror(
+        mut self,
+        link: &LightningTicket,
+        password: Option<String>,
+    ) -> Result<Self, NetError> {
+        let (share_id, other) = Self::from_ticket(link)?;
+        if other.root != self.root {
+            return Err(NetError::InvalidTicket(
+                "the mirror's link is for different content".into(),
+            ));
+        }
+        let known = std::iter::once(&self.addr)
+            .chain(self.mirrors.iter().map(|m| &m.addr))
+            .any(|addr| addr.id == other.addr.id);
+        if !known {
+            self.mirrors.push(Mirror {
+                addr: other.addr,
+                share_id,
+                password,
+            });
+        }
+        Ok(self)
+    }
+
+    /// How many other senders this source has besides the link's.
+    pub fn mirror_count(&self) -> usize {
+        self.mirrors.len()
     }
 }
 
@@ -299,10 +365,11 @@ pub struct FetchedShare {
     pub sender: Option<PeerInfo>,
     store: Store,
     _pin: TempTag,
-    /// The data connection of the try that brought everything, kept open until the content
-    /// is where it belongs: the sender takes a clean close as "delivered", and any way out
-    /// before [`confirm_delivery`](Self::confirm_delivery) says "abandoned".
-    delivery: Option<DeliveryGuard>,
+    /// The data connections of the try that brought everything (the sender's, then any
+    /// mirrors'), kept open until the content is where it belongs: a sender takes a clean
+    /// close as "delivered", and any way out before
+    /// [`confirm_delivery`](Self::confirm_delivery) says "abandoned".
+    delivery: Vec<DeliveryGuard>,
 }
 
 impl std::fmt::Debug for FetchedShare {
@@ -319,7 +386,7 @@ impl FetchedShare {
     /// the entries themselves call this once they are done; dropping the value without it
     /// tells the sender the download was abandoned.
     pub fn confirm_delivery(&mut self) {
-        if let Some(delivery) = self.delivery.take() {
+        for delivery in self.delivery.drain(..) {
             delivery.confirm();
         }
     }
@@ -587,7 +654,7 @@ impl P2pNode {
             sender,
             store: self.store.clone(),
             _pin: pin,
-            delivery: Some(delivery),
+            delivery,
         })
     }
 
@@ -605,61 +672,14 @@ impl P2pNode {
             ChannelKind,
             Option<u32>,
             Option<PeerInfo>,
-            DeliveryGuard,
+            Vec<DeliveryGuard>,
         ),
         NetError,
     > {
         let timeouts = &options.timeouts;
-        let endpoint = self.router.endpoint();
-
-        // Step 1: Authorize against sender's SharePolicy via control ALPN.
-        let control = connect(
-            endpoint,
-            source.addr.clone(),
-            CONTROL_ALPN,
-            timeouts.connect,
-        )
-        .await?;
-        let auth_reply = tokio::time::timeout(
-            timeouts.reply,
-            request_authorization(&control, share_id, password, options.requester.clone()),
-        )
-        .await
-        .map_err(|_| NetError::Timeout(NetStage::Authorize))??;
-        control.close(0u32.into(), b"done");
-
-        let sender = match auth_reply {
-            ControlMessage::AuthorizeResponse {
-                allowed: true,
-                sender,
-                ..
-            } => sender,
-            ControlMessage::AuthorizeResponse {
-                allowed: false,
-                reason,
-                code,
-                ..
-            } => {
-                let reason = reason.unwrap_or_else(|| "denied by sender".into());
-                return Err(match code {
-                    Some(code) => NetError::Refused { code, reason },
-                    // A 0.1.0 sender: the text is all it gives.
-                    None => NetError::Unauthorized(reason),
-                });
-            }
-            _ => {
-                return Err(NetError::Unauthorized("invalid auth response".into()));
-            }
-        };
-
-        // Step 2: Connect via iroh-blobs ALPN (enforced by sender's DataAccessAuthorizer).
-        let conn = connect(
-            endpoint,
-            source.addr.clone(),
-            iroh_blobs::ALPN,
-            timeouts.connect,
-        )
-        .await?;
+        let (conn, sender) = self
+            .open_data_connection(&source.addr, share_id, password, options)
+            .await?;
         // The sender takes this connection closing cleanly as "delivered". It stays open
         // until the files are exported, and any way out before that says "abandoned".
         let delivery = DeliveryGuard::new(&conn);
@@ -705,9 +725,30 @@ impl P2pNode {
 
         // Step 4: everything else, counted as file bytes on top of what is already here.
         let total: u64 = listing.files().map(|(_, _, size)| size).sum();
+        let large = listing
+            .entries
+            .iter()
+            .any(|(_, _, size)| options.parallel.applies_to(*size));
         let mut here = 0;
-        for (_, hash, size) in listing.files() {
-            here += self.local_bytes(*hash).await?.min(*size);
+        let mut files = Vec::new();
+        for (index, (_, hash, size)) in listing.entries.iter().enumerate() {
+            let have = self.local_ranges(*hash).await?;
+            if Some(index) != listing.manifest {
+                here += have.total_bytes().min(*size);
+            }
+            if large {
+                files.push(FileState {
+                    // 0 is the list of contents and 1 the names.
+                    offset: index as u64 + 2,
+                    hash: *hash,
+                    size: *size,
+                    missing: if *size == 0 {
+                        ChunkRanges::empty()
+                    } else {
+                        parallel::all_chunks(*size).difference(&have.ranges)
+                    },
+                });
+            }
         }
         let name = listing.display_name();
         options.progress.update(|p| {
@@ -717,15 +758,172 @@ impl P2pNode {
             p.name = name;
         });
         let progress = &options.progress;
-        flow.run(
-            remote.fetch(conn.clone(), HashAndFormat::hash_seq(root)),
-            fetched_bytes,
-            |arrived| progress.update(|p| p.bytes_done = (here + arrived).min(total)),
-        )
-        .await?;
+        let workers = options.parallel.streams.max(1) * (1 + source.mirrors.len());
+        let mut deliveries = vec![delivery];
+        match parallel::plan(&files, &options.parallel, workers) {
+            Some(jobs) => {
+                let mirrors = self
+                    .fetch_parallel(
+                        ParallelRun {
+                            source,
+                            options,
+                            conn: &conn,
+                            jobs,
+                            here,
+                            total,
+                        },
+                        &mut flow,
+                        fetched_bytes,
+                    )
+                    .await?;
+                deliveries.extend(mirrors);
+            }
+            None => {
+                flow.run(
+                    remote.fetch(conn.clone(), HashAndFormat::hash_seq(root)),
+                    fetched_bytes,
+                    |arrived| progress.update(|p| p.bytes_done = (here + arrived).min(total)),
+                )
+                .await?;
+            }
+        }
 
         let (channel, rtt_ms) = flow.sample(true);
-        Ok((listing, channel, rtt_ms, sender, delivery))
+        Ok((listing, channel, rtt_ms, sender, deliveries))
+    }
+
+    /// Ask the sender at `addr` for share `share_id` over the control channel, which makes
+    /// it grant this node a lease on the share's content, then open the data connection that
+    /// lease lets in. Returns the connection and who the sender says it is.
+    async fn open_data_connection(
+        &self,
+        addr: &EndpointAddr,
+        share_id: Uuid,
+        password: Option<String>,
+        options: &DownloadOptions,
+    ) -> Result<(Connection, Option<PeerInfo>), NetError> {
+        let timeouts = &options.timeouts;
+        let endpoint = self.router.endpoint();
+
+        // Step 1: Authorize against sender's SharePolicy via control ALPN.
+        let control = connect(endpoint, addr.clone(), CONTROL_ALPN, timeouts.connect).await?;
+        let auth_reply = tokio::time::timeout(
+            timeouts.reply,
+            request_authorization(&control, share_id, password, options.requester.clone()),
+        )
+        .await
+        .map_err(|_| NetError::Timeout(NetStage::Authorize))??;
+        control.close(0u32.into(), b"done");
+
+        let sender = match auth_reply {
+            ControlMessage::AuthorizeResponse {
+                allowed: true,
+                sender,
+                ..
+            } => sender,
+            ControlMessage::AuthorizeResponse {
+                allowed: false,
+                reason,
+                code,
+                ..
+            } => {
+                let reason = reason.unwrap_or_else(|| "denied by sender".into());
+                return Err(match code {
+                    Some(code) => NetError::Refused { code, reason },
+                    // A 0.1.0 sender: the text is all it gives.
+                    None => NetError::Unauthorized(reason),
+                });
+            }
+            _ => {
+                return Err(NetError::Unauthorized("invalid auth response".into()));
+            }
+        };
+
+        // Step 2: Connect via iroh-blobs ALPN (enforced by sender's DataAccessAuthorizer).
+        let conn = connect(endpoint, addr.clone(), iroh_blobs::ALPN, timeouts.connect).await?;
+        Ok((conn, sender))
+    }
+
+    /// Fetch `run.jobs` over several streams of the sender's data connection, and over the
+    /// data connections of the source's mirrors as they come up. Returns the mirrors' delivery
+    /// guards; a mirror that failed was left out and its pieces were fetched elsewhere.
+    async fn fetch_parallel(
+        &self,
+        run: ParallelRun<'_>,
+        flow: &mut Flow<'_>,
+        fetched_bytes: &mut u64,
+    ) -> Result<Vec<DeliveryGuard>, NetError> {
+        let ParallelRun {
+            source,
+            options,
+            conn,
+            jobs,
+            here,
+            total,
+        } = run;
+        let progress = &options.progress;
+        let on_progress =
+            |arrived: u64| progress.update(|p| p.bytes_done = (here + arrived).min(total));
+        let shared = Shared::new(
+            source.root,
+            &self.store,
+            options.timeouts.stall,
+            jobs,
+            &on_progress,
+        );
+        let streams = options.parallel.streams.max(1);
+        let mut workers: Workers<'_> = FuturesUnordered::new();
+        for _ in 0..streams {
+            workers.push(parallel::worker(&shared, conn.clone(), true));
+        }
+        let mut mirrors: FuturesUnordered<_> = source
+            .mirrors
+            .iter()
+            .map(|mirror| {
+                self.open_data_connection(
+                    &mirror.addr,
+                    mirror.share_id,
+                    mirror.password.clone(),
+                    options,
+                )
+            })
+            .collect();
+        let mut guards = Vec::new();
+        let mut sample = tokio::time::interval(CHANNEL_SAMPLE_EVERY);
+        let result = loop {
+            tokio::select! {
+                end = workers.next(), if !workers.is_empty() => {
+                    if let Some(Err(err)) = end {
+                        break Err(err);
+                    }
+                }
+                opened = mirrors.next(), if !mirrors.is_empty() => match opened {
+                    Some(Ok((mirror, _))) => {
+                        if !shared.is_drained() {
+                            for _ in 0..streams {
+                                workers.push(parallel::worker(&shared, mirror.clone(), false));
+                            }
+                        }
+                        guards.push(DeliveryGuard::new(&mirror));
+                    }
+                    Some(Err(err)) => debug!(%err, "a mirror could not be used"),
+                    None => {}
+                },
+                _ = sample.tick() => {
+                    flow.sample(false);
+                }
+            }
+            if workers.is_empty() {
+                if shared.is_drained() {
+                    break Ok(());
+                }
+                // A mirror gave a piece back after the sender's workers had run out of work.
+                workers.push(parallel::worker(&shared, conn.clone(), true));
+            }
+        };
+        drop(workers);
+        *fetched_bytes += shared.arrived.load(std::sync::atomic::Ordering::Relaxed);
+        result.map(|()| guards)
     }
 
     /// The size of a blob the fetch has completed.
@@ -737,15 +935,13 @@ impl P2pNode {
         }
     }
 
-    /// How many bytes of a blob the store has.
-    async fn local_bytes(&self, hash: Hash) -> Result<u64, NetError> {
-        let bitfield = self
-            .store
+    /// What the store has of a blob.
+    async fn local_ranges(&self, hash: Hash) -> Result<Bitfield, NetError> {
+        self.store
             .blobs()
             .observe(hash)
             .await
-            .map_err(|err| NetError::Store(std::io::Error::other(err.to_string())))?;
-        Ok(bitfield.total_bytes())
+            .map_err(|err| NetError::Store(std::io::Error::other(err.to_string())))
     }
 
     /// The share's entries with their sizes, from what the first request of a try brought.
@@ -886,6 +1082,17 @@ fn is_transient(err: &NetError) -> bool {
     )
 }
 
+/// What a parallel fetch is given: the share, where it comes from, and what is to be fetched.
+struct ParallelRun<'a> {
+    source: &'a ShareSource,
+    options: &'a DownloadOptions,
+    conn: &'a Connection,
+    jobs: Vec<parallel::Job>,
+    /// File bytes the store had before this try, and the share's file bytes.
+    here: u64,
+    total: u64,
+}
+
 /// One request on the data connection, watched for silence, with the connection's path
 /// sampled as data flows.
 struct Flow<'a> {
@@ -994,7 +1201,7 @@ async fn request_authorization(
 }
 
 /// Whether a failed fetch failed here or over there.
-fn fetch_error(err: GetError) -> NetError {
+pub(crate) fn fetch_error(err: GetError) -> NetError {
     if let Some(io) = err.local_write() {
         return NetError::Store(std::io::Error::new(io.kind(), io.to_string()));
     }

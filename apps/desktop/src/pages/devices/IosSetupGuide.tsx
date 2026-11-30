@@ -1,10 +1,9 @@
 import { useState } from "react";
-import { Check, Loader2, Smartphone } from "lucide-react";
+import { Check, Loader2 } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
 import { ErrorText } from "@/components/ErrorText";
 import {
   Group,
-  IconTile,
   PushButton,
   Row,
   Section,
@@ -14,25 +13,9 @@ import {
 import { useAction, useExpired } from "@/lib/hooks";
 import { fmt, type Dictionary, type SupportedLocale } from "@/lib/i18n";
 import { svgDataUrl } from "@/lib/qr";
-import {
-  api,
-  type IosSetup,
-  type IosShortcutKind,
-  type ShortcutCredentials,
-  type TrustedDevice,
-} from "@/lib/tauri";
+import { api, type IosShortcutKind } from "@/lib/tauri";
 import type { CoreData } from "@/state/core-data";
-
-/** The iPhone setup guide as the Devices view keeps it, so leaving the page loses nothing. */
-export interface IosSetupView {
-  setup: IosSetup;
-  /** What the new iPhone is called; blank: the core's default. */
-  name: string;
-  /** Made in step 5, shown only here. */
-  credentials: ShortcutCredentials | null;
-  /** The Shortcuts used `credentials` for the first time (`phone_first_seen`). */
-  connected: boolean;
-}
+import { openPageCode, type IosSetupView } from "../people/view";
 
 const SHORTCUT_ORDER: IosShortcutKind[] = ["send_clipboard", "pull_clipboard", "send_files"];
 
@@ -52,6 +35,7 @@ function shortcutText(t: Dictionary, kind: IosShortcutKind): { name: string; des
  * icon), trust the root, check the connection, add the pre-made Shortcuts, then hand them
  * their credentials as a QR code. Everything goes from the desktop to the phone by QR code;
  * nothing is moved by hand. The core keeps the LAN service listening while the guide is open.
+ * Shown in the device invite sheet (Phone › iPhone), whose title and footer frame it.
  */
 export function IosSetupGuide({
   t,
@@ -59,15 +43,12 @@ export function IosSetupGuide({
   ios,
   data,
   onChange,
-  onClose,
 }: {
   t: Dictionary;
   locale: SupportedLocale;
   ios: IosSetupView;
   data: Pick<CoreData, "deviceChanged">;
   onChange: (patch: Partial<IosSetupView>) => void;
-  /** The guide is closed; `added` is the iPhone it created, to show it. */
-  onClose: (added?: TrustedDevice) => void;
 }) {
   const { setup, credentials } = ios;
   const [linkIndex, setLinkIndex] = useState(0);
@@ -80,9 +61,10 @@ export function IosSetupGuide({
     onChange({ setup: await api.startIosSetup() });
     setLinkIndex(0);
   });
-  const close = useAction(async () => {
-    await api.cancelIosSetup(setup.setup_id).catch(() => {});
-    onClose(credentials?.device);
+  const pairPage = useAction(async () => {
+    const name = fmt(t.iosPageDeviceName, { name: ios.name.trim() || "iPhone" });
+    const code = await api.startPhonePairing(name, "ios");
+    onChange({ page: { code, expired: false, paired: null } });
   });
   const createCode = useAction(async () => {
     const made = await api.createShortcutCredentials(ios.name);
@@ -95,18 +77,16 @@ export function IosSetupGuide({
   const offered = new Map(setup.shortcuts.map((s) => [s.kind, s]));
   const missing = SHORTCUT_ORDER.filter((kind) => !offered.has(kind));
   const fromDesktop = setup.shortcuts.some((s) => s.source === "desktop");
-  const problem = renew.problem ?? close.problem;
+  const problem = renew.problem;
+  const page = ios.page;
+  // The link to the origin the icon opens; the code's other links are IP addresses.
+  const pageLink = page
+    ? (page.code.pair_links.find((l) => setup.web_clip_url.startsWith(`${l.address}/`)) ??
+      page.code.pair_links[0])
+    : undefined;
 
   return (
     <>
-      <div className="lt-detail-head">
-        <IconTile icon={Smartphone} size="lg" />
-        <div className="min-w-0">
-          <h3 className="lt-detail-title">{t.iosSetupEntry}</h3>
-          <div className="lt-list-item-sub">{t.iosSetupSub}</div>
-        </div>
-      </div>
-
       <Section
         title={t.iosStep1Title}
         note={problem ? <ErrorText t={t} problem={problem} /> : t.iosStep1Note}
@@ -174,11 +154,41 @@ export function IosSetupGuide({
         </Group>
       </Section>
 
-      <Section title={t.iosStep3Title} note={t.iosStep3Desc}>
+      <Section
+        title={t.iosStep3Title}
+        note={pairPage.problem ? <ErrorText t={t} problem={pairPage.problem} /> : t.iosStep3Desc}
+      >
         <Group>
           <Row label={t.iosWebClipAddress}>
             <span className="lt-value">{setup.web_clip_url}</span>
           </Row>
+          {page?.paired ? (
+            <Row
+              leading={<Check className="lt-ok-text h-4 w-4 shrink-0" aria-hidden />}
+              label={<StatusText tone="ok">{t.iosPagePaired}</StatusText>}
+              description={fmt(t.iosPagePairedNote, { name: page.paired })}
+            />
+          ) : page && pageLink && !page.expired ? (
+            <>
+              <div className="lt-qr-wrap">
+                <img className="lt-qr" src={svgDataUrl(pageLink.qr_svg)} alt={t.iosPagePair} />
+              </div>
+              <Row
+                leading={<Loader2 className="lt-spin lt-secondary h-4 w-4 shrink-0" aria-hidden />}
+                label={t.iosPageScan}
+                description={fmt(t.pairExpiresAt, { time: time(page.code.expires_at) })}
+              />
+            </>
+          ) : (
+            <Row
+              label={page?.expired ? t.pairExpired : t.iosPageUnpaired}
+              description={t.iosPageUnpairedDesc}
+            >
+              <PushButton disabled={pairPage.pending} onClick={() => pairPage.run()}>
+                {page?.expired ? t.pairNewCode : t.iosPagePair}
+              </PushButton>
+            </Row>
+          )}
         </Group>
       </Section>
 
@@ -276,15 +286,14 @@ export function IosSetupGuide({
         </Group>
       </Section>
 
-      <div className="lt-row-end flex">
-        <PushButton
-          variant={credentials ? "primary" : "default"}
-          disabled={close.pending}
-          onClick={() => close.run()}
-        >
-          {credentials ? t.pairDone : t.iosSetupClose}
-        </PushButton>
-      </div>
     </>
   );
+}
+
+/** Close the guide in the core: its download links and an unused Home Screen page code stop
+ *  working. */
+export async function closeIosSetup(ios: IosSetupView): Promise<void> {
+  const page = openPageCode(ios);
+  if (page) await api.cancelPhonePairing(page).catch(() => {});
+  await api.cancelIosSetup(ios.setup.setup_id).catch(() => {});
 }

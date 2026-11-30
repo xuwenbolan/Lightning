@@ -1,7 +1,8 @@
 //! What the webviews get to see of the config and of shares.
 //!
-//! A webview needs to know *that* a secret exists, never the secret: the OpenList password is
-//! write-only (an empty value on save keeps the stored one), the password hash of a share is
+//! A webview needs to know *that* a secret exists, never the secret: storage passwords live in
+//! the secret store and only their `has_password` flag reaches a webview (through the storage
+//! commands; the `[openlist]` section of 0.1.0 is left out of the config view), the password hash of a share is
 //! replaced by a flag, and the link inside a request someone sent (`IncomingOffer.ticket_uri`)
 //! is left out: the webview accepts a request by its id. Everything that leaves for a webview
 //! goes through this module.
@@ -12,13 +13,12 @@
 use crate::prefs::DesktopPrefs;
 use lightning_core::{AppConfig, AppEvent};
 use lightning_proto::ShareRecord;
-use lightning_storage::OpenListConfig;
 use serde::Serialize;
 use serde_json::{json, Value};
-use url::Url;
 
-/// `AppConfig` as the frontend sees it: no OpenList password, `openlist.has_password`
-/// instead, plus the settings the shell keeps itself (`notifications`).
+/// `AppConfig` as the frontend sees it: without the `[openlist]` section of 0.1.0 (which holds
+/// a password until the core has moved it into the secret store), plus the settings the shell
+/// keeps itself (`notifications`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ConfigView(Value);
@@ -26,14 +26,8 @@ pub struct ConfigView(Value);
 impl ConfigView {
     pub fn new(config: &AppConfig, prefs: &DesktopPrefs) -> Self {
         let mut view = to_value(config);
-        if let Some(openlist) = view.get_mut("openlist").and_then(Value::as_object_mut) {
-            openlist.insert("password".into(), json!(""));
-            openlist.insert(
-                "has_password".into(),
-                json!(!config.openlist.password.is_empty()),
-            );
-        }
         if let Some(root) = view.as_object_mut() {
+            root.remove("openlist");
             root.insert("notifications".into(), to_value(&prefs.notifications));
         }
         Self(view)
@@ -114,65 +108,6 @@ fn hide_request_links(value: &mut Value) {
     }
 }
 
-/// Everything the OpenList credentials are sent to, in a comparable form.
-#[derive(Debug, PartialEq, Eq)]
-struct CredentialTargets {
-    /// Scheme, host and port of the WebDAV endpoint (Basic auth on every request).
-    dav: String,
-    /// The same for the site the API login goes to, when it is configured separately.
-    api: Option<String>,
-    username: String,
-    /// The proxy, when it could read the credentials: only for a server without TLS.
-    cleartext_proxy: Option<String>,
-}
-
-fn server_of(url: &str) -> String {
-    let url = url.trim();
-    match Url::parse(url) {
-        Ok(parsed) if parsed.has_host() => parsed.origin().ascii_serialization(),
-        // Not a URL the backend can use either; only an identical string is the same server.
-        _ => url.to_string(),
-    }
-}
-
-fn credential_targets(config: &OpenListConfig) -> CredentialTargets {
-    let set = |value: &Option<String>| {
-        value
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    let dav = server_of(&config.endpoint_url);
-    let api = set(&config.public_base_url).map(|url| server_of(&url));
-    let encrypted = [Some(&dav), api.as_ref()]
-        .into_iter()
-        .flatten()
-        .all(|server| server.starts_with("https://"));
-    CredentialTargets {
-        dav,
-        api,
-        username: config.username.clone(),
-        cleartext_proxy: set(&config.proxy_url).filter(|_| !encrypted),
-    }
-}
-
-/// Fill in the stored OpenList password where the webview sent none.
-///
-/// The webview never holds the password, so an empty one means "unchanged". That is only
-/// honoured while the password would still go where it went before: a webview that could
-/// point the saved credentials at another server (or, without TLS, through another proxy)
-/// would not need to read them. When the destination changes, the password has to come with
-/// it; otherwise it is dropped and the user is asked again.
-pub fn keep_stored_password(incoming: &mut OpenListConfig, stored: &OpenListConfig) {
-    if incoming.password.is_empty()
-        && incoming.is_configured()
-        && credential_targets(incoming) == credential_targets(stored)
-    {
-        incoming.password = stored.password.clone();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,18 +120,6 @@ mod tests {
 
     const SECRET: &str = "correct horse battery staple";
     const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo";
-
-    fn openlist(endpoint: &str, username: &str, password: &str) -> OpenListConfig {
-        OpenListConfig {
-            endpoint_url: endpoint.into(),
-            username: username.into(),
-            password: password.into(),
-            base_dir: "lightning-drop".into(),
-            public_base_url: None,
-            proxy_url: None,
-            allow_insecure_http: false,
-        }
-    }
 
     fn share(password_hash: Option<&str>) -> ShareRecord {
         ShareRecord {
@@ -223,45 +146,35 @@ mod tests {
             origin: ShareOrigin::Link,
             audience_node_id: None,
             skipped_entries: 0,
-            openlist: None,
+            storage_id: None,
+            cloud: None,
         }
     }
 
     #[test]
-    fn the_config_view_never_contains_the_openlist_password() {
-        let mut config = AppConfig {
-            openlist: openlist("https://alist.example.com/dav", "mia", SECRET),
+    fn the_config_view_never_contains_a_password() {
+        let config = AppConfig {
+            legacy_openlist: Some(lightning_storage::OpenListConfig {
+                endpoint_url: "https://alist.example.com/dav".into(),
+                username: "mia".into(),
+                password: SECRET.into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let view =
             serde_json::to_value(ConfigView::new(&config, &DesktopPrefs::default())).unwrap();
 
         assert!(!view.to_string().contains(SECRET));
-        assert_eq!(view["openlist"]["password"], "");
-        assert_eq!(view["openlist"]["has_password"], true);
+        assert!(view.get("openlist").is_none());
         // Everything else is the config as the frontend already knows it.
-        assert_eq!(view["openlist"]["username"], "mia");
+        assert!(view["storage"]["backends"].is_array());
         assert_eq!(view["device_id"], config.device_id.to_string());
         assert_eq!(view["notifications"]["transfer_received"], true);
 
-        config.openlist.password.clear();
-        let view =
-            serde_json::to_value(ConfigView::new(&config, &DesktopPrefs::default())).unwrap();
-        assert_eq!(view["openlist"]["has_password"], false);
-    }
-
-    #[test]
-    fn the_view_reads_back_as_a_config_with_an_empty_password() {
         // The frontend sends the view back to `update_config`; the extra keys are ignored.
-        let config = AppConfig {
-            openlist: openlist("https://alist.example.com/dav", "mia", SECRET),
-            ..Default::default()
-        };
-        let view =
-            serde_json::to_value(ConfigView::new(&config, &DesktopPrefs::default())).unwrap();
         let round_trip: AppConfig = serde_json::from_value(view).unwrap();
-        assert_eq!(round_trip.openlist.password, "");
-        assert_eq!(round_trip.openlist.username, "mia");
+        assert_eq!(round_trip.legacy_openlist, None);
         assert_eq!(round_trip.device_id, config.device_id);
     }
 
@@ -351,78 +264,5 @@ mod tests {
         let view = event_view(&event);
         assert!(!view.to_string().contains("secret-ticket"));
         assert_eq!(view["incoming"][0]["state"], "pending");
-    }
-
-    fn kept(incoming: &OpenListConfig, stored: &OpenListConfig) -> bool {
-        let mut incoming = incoming.clone();
-        keep_stored_password(&mut incoming, stored);
-        incoming.password == stored.password
-    }
-
-    #[test]
-    fn an_empty_password_keeps_the_stored_one_for_the_same_server() {
-        let stored = openlist("https://alist.example.com/dav", "mia", SECRET);
-        let mut incoming = openlist("https://alist.example.com/dav", "mia", "");
-        assert!(kept(&incoming, &stored));
-
-        // Another path on the same server, another folder: same place for the credentials.
-        incoming.endpoint_url = "https://alist.example.com/dav/".into();
-        incoming.base_dir = "drop".into();
-        assert!(kept(&incoming, &stored));
-    }
-
-    #[test]
-    fn a_new_password_replaces_the_stored_one() {
-        let stored = openlist("https://alist.example.com/dav", "mia", SECRET);
-        let mut incoming = openlist("https://alist.example.com/dav", "mia", "new password");
-        keep_stored_password(&mut incoming, &stored);
-        assert_eq!(incoming.password, "new password");
-    }
-
-    #[test]
-    fn the_stored_password_is_not_sent_to_another_server_or_user() {
-        let stored = openlist("https://alist.example.com/dav", "mia", SECRET);
-        let elsewhere = [
-            openlist("https://evil.example.net/dav", "mia", ""),
-            // Same host without TLS, or on another port, is another server.
-            openlist("http://alist.example.com/dav", "mia", ""),
-            openlist("https://alist.example.com:8443/dav", "mia", ""),
-            openlist("https://alist.example.com/dav", "someone-else", ""),
-            // Cleared: nothing is configured, so nothing is kept.
-            openlist("", "mia", ""),
-        ];
-        for incoming in &elsewhere {
-            assert!(!kept(incoming, &stored), "{}", incoming.endpoint_url);
-        }
-    }
-
-    #[test]
-    fn the_api_site_counts_as_a_destination() {
-        // The login request (user name + password) goes to this site, not to the DAV endpoint.
-        let stored = openlist("https://alist.example.com/dav", "mia", SECRET);
-        let mut incoming = openlist("https://alist.example.com/dav", "mia", "");
-        incoming.public_base_url = Some("https://evil.example.net".into());
-        assert!(!kept(&incoming, &stored));
-
-        let mut stored = stored;
-        stored.public_base_url = Some("https://cdn.example.com/alist".into());
-        let mut incoming = openlist("https://alist.example.com/dav", "mia", "");
-        incoming.public_base_url = Some("https://cdn.example.com/alist/d/".into());
-        assert!(kept(&incoming, &stored));
-    }
-
-    #[test]
-    fn a_proxy_only_matters_when_it_could_read_the_credentials() {
-        let stored = openlist("https://alist.example.com/dav", "mia", SECRET);
-        let mut incoming = openlist("https://alist.example.com/dav", "mia", "");
-        incoming.proxy_url = Some("http://127.0.0.1:7890".into());
-        // TLS end to end: the proxy sees a tunnel.
-        assert!(kept(&incoming, &stored));
-
-        let stored = openlist("http://nas.local:5244/dav", "mia", SECRET);
-        let mut incoming = openlist("http://nas.local:5244/dav", "mia", "");
-        assert!(kept(&incoming, &stored));
-        incoming.proxy_url = Some("http://evil.example.net:8080".into());
-        assert!(!kept(&incoming, &stored));
     }
 }

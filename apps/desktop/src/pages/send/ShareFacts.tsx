@@ -13,7 +13,7 @@ export function ShareFacts({
   t: Dictionary;
   locale: SupportedLocale;
 }) {
-  const viaOpenList = share.mode === "open_list_archive";
+  const viaCloud = share.mode === "open_list_archive";
   const protectedByPassword = hasPassword(share);
   const expires = share.policy.expires_at
     ? new Date(share.policy.expires_at).toLocaleString(locale, {
@@ -25,8 +25,8 @@ export function ShareFacts({
     : null;
   return (
     <div className="lt-facts">
-      <span className="lt-fact">{viaOpenList ? t.methodOpenList : t.methodDirect}</span>
-      {viaOpenList ? (
+      <span className="lt-fact">{viaCloud ? t.methodCloud : t.methodDirect}</span>
+      {viaCloud ? (
         share.encryption === "e2ee" ? (
           <span className="lt-fact" data-tone="ok">
             <Lock strokeWidth={2} aria-hidden />
@@ -48,7 +48,7 @@ export function ShareFacts({
         <Clock strokeWidth={2} aria-hidden />
         {expires ? fmt(t.factExpiresAt, { t: expires }) : t.limitsSummaryNever}
       </span>
-      {!viaOpenList && (
+      {!viaCloud && (
         <span className="lt-fact">
           <Repeat strokeWidth={2} aria-hidden />
           {share.policy.burn_after_read

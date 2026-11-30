@@ -3,8 +3,9 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { announce } from "./announce.ts";
 import { copyText } from "./copy.ts";
+import type { CopyOptions } from "./copy-core.ts";
 import { toProblem, type Problem } from "./errors.ts";
-import { isTauri } from "./tauri.ts";
+import { isTauri } from "./tauri/index.ts";
 
 /** The latest value of something that changes every render, for a callback that must not. */
 export function useLatest<T>(value: T) {
@@ -97,15 +98,16 @@ export type CopyState = "idle" | "copied" | "failed";
  * Copy with feedback: the state flips to "copied" or "failed" for a moment, and the result is
  * announced, because the visible change is often only an icon.
  */
-export function useCopy(messages: { copied: string; failed: string }) {
+export function useCopy(messages: { copied: string; failed: string }, options: CopyOptions = {}) {
   const [state, setState] = useState<CopyState>("idle");
   const timer = useRef<number | undefined>(undefined);
   const mounted = useMounted();
   const latest = useLatest(messages);
+  const latestOptions = useLatest(options);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const copy = useCallback(
     async (text: string) => {
-      const ok = await copyText(text);
+      const ok = await copyText(text, latestOptions.current);
       announce(ok ? latest.current.copied : latest.current.failed, { urgent: !ok });
       if (mounted.current) {
         setState(ok ? "copied" : "failed");
@@ -115,7 +117,7 @@ export function useCopy(messages: { copied: string; failed: string }) {
       }
       return ok;
     },
-    [latest, mounted],
+    [latest, latestOptions, mounted],
   );
   return { state, copy };
 }

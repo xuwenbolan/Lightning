@@ -86,11 +86,16 @@ async fn nothing_exists_until_a_phone_claims_the_code_and_it_works_once() {
         );
         assert!(link.qr_svg.contains("<svg"));
     }
+    // First: the origin the iPhone's Home Screen icon opens (pairing is kept per origin),
+    // and the one the root certificate vouches for. The addresses follow as fallbacks.
     assert_eq!(
-        pairing.pair_links.last().unwrap().address,
+        pairing.pair_links.first().unwrap().address,
         format!("https://desk-{}.local:{port}", &pairing.desktop_id[..4]),
         "SB-14: two desks with one name do not share a host name"
     );
+    assert!(pairing.pair_links[1..]
+        .iter()
+        .all(|l| !l.address.contains(".local")));
     assert_eq!(pairing.desktop_id, desktop_id(svc.config().device_id));
 
     let claimed = svc
@@ -515,9 +520,74 @@ async fn the_page_can_be_opened_again_without_a_secret_in_the_link() {
         assert!(link.qr_svg.contains("<svg"));
     }
     assert_eq!(
-        links.last().unwrap().address,
+        links.first().unwrap().address,
         format!("https://desk-{}.local:{port}", &svc.desktop_id()[..4])
     );
     assert!(!svc.state.pairing_open(), "no code was issued");
+    svc.shutdown().await;
+}
+
+/// A page paired by address moves to the `.local` name: signed in, it gets a one-time code
+/// that re-links its own device (the bridge hands the authenticated device, nothing else).
+/// Claiming it keeps the device's id, queue and settings and retires the old credentials.
+#[tokio::test]
+async fn a_paired_page_moves_to_the_local_name_with_a_relink_code_for_itself() {
+    let lookup = MemoryLookup::new();
+    let dir = tempdir().unwrap();
+    let svc = start_desktop(&lookup, dir.path(), "Desk").await;
+    let phone = pair_phone(&svc, "Phone", DevicePlatform::Ios).await;
+    let other = pair_phone(&svc, "Other", DevicePlatform::Android).await;
+    svc.update_device_options(phone.device.id, false, false)
+        .unwrap();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "hi").unwrap();
+    let queued = svc
+        .queue_for_phone(phone.device.id, vec![file])
+        .await
+        .unwrap();
+
+    let code = svc.state.relink_code_for(&phone.device).unwrap();
+    assert!(svc.state.pairing_open(), "the pair route is open for it");
+    // Until it is claimed, the old credentials keep working.
+    assert!(svc.state.authenticate_bridge_token(&phone.token).is_some());
+
+    let moved = svc
+        .state
+        .claim_phone_pairing(claim_with(code.clone()))
+        .unwrap();
+    assert!(moved.relinked);
+    assert_eq!(moved.device.id, phone.device.id);
+    assert_ne!(moved.token, phone.token);
+    assert!(!moved.device.auto_accept_files && !moved.device.sync_clipboard);
+    assert!(svc.state.authenticate_bridge_token(&phone.token).is_none());
+    assert_eq!(
+        svc.state
+            .authenticate_bridge_token(&moved.token)
+            .unwrap()
+            .id,
+        phone.device.id
+    );
+    assert_eq!(
+        svc.state.db.list_outbox(Some(phone.device.id)).unwrap()[0].id,
+        queued[0].id,
+        "the queue stays with the device"
+    );
+    // The other phone is untouched, and the code worked once.
+    assert!(svc.state.authenticate_bridge_token(&other.token).is_some());
+    assert!(matches!(
+        svc.state.claim_phone_pairing(claim_with(code)),
+        Err(ClaimRefused::Invalid)
+    ));
+
+    // A removed phone, or a device not paired over the bridge, gets no code.
+    assert!(svc.remove_device(other.device.id).unwrap());
+    assert!(svc.state.relink_code_for(&other.device).is_none());
+    let mut desktop = moved.device.clone();
+    desktop.id = Uuid::new_v4();
+    desktop.bridge_token_hash = None;
+    desktop.bridge_key_hex = None;
+    desktop.platform = DevicePlatform::Windows;
+    svc.state.db.insert_device(&desktop).unwrap();
+    assert!(svc.state.relink_code_for(&desktop).is_none());
     svc.shutdown().await;
 }

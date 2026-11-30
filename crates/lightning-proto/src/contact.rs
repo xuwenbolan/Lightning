@@ -5,6 +5,7 @@
 //! asked (unless the user turns that on for them) and is never trusted at the data layer. A node
 //! id is a device or a contact, never both.
 
+use crate::control::ChannelKind;
 use crate::device::DevicePlatform;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,24 @@ pub struct Contact {
     /// The last time their device answered this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+/// Whether one of the user's People is online, as this device last measured it: a ping,
+/// which their device answers only for people it has accepted too (and only while it
+/// shares its presence). Only accepted contacts have one. Not stored: it lives as long as
+/// the app runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactPresence {
+    pub contact_id: Uuid,
+    /// Answered the last ping. `false` also when they hide their presence, have not added
+    /// this user, or blocked them: the answer looks the same, on purpose.
+    pub online: bool,
+    /// The way the last answer came: `lan_direct`, `p2p_direct` or `relay`; `unknown` when
+    /// offline.
+    #[serde(default)]
+    pub channel: ChannelKind,
+    pub rtt_ms: Option<u32>,
+    pub checked_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

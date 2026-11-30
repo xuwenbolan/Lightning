@@ -16,7 +16,9 @@ pub enum ChannelKind {
     LanDirect,
     P2pDirect,
     Relay,
-    OpenList,
+    /// Through the user's cloud storage. Sent as `open_list`, the name 0.1.0 knows.
+    #[serde(rename = "open_list")]
+    Cloud,
     LanBridge,
     /// Also what a channel name written by a newer version decodes to.
     #[default]
@@ -102,6 +104,16 @@ pub struct TransferProgressEvent {
     /// bytes move between the devices, and on rows written by older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TransferPhase>,
+    /// Whether the bytes went through a proxy: the relay connection, or the requests to
+    /// OpenList. Absent where no proxy could apply (the LAN, direct P2P paths, phones) and
+    /// on rows written by older versions. Local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_proxy: Option<bool>,
+    /// The direct send or request this transfer carries, by this device's own id for it: the
+    /// incoming offer on a receive, the outgoing offer on a send. Absent for links, phones
+    /// and rows written by older versions. Local only, like `local_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_id: Option<Uuid>,
 }
 
 impl TransferProgressEvent {
@@ -123,6 +135,8 @@ impl TransferProgressEvent {
             local_path: None,
             peer: None,
             phase: None,
+            via_proxy: None,
+            offer_id: None,
         }
     }
 
@@ -154,6 +168,11 @@ impl TransferProgressEvent {
 
     pub fn with_peer(mut self, peer: Option<TransferPeer>) -> Self {
         self.peer = peer;
+        self
+    }
+
+    pub fn with_offer(mut self, offer_id: Option<Uuid>) -> Self {
+        self.offer_id = offer_id;
         self
     }
 
@@ -268,7 +287,17 @@ pub enum ControlMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender: Option<PeerInfo>,
     },
-    ClipboardPush(ClipboardItem),
+    /// A copy made on a trusted desktop. The item's fields are the message's (0.1.0's
+    /// `ClipboardPush(ClipboardItem)` on the wire).
+    ClipboardPush {
+        #[serde(flatten)]
+        item: ClipboardItem,
+        /// For the receiving system clipboard only, never for its history (a link to one of
+        /// the sender's own shares). Sent only to a peer whose [`Pong`](Self::Pong) says it
+        /// understands this: a 0.1.0 peer would ignore it and record the text.
+        #[serde(default, skip_serializing_if = "is_false")]
+        ephemeral: bool,
+    },
     ClipboardAck {
         item_id: Uuid,
     },
@@ -321,6 +350,11 @@ pub enum ControlMessage {
         /// it back. Absent from 0.1.0, which reads as `false`.
         #[serde(default, skip_serializing_if = "is_false")]
         as_device: bool,
+        /// The answering node takes [`ClipboardPush`](Self::ClipboardPush) with `ephemeral`
+        /// (puts it on its clipboard, keeps it out of its history). Told only with
+        /// `as_device`. Absent from 0.1.0, which reads as `false`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        ephemeral_clipboard: bool,
     },
     /// The joiner of an invite to its inviter: "here is your secret; make us `kind`".
     PairRequest {
@@ -383,7 +417,7 @@ impl ControlMessage {
         match self {
             Self::AuthorizeShare { .. } => "authorize_share",
             Self::AuthorizeResponse { .. } => "authorize_response",
-            Self::ClipboardPush(_) => "clipboard_push",
+            Self::ClipboardPush { .. } => "clipboard_push",
             Self::ClipboardAck { .. } => "clipboard_ack",
             Self::OfferShare { .. } => "offer_share",
             Self::OfferResponse { .. } => "offer_response",
@@ -504,6 +538,66 @@ impl ControlMessage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_ephemeral_clipboard_push_is_marked_and_an_old_one_is_not() {
+        let old = json!({
+            "type": "clipboard_push",
+            "id": Uuid::nil(),
+            "kind": "text",
+            "content_hash": "h",
+            "text": "hi",
+            "image_b64": null,
+            "file_name": null,
+            "created_at": "2026-11-13T07:00:00Z",
+        });
+        let ControlMessage::ClipboardPush { item, ephemeral } =
+            serde_json::from_value(old).unwrap()
+        else {
+            panic!("not a clipboard push");
+        };
+        assert!(!ephemeral, "a 0.1.0 push is an ordinary copy");
+        assert_eq!(item.text.as_deref(), Some("hi"));
+
+        let marked = ControlMessage::ClipboardPush {
+            item: item.clone(),
+            ephemeral: true,
+        };
+        let wire = serde_json::to_value(&marked).unwrap();
+        assert_eq!(wire["ephemeral"], true);
+        assert_eq!(
+            wire["text"], "hi",
+            "the item's fields stay at the top level"
+        );
+        assert!(matches!(
+            serde_json::from_value(wire).unwrap(),
+            ControlMessage::ClipboardPush {
+                ephemeral: true,
+                ..
+            }
+        ));
+        // An ordinary push says nothing about it, as 0.1.0 wrote it.
+        let plain = ControlMessage::ClipboardPush {
+            item,
+            ephemeral: false,
+        };
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("ephemeral")
+            .is_none());
+
+        // A pong from 0.1.0 does not claim the capability.
+        let pong: ControlMessage =
+            serde_json::from_value(json!({"type": "pong", "ts_ms": 1, "as_device": true})).unwrap();
+        assert!(matches!(
+            pong,
+            ControlMessage::Pong {
+                as_device: true,
+                ephemeral_clipboard: false,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn a_message_type_from_a_newer_version_decodes_as_unknown() {
@@ -760,6 +854,23 @@ mod tests {
 #[cfg(test)]
 mod transfer_event_tests {
     use super::*;
+
+    #[test]
+    fn the_offer_of_a_transfer_is_optional_on_the_wire() {
+        let row = TransferProgressEvent::started(TransferDirection::Receive, "a.bin");
+        let json = serde_json::to_value(&row).unwrap();
+        assert!(json.get("offer_id").is_none(), "absent unless set");
+        // A row written before the field existed reads back without one.
+        let old: TransferProgressEvent = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old.offer_id, None);
+
+        let id = Uuid::new_v4();
+        let row = row.with_offer(Some(id));
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["offer_id"], id.to_string());
+        let back: TransferProgressEvent = serde_json::from_value(json).unwrap();
+        assert_eq!(back.offer_id, Some(id));
+    }
 
     #[test]
     fn progress_phase_and_cancel_have_builders_and_stay_optional_on_the_wire() {

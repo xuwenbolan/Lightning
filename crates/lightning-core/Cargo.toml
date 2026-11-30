@@ -12,6 +12,8 @@ lightning-crypto.workspace = true
 lightning-storage.workspace = true
 lightning-net.workspace = true
 lightning-bridge.workspace = true
+lightning-secrets.workspace = true
+lightning-netenv.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true
@@ -65,6 +67,8 @@ x11rb = { version = "0.13", features = ["xfixes"] }
 tempfile.workspace = true
 # The mock OpenList server.
 lightning-storage = { workspace = true, features = ["testing"] }
+# The in-process CONNECT proxy.
+lightning-netenv = { workspace = true, features = ["testing"] }
 # Paused clocks, for testing the background loops across simulated hours.
 tokio = { workspace = true, features = ["test-util"] }
 # A second connection to a test's database, to make its writes fail on purpose.

@@ -14,14 +14,14 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { ChannelKind, DevicePresence, ShareRecord, TrustedDevice } from "@/lib/tauri";
-import { fmt, type Dictionary, type SupportedLocale } from "@/lib/i18n";
+import { fmt, spaceDigits, type Dictionary, type SupportedLocale } from "@/lib/i18n";
 
 export function channelLabel(t: Dictionary, channel: ChannelKind): string {
   const map: Record<ChannelKind, string> = {
     lan_direct: t.channelLan,
     p2p_direct: t.channelDirect,
     relay: t.channelRelay,
-    open_list: t.channelOpenList,
+    open_list: t.channelCloud,
     lan_bridge: t.channelShortcuts,
     unknown: t.channelAuto,
   };
@@ -110,10 +110,12 @@ export function relativeTime(locale: SupportedLocale, iso: string): string {
   const seconds = Math.round((then - Date.now()) / 1000);
   const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto", style: "short" });
   const abs = Math.abs(seconds);
-  if (abs < 45) return rtf.format(0, "second");
-  if (abs < 3600) return rtf.format(Math.round(seconds / 60), "minute");
-  if (abs < 86400) return rtf.format(Math.round(seconds / 3600), "hour");
-  if (abs < 86400 * 7) return rtf.format(Math.round(seconds / 86400), "day");
+  const say = (value: number, unit: Intl.RelativeTimeFormatUnit) =>
+    spaceDigits(rtf.format(value, unit));
+  if (abs < 45) return say(0, "second");
+  if (abs < 3600) return say(Math.round(seconds / 60), "minute");
+  if (abs < 86400) return say(Math.round(seconds / 3600), "hour");
+  if (abs < 86400 * 7) return say(Math.round(seconds / 86400), "day");
   return new Date(iso).toLocaleDateString(locale, { month: "short", day: "numeric" });
 }
 

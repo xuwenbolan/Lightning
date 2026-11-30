@@ -203,6 +203,8 @@ mod tests {
             local_path: local_path.map(PathBuf::from),
             peer: None,
             phase: None,
+            offer_id: None,
+            via_proxy: None,
         }
     }
 
@@ -226,7 +228,8 @@ mod tests {
             origin: ShareOrigin::Link,
             audience_node_id: None,
             skipped_entries: 0,
-            openlist: None,
+            storage_id: None,
+            cloud: None,
         }
     }
 

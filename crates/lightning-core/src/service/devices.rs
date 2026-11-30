@@ -5,7 +5,7 @@ use crate::events::AppEvent;
 use crate::state::CoreState;
 use crate::util::join_all;
 use chrono::{DateTime, Utc};
-use lightning_net::{ControlError, NetError};
+use lightning_net::{ControlError, NetError, PingReply};
 use lightning_proto::{ChannelKind, DevicePresence, PeerInfo, TrustedDevice};
 use lightning_storage::StorageError;
 use std::collections::HashMap;
@@ -23,10 +23,19 @@ const BRIDGE_RECENT: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 pub(crate) struct DevicesState {
     /// Last measured reachability of each trusted device.
     pub(crate) presence: RwLock<HashMap<Uuid, DevicePresence>>,
-    /// Desktops whose last ping said they have this one as a device too (node id -> when).
-    /// Only those get the clipboard: a row that exists on this side alone (pasted under
-    /// 0.1.0, or removed on the other side since) must not receive what the user copies.
-    trusted_back: RwLock<HashMap<String, Instant>>,
+    /// Desktops whose last ping said they have this one as a device too (node id -> when,
+    /// and what else it said). Only those get the clipboard: a row that exists on this side
+    /// alone (pasted under 0.1.0, or removed on the other side since) must not receive what
+    /// the user copies.
+    trusted_back: RwLock<HashMap<String, TrustedBack>>,
+}
+
+/// A desktop that has this one as one of its own devices, as its last ping answer said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrustedBack {
+    at: Instant,
+    /// It takes ephemeral clipboard pushes (keeps them out of its history).
+    pub(crate) ephemeral_clipboard: bool,
 }
 
 /// How long a ping's word that a desktop trusts this one back is taken for the clipboard.
@@ -34,22 +43,29 @@ const TRUSTED_BACK_FOR: Duration = Duration::from_secs(10 * 60);
 
 impl DevicesState {
     /// Remember what a ping answer said about `node_id` trusting this device back.
-    pub(crate) fn note_trusted_back(&self, node_id: &str, as_device: bool, now: Instant) {
+    pub(crate) fn note_ping_reply(&self, node_id: &str, reply: &PingReply, now: Instant) {
         let mut known = self.trusted_back.write().expect("trusted-back lock");
-        if as_device {
-            known.insert(node_id.to_owned(), now);
+        if reply.as_device {
+            known.insert(
+                node_id.to_owned(),
+                TrustedBack {
+                    at: now,
+                    ephemeral_clipboard: reply.ephemeral_clipboard,
+                },
+            );
         } else {
             known.remove(node_id);
         }
     }
 
-    /// Whether a ping said so recently.
-    pub(crate) fn is_trusted_back(&self, node_id: &str, now: Instant) -> bool {
+    /// What a ping said, if it said so recently.
+    pub(crate) fn trusted_back(&self, node_id: &str, now: Instant) -> Option<TrustedBack> {
         self.trusted_back
             .read()
             .expect("trusted-back lock")
             .get(node_id)
-            .is_some_and(|at| now.saturating_duration_since(*at) < TRUSTED_BACK_FOR)
+            .filter(|known| now.saturating_duration_since(known.at) < TRUSTED_BACK_FOR)
+            .copied()
     }
 
     pub(crate) fn forget_trusted_back(&self, node_id: &str) {
@@ -161,11 +177,11 @@ impl LightningService {
                         .ping_node_reply(node_id, PRESENCE_PING_TIMEOUT)
                         .await;
                     match &reply {
-                        Ok(reply) => self.state.devices.note_trusted_back(
-                            node_id,
-                            reply.as_device,
-                            Instant::now(),
-                        ),
+                        Ok(reply) => {
+                            self.state
+                                .devices
+                                .note_ping_reply(node_id, reply, Instant::now())
+                        }
                         Err(err) if is_not_paired(err) => {
                             self.state.devices.forget_trusted_back(node_id)
                         }

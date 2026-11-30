@@ -89,7 +89,7 @@ pub enum ShareRemoval {
     Active,
     /// The share gave out its last download and a node that was counted may still fetch it.
     InUse,
-    /// The share's OpenList copy is still being deleted, and the row is what that works from.
+    /// The share's cloud storage copy is still being deleted, and the row is what that works from.
     CleanupPending,
 }
 
@@ -102,7 +102,7 @@ fn removal_of(share: &ShareRecord, grants: &[ShareGrant], now: DateTime<Utc>) ->
         return ShareRemoval::Active;
     }
     let cleanup_pending = share
-        .openlist
+        .cloud
         .as_ref()
         .and_then(|o| o.cleanup.as_ref())
         .is_some_and(|c| c.state == RemoteCleanupState::Pending);
@@ -449,7 +449,8 @@ mod tests {
             origin: Default::default(),
             audience_node_id: None,
             skipped_entries: 0,
-            openlist: None,
+            storage_id: None,
+            cloud: None,
         }
     }
 
@@ -652,8 +653,8 @@ mod tests {
             .unwrap();
     }
 
-    fn cleanup(state: RemoteCleanupState) -> Option<lightning_proto::OpenListShareState> {
-        Some(lightning_proto::OpenListShareState {
+    fn cleanup(state: RemoteCleanupState) -> Option<lightning_proto::CloudShareState> {
+        Some(lightning_proto::CloudShareState {
             origin: None,
             public_link: true,
             cleanup: Some(lightning_proto::RemoteCleanup {
@@ -686,10 +687,10 @@ mod tests {
         let spent = with(ShareStatus::Completed, &|_| {});
         put_grant(&db, spent.id, "node-b", now - TimeDelta::minutes(5));
         let cloud_pending = with(ShareStatus::Revoked, &|s| {
-            s.openlist = cleanup(RemoteCleanupState::Pending)
+            s.cloud = cleanup(RemoteCleanupState::Pending)
         });
         let cloud_abandoned = with(ShareStatus::Revoked, &|s| {
-            s.openlist = cleanup(RemoteCleanupState::Abandoned)
+            s.cloud = cleanup(RemoteCleanupState::Abandoned)
         });
         let direct = with(ShareStatus::Revoked, &|s| {
             s.origin = lightning_proto::ShareOrigin::DirectSend {

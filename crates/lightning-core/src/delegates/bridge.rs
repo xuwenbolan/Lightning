@@ -63,6 +63,10 @@ impl BridgeDelegate for CoreBridgeDelegate {
         self.state.claim_phone_pairing(claim)
     }
 
+    async fn relink_code(&self, device: &TrustedDevice) -> Option<String> {
+        self.state.relink_code_for(device)
+    }
+
     fn setup_downloads_open(&self) -> bool {
         self.state.setup_downloads_open()
     }

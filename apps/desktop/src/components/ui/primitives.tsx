@@ -288,18 +288,28 @@ export function ConfirmButton({
   confirmLabel,
   cancelLabel,
   onConfirm,
+  danger,
+  disabled,
 }: {
   label: React.ReactNode;
   confirmLabel: React.ReactNode;
   cancelLabel: React.ReactNode;
   onConfirm: () => void | Promise<void>;
+  /** The trailing button of a destructive row (the last group of a detail): red text. */
+  danger?: boolean;
+  disabled?: boolean;
 }) {
   // "refocus" is "idle" that takes focus back, so keyboard focus survives the button swap.
   const [phase, setPhase] = useState<"idle" | "armed" | "busy" | "refocus">("idle");
   const group = useRef<HTMLSpanElement>(null);
   if (phase === "idle" || phase === "refocus") {
     return (
-      <PushButton autoFocus={phase === "refocus"} onClick={() => setPhase("armed")}>
+      <PushButton
+        className={danger ? "lt-btn-danger" : undefined}
+        autoFocus={phase === "refocus"}
+        disabled={disabled}
+        onClick={() => setPhase("armed")}
+      >
         {label}
       </PushButton>
     );
@@ -421,7 +431,7 @@ export function SectionHead({
   );
 }
 
-export function StatusDot({ tone }: { tone: "ok" | "off" }) {
+export function StatusDot({ tone }: { tone: "ok" | "off" | "danger" }) {
   return <span aria-hidden className="lt-dot" data-tone={tone} />;
 }
 
@@ -467,20 +477,41 @@ export function IconTile({
   );
 }
 
-/** Linear progress. `value` in 0…1; omit it while the size is still unknown. */
-export function Progress({ value, label }: { value?: number; label: string }) {
+/**
+ * A progress bar: determinate with `value` (0…1), else the indeterminate sweep. The fill is
+ * scaled, not resized (`transform` only), and follows each new value linearly so its speed
+ * stays honest. `paused` draws it in the quiet colour. `valueText` is what a screen reader
+ * says instead of the bare percentage.
+ */
+export function Progress({
+  value,
+  label,
+  paused,
+  valueText,
+  className,
+}: {
+  value?: number;
+  label: string;
+  paused?: boolean;
+  valueText?: string;
+  className?: string;
+}) {
   const known = value !== undefined && Number.isFinite(value);
   return (
     <div
-      className="lt-progress"
+      className={cn("lt-progress", className)}
       role="progressbar"
       aria-label={label}
       aria-valuemin={0}
       aria-valuemax={100}
-      aria-valuenow={known ? Math.round(value * 100) : undefined}
+      aria-valuenow={known ? Math.floor(value * 100) : undefined}
+      aria-valuetext={valueText}
       data-indeterminate={!known || undefined}
+      data-paused={paused || undefined}
     >
-      <span style={known ? { width: `${Math.max(2, value * 100)}%` } : undefined} />
+      <span
+        style={known ? { transform: `scaleX(${Math.min(1, Math.max(0.02, value))})` } : undefined}
+      />
     </div>
   );
 }

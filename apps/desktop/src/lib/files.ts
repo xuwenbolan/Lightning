@@ -2,7 +2,7 @@
 // window, pasted as paths or handed over by Explorer.
 import { downloadDir, homeDir, desktopDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, currentWindowLabel, isTauri } from "./tauri.ts";
+import { api, currentWindowLabel, isTauri } from "./tauri/index.ts";
 import { baseName } from "./paths.ts";
 import { lastFolderKey, rememberPick, startFolder } from "./pick-folder.ts";
 

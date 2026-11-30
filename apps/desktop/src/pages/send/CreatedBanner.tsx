@@ -23,7 +23,10 @@ export function CreatedBanner({
   onDismiss: () => void;
 }) {
   const { share } = created;
-  const { state, copy } = useCopy({ copied: t.copied, failed: t.copyFailed });
+  const { state, copy } = useCopy(
+    { copied: t.copied, failed: t.copyFailed },
+    { kind: "own_share_link" },
+  );
   // Creating the link disabled the button that had focus (nothing is selected any more). Put
   // focus on the next thing the user may want: copying the link again.
   const copyButton = useRef<HTMLButtonElement>(null);

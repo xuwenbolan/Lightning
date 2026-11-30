@@ -22,18 +22,20 @@ const saved = () => ({
   download_dir: "/Users/me/Downloads/Lightning",
   shortcuts: { clipboard_popup: "Cmd+Shift+V", quick_send: "Cmd+Shift+L" },
   bridge: { enabled: true, port: 53318, enable_mdns: true, enable_tls: true, allow_insecure_http_bearer: false },
-  network: { custom_relay_url: "https://relay.example.com" },
-  openlist: {
-    endpoint_url: "https://pan.example.com/dav",
-    username: "me",
-    password: " secret ",
-    base_dir: "lightning-drop",
-    public_base_url: null,
-    proxy_url: null,
+  network: {
+    custom_relay_url: "https://relay.example.com",
+    lan_discovery: true,
+    proxy: { mode: "auto", manual_url: "", relay: "auto", p2p_direct: true, no_proxy: [], username: "", probe: true, cache_ttl_secs: 21600, rules: [] },
+    relays: [],
+    default_relays: true,
+    quic_windows: "long_range",
+    congestion_control: "cubic",
+    parallel_streams: 4,
   },
+  storage: { backends: [] },
   telemetry: { enabled: false, install_id: "x", endpoint_url: null },
   updater: { auto_check_and_download: true, custom_endpoint_url: null, mirror_prefix: null, proxy_url: null },
-  clipboard: { enabled: true, sync_with_trusted_devices: true, sync_via_openlist: false, max_history: 100 },
+  clipboard: { enabled: true, sync_with_trusted_devices: true, max_history: 100 },
 });
 
 test("a config as saved has no problems and saves as itself", () => {
@@ -57,17 +59,11 @@ test("text is trimmed on the way out; an emptied optional field becomes null", (
   const draft = saved();
   draft.device_name = "  Studio   Mac ";
   draft.network.custom_relay_url = "   ";
-  draft.openlist.endpoint_url = " https://dav.example.com/dav ";
-  draft.openlist.username = " me ";
   draft.updater.proxy_url = " socks5://127.0.0.1:1080 ";
   const sending = settingsToSave(draft, saved());
   assert.equal(sending.device_name, "Studio Mac");
   assert.equal(sending.network.custom_relay_url, null);
-  assert.equal(sending.openlist.endpoint_url, "https://dav.example.com/dav");
-  assert.equal(sending.openlist.username, "me");
   assert.equal(sending.updater.proxy_url, "socks5://127.0.0.1:1080");
-  // A password may begin or end with a space.
-  assert.equal(sending.openlist.password, " secret ");
 });
 
 test("an empty device name is not saved", () => {
@@ -79,21 +75,17 @@ test("an empty device name is not saved", () => {
 
 test("each URL field is checked on its own", () => {
   const draft = saved();
-  draft.openlist.endpoint_url = "pan.example.com/dav";
-  draft.openlist.public_base_url = "not a url";
   draft.updater.mirror_prefix = "ghproxy.com";
   draft.updater.proxy_url = "ftp://proxy";
   assert.deepEqual(settingsProblems(draft), {
     deviceName: null,
+    proxyUrl: null,
+    proxyUser: null,
     relayUrl: null,
-    openlistUrl: "scheme",
-    openlistSiteUrl: "invalid",
     updaterMirror: "scheme",
     updaterProxy: "invalid",
   });
   const sending = settingsToSave(draft, saved());
-  assert.equal(sending.openlist.endpoint_url, "https://pan.example.com/dav");
-  assert.equal(sending.openlist.public_base_url, null);
   assert.equal(sending.updater.mirror_prefix, null);
   assert.equal(sending.updater.proxy_url, null);
 });
@@ -159,12 +151,11 @@ test("nothing selected, nothing to request", () => {
 
 test("a saved config that changes under a draft keeps only the text being typed", () => {
   const before = saved();
-  const draft = { ...saved(), device_name: "Studio", openlist: { ...saved().openlist, password: "new" } };
-  const after = { ...saved(), theme: "dark", openlist: { ...saved().openlist, username: "other" } };
+  const draft = { ...saved(), device_name: "Studio" };
+  const after = { ...saved(), theme: "dark", network: { ...saved().network, custom_relay_url: "https://other.example.com" } };
   const next = rebaseDraft(draft, before, after);
   assert.equal(next.device_name, "Studio", "typed and not saved");
   assert.equal(next.theme, "dark", "saved elsewhere");
-  assert.equal(next.openlist.username, "other", "untouched text follows the saved value");
-  assert.equal(next.openlist.password, "new");
+  assert.equal(next.network.custom_relay_url, "https://other.example.com", "untouched text follows the saved value");
   assert.equal(sameConfig(rebaseDraft(before, before, after), after), true);
 });

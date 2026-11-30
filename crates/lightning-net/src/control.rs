@@ -70,10 +70,14 @@ pub trait ControlDelegate: Send + Sync + std::fmt::Debug {
     /// `on_lan`: the push arrived over a direct path to a local-network address
     /// ([`connection_on_lan`]). The clipboard only syncs on the same local network, so a
     /// push with `on_lan == false` must be refused, whoever sent it.
+    ///
+    /// `ephemeral`: the text is for the system clipboard only and must not be recorded
+    /// anywhere ([`ControlMessage::ClipboardPush`]).
     fn on_clipboard_push<'a>(
         &'a self,
         remote_node_id: String,
         item: ClipboardItem,
+        ephemeral: bool,
         on_lan: bool,
     ) -> BoxFuture<'a, bool>;
 
@@ -167,6 +171,7 @@ impl ControlDelegate for NoopControlDelegate {
         &'a self,
         _remote_node_id: String,
         _item: ClipboardItem,
+        _ephemeral: bool,
         _on_lan: bool,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async { false })
@@ -440,11 +445,11 @@ impl LightningControlProtocol {
                     .on_authorize_share(remote_id, share_id, password, requester)
                     .await
             }
-            ControlMessage::ClipboardPush(item) => {
+            ControlMessage::ClipboardPush { item, ephemeral } => {
                 let item_id = item.id;
                 if self
                     .delegate
-                    .on_clipboard_push(remote_id, item, on_lan)
+                    .on_clipboard_push(remote_id, item, ephemeral, on_lan)
                     .await
                 {
                     ControlMessage::ClipboardAck { item_id }
@@ -479,9 +484,12 @@ impl LightningControlProtocol {
                 ControlMessage::offer_noted()
             }
             ControlMessage::Ping { ts_ms } if self.delegate.answers_ping(&remote_id) => {
+                let as_device = self.delegate.is_trusted_device(&remote_id);
                 ControlMessage::Pong {
                     ts_ms,
-                    as_device: self.delegate.is_trusted_device(&remote_id),
+                    as_device,
+                    // Only a device can be sent the clipboard; nobody else needs to know.
+                    ephemeral_clipboard: as_device,
                 }
             }
             ControlMessage::Ping { .. } => not_paired(),
@@ -545,7 +553,7 @@ impl ProtocolHandler for LightningControlProtocol {
         };
 
         let kind = msg.kind();
-        let on_lan = if matches!(msg, ControlMessage::ClipboardPush(_)) {
+        let on_lan = if matches!(msg, ControlMessage::ClipboardPush { .. }) {
             settle_direct(&connection).await;
             (self.on_lan)(&connection)
         } else {
@@ -735,6 +743,9 @@ pub struct PingReply {
     /// The peer has this node as one of its user's own devices, not only as a contact.
     /// `false` from a peer on 0.1.0, which does not say.
     pub as_device: bool,
+    /// The peer takes ephemeral clipboard pushes (`ClipboardPush { ephemeral: true }`).
+    /// `false` from a peer on 0.1.0, which would record them.
+    pub ephemeral_clipboard: bool,
     /// The connection ran over a direct path to a local-network address
     /// ([`connection_on_lan`]): what clipboard sync needs.
     pub on_lan: bool,
@@ -758,11 +769,12 @@ pub async fn ping_peer(
         .unwrap_or_default();
     let ping = ControlMessage::Ping { ts_ms };
     let (reply, conn) = round_trip(endpoint, target, &ping, ControlTimeouts::default()).await?;
-    let as_device = match reply {
+    let (as_device, ephemeral_clipboard) = match reply {
         ControlMessage::Pong {
             ts_ms: echoed,
             as_device,
-        } if echoed == ts_ms => as_device,
+            ephemeral_clipboard,
+        } if echoed == ts_ms => (as_device, ephemeral_clipboard),
         ControlMessage::AuthorizeResponse { allowed: false, .. } => {
             conn.close(CLOSE_DONE.into(), b"done");
             return Err(ControlError::NotPaired);
@@ -780,6 +792,7 @@ pub async fn ping_peer(
         channel,
         rtt_ms,
         as_device,
+        ephemeral_clipboard,
         on_lan,
     })
 }
@@ -873,6 +886,7 @@ mod tests {
             &'a self,
             _remote_node_id: String,
             item: ClipboardItem,
+            _ephemeral: bool,
             on_lan: bool,
         ) -> BoxFuture<'a, bool> {
             Box::pin(async move {
@@ -913,19 +927,22 @@ mod tests {
     }
 
     fn clipboard_push(text_bytes: usize) -> ControlMessage {
-        ControlMessage::ClipboardPush(ClipboardItem {
-            id: Uuid::new_v4(),
-            kind: ClipboardKind::Text,
-            content_hash: "h".into(),
-            text: Some("x".repeat(text_bytes)),
-            image_b64: None,
-            file_name: None,
-            size_bytes: text_bytes as u64,
-            source_device_id: "d".into(),
-            source_device_name: "n".into(),
-            pinned: false,
-            created_at: chrono::Utc::now(),
-        })
+        ControlMessage::ClipboardPush {
+            ephemeral: false,
+            item: ClipboardItem {
+                id: Uuid::new_v4(),
+                kind: ClipboardKind::Text,
+                content_hash: "h".into(),
+                text: Some("x".repeat(text_bytes)),
+                image_b64: None,
+                file_name: None,
+                size_bytes: text_bytes as u64,
+                source_device_id: "d".into(),
+                source_device_name: "n".into(),
+                pinned: false,
+                created_at: chrono::Utc::now(),
+            },
+        }
     }
 
     /// The application code a peer's close carried, if the peer closed.
@@ -1212,6 +1229,10 @@ mod tests {
         assert_eq!(reply.channel, ChannelKind::LanDirect);
         assert!(reply.on_lan, "loopback is the local network");
         assert!(reply.as_device, "a device is told it is one");
+        assert!(
+            reply.ephemeral_clipboard,
+            "and that it may be sent ephemeral copies"
+        );
 
         // Blocked: every request, even one the delegate would allow, gets the refusal, and
         // the delegate is never asked.

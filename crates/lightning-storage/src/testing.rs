@@ -15,6 +15,7 @@ use axum::routing::any;
 use futures::StreamExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -49,6 +50,16 @@ pub struct Misbehaviour {
     pub stall: bool,
     /// Accept uploads and never read their body.
     pub stall_uploads: bool,
+    /// Like `stall_uploads`, but only for uploads after the first this many.
+    pub stall_uploads_after: Option<usize>,
+    /// Read this many uploads in full, then answer them with a server error (503).
+    pub fail_puts: usize,
+    /// Take every upload's body at no more than this many bytes per second, as a server
+    /// (or the path to it) that limits each connection does.
+    pub put_bytes_per_sec: Option<u64>,
+    /// Count what uploads send but keep none of it (stored objects are empty, `PROPFIND`
+    /// reports the size that was sent): for measuring the client's own memory.
+    pub discard_uploads: bool,
     /// Answer this many DELETE requests with a server error before deleting again.
     pub fail_deletes: usize,
     /// Answer DELETE with success without deleting anything.
@@ -75,9 +86,21 @@ pub struct Misbehaviour {
     pub hide_download_length: bool,
     /// Refuse `/d/` downloads with a server error whose body never ends.
     pub endless_error_body: bool,
+    /// Send each `/d/` download at most this fast (per connection), so that downloads
+    /// running at the same time really overlap.
+    pub get_bytes_per_sec: Option<u64>,
 }
 
 struct MockState {
+    /// Uploads being received right now, the most at once so far, and all so far.
+    puts_now: AtomicUsize,
+    puts_most: AtomicUsize,
+    puts_seen: AtomicUsize,
+    /// `/d/` downloads being sent right now (with `get_bytes_per_sec`), and the most at once.
+    gets_now: AtomicUsize,
+    gets_most: AtomicUsize,
+    /// Sizes of uploads whose bytes were discarded.
+    discarded: Mutex<BTreeMap<String, usize>>,
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     dirs: Mutex<BTreeSet<String>>,
     requests: Mutex<Vec<RecordedRequest>>,
@@ -104,6 +127,12 @@ impl Drop for MockOpenList {
 impl MockOpenList {
     pub async fn start() -> Self {
         let state = Arc::new(MockState {
+            puts_now: AtomicUsize::new(0),
+            puts_most: AtomicUsize::new(0),
+            puts_seen: AtomicUsize::new(0),
+            gets_now: AtomicUsize::new(0),
+            gets_most: AtomicUsize::new(0),
+            discarded: Mutex::default(),
             files: Mutex::default(),
             dirs: Mutex::default(),
             requests: Mutex::default(),
@@ -186,12 +215,64 @@ impl MockOpenList {
             .count()
     }
 
+    /// The most `/d/` downloads sent at the same time (counted with `get_bytes_per_sec`).
+    pub fn most_concurrent_downloads(&self) -> usize {
+        self.state.gets_most.load(Ordering::Relaxed)
+    }
+
+    /// The most uploads that were being received at the same time.
+    pub fn most_concurrent_uploads(&self) -> usize {
+        self.state.puts_most.load(Ordering::Relaxed)
+    }
+
     pub fn forget_requests(&self) {
         lock(&self.state.requests).clear();
     }
 }
 
+/// Counts an upload as over when it is, however its handler ends.
+struct PutDone<'a>(&'a AtomicUsize);
+
+impl Drop for PutDone<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 type Reply = Response<Body>;
+
+/// Counts a download as running until its body is dropped.
+struct GetDone(Arc<MockState>);
+
+impl Drop for GetDone {
+    fn drop(&mut self) {
+        self.0.gets_now.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// `answer` with its body sent at `rate` bytes a second.
+async fn throttled(state: Arc<MockState>, answer: Reply, rate: u64) -> Reply {
+    let (parts, body) = answer.into_parts();
+    let data = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let now = state.gets_now.fetch_add(1, Ordering::Relaxed) + 1;
+    state.gets_most.fetch_max(now, Ordering::Relaxed);
+    let done = GetDone(state);
+    const PIECE: usize = 16 * 1024;
+    let pause = Duration::from_secs_f64(PIECE as f64 / rate.max(1) as f64);
+    let pieces =
+        futures::stream::unfold((data, 0usize, done), move |(data, at, done)| async move {
+            if at >= data.len() {
+                return None;
+            }
+            tokio::time::sleep(pause).await;
+            let end = (at + PIECE).min(data.len());
+            let piece = data.slice(at..end);
+            Some((Ok::<_, std::io::Error>(piece), (data, end, done)))
+        });
+    Response::from_parts(parts, Body::from_stream(pieces))
+}
 
 fn reply(status: StatusCode) -> Reply {
     let mut response = Response::new(Body::empty());
@@ -268,7 +349,16 @@ async fn dav_entry(State(state): State<Arc<MockState>>, request: Request<Body>) 
             Ok(misbehaviour) => misbehaviour,
             Err(answer) => return answer,
         };
-    if misbehaviour.stall_uploads && method == Method::PUT {
+    let put_number = if method == Method::PUT {
+        state.puts_seen.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    };
+    let stall_this = misbehaviour.stall_uploads
+        || misbehaviour
+            .stall_uploads_after
+            .is_some_and(|after| put_number >= after);
+    if stall_this && method == Method::PUT {
         // Holding the request keeps the connection open without reading the body.
         let _held = request;
         tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -312,7 +402,11 @@ async fn other_entry(State(state): State<Arc<MockState>>, request: Request<Body>
     if path.starts_with("/api/") {
         api(&state, &misbehaviour, &path, &headers, &body)
     } else if path.starts_with("/d/") {
-        download(&state, &misbehaviour, &path, &query, &headers)
+        let answer = download(&state, &misbehaviour, &path, &query, &headers);
+        match misbehaviour.get_bytes_per_sec {
+            Some(rate) => throttled(state.clone(), answer, rate).await,
+            None => answer,
+        }
     } else {
         reply(StatusCode::NOT_FOUND)
     }
@@ -332,9 +426,15 @@ async fn dav(
         None => true,
     };
     let is_dir = rel.is_empty() || lock(&state.dirs).contains(rel);
-    let file_len = lock(&state.files).get(rel).map(Vec::len);
+    let file_len = lock(&state.files)
+        .get(rel)
+        .map(Vec::len)
+        .map(|len| lock(&state.discarded).get(rel).copied().unwrap_or(len));
 
     match method.as_str() {
+        "PROPFIND" if is_dir && headers.get("depth").is_some_and(|depth| depth == "1") => {
+            reply_with(StatusCode::MULTI_STATUS, listing(state, rel))
+        }
         "PROPFIND" => match (is_dir, file_len) {
             (true, _) => reply_with(
                 StatusCode::MULTI_STATUS,
@@ -367,17 +467,43 @@ async fn dav(
             if !parent_exists || is_dir {
                 return reply(StatusCode::CONFLICT);
             }
+            let now = state.puts_now.fetch_add(1, Ordering::Relaxed) + 1;
+            state.puts_most.fetch_max(now, Ordering::Relaxed);
+            let _done = PutDone(&state.puts_now);
             let mut data = Vec::new();
+            let mut sent = 0usize;
             let mut stream = body.into_data_stream();
             while let Some(chunk) = stream.next().await {
                 match chunk {
-                    Ok(bytes) => data.extend_from_slice(&bytes),
+                    Ok(bytes) => {
+                        if misbehaviour.discard_uploads {
+                            sent += bytes.len();
+                        } else {
+                            data.extend_from_slice(&bytes);
+                        }
+                        if let Some(rate) = misbehaviour.put_bytes_per_sec {
+                            let secs = bytes.len() as f64 / rate.max(1) as f64;
+                            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                        }
+                    }
                     // The client gave up: nothing is stored, as on a real server.
                     Err(_) => return reply(StatusCode::BAD_REQUEST),
                 }
             }
+            {
+                let mut misbehaviour = lock(&state.misbehaviour);
+                if misbehaviour.fail_puts > 0 {
+                    misbehaviour.fail_puts -= 1;
+                    return reply(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
             if let Some(keep) = misbehaviour.truncate_uploads_to {
                 data.truncate(keep);
+            }
+            if misbehaviour.discard_uploads {
+                lock(&state.discarded).insert(rel.to_owned(), sent);
+            } else {
+                lock(&state.discarded).remove(rel);
             }
             lock(&state.files).insert(rel.to_owned(), data);
             reply(StatusCode::CREATED)
@@ -406,6 +532,47 @@ async fn dav(
         }
         _ => reply(StatusCode::METHOD_NOT_ALLOWED),
     }
+}
+
+/// A `Depth: 1` answer for the folder `rel`: the folder itself, then what is directly in it,
+/// with percent-encoded absolute paths as `href`s (as Apache and OpenList write them).
+fn listing(state: &MockState, rel: &str) -> String {
+    let href = |path: &str, dir: bool| {
+        let mut url = url::Url::parse("http://mock/dav").expect("a valid url");
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.extend(path.split('/').filter(|s| !s.is_empty()));
+            if dir {
+                segments.push("");
+            }
+        }
+        url.path().to_owned()
+    };
+    let inside = |path: &str| match path.rsplit_once('/') {
+        Some((parent, _)) => parent == rel,
+        None => rel.is_empty(),
+    };
+    let mut out = String::from("<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">");
+    let dir_entry = |path: &str| {
+        format!(
+            "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:resourcetype>\
+             <D:collection/></D:resourcetype></D:prop></D:propstat></D:response>",
+            href(path, true)
+        )
+    };
+    out.push_str(&dir_entry(rel));
+    for dir in lock(&state.dirs).iter().filter(|d| inside(d)) {
+        out.push_str(&dir_entry(dir));
+    }
+    for (path, data) in lock(&state.files).iter().filter(|(p, _)| inside(p)) {
+        out.push_str(&format!(
+            "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:resourcetype/>\
+             <D:getcontentlength>{}</D:getcontentlength></D:prop></D:propstat></D:response>",
+            href(path, false),
+            data.len()
+        ));
+    }
+    out.push_str("</D:multistatus>");
+    out
 }
 
 /// Send `data`, honouring `Range: bytes=N-` the way a real server does.

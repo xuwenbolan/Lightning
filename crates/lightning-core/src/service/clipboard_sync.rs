@@ -1,9 +1,10 @@
+use super::devices::TrustedBack;
 use super::LightningService;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::clipboard::watch::{Observation, Watcher};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::clipboard::ClipboardSource;
-use crate::clipboard::{ClipboardEchoGuard, SystemClipboard, MAX_CLIPBOARD_TEXT_BYTES};
+use crate::clipboard::{ClipboardEchoGuard, CopyKind, SystemClipboard, MAX_CLIPBOARD_TEXT_BYTES};
 use crate::config::AppConfig;
 use crate::events::AppEvent;
 use crate::state::CoreState;
@@ -49,6 +50,17 @@ impl ClipboardState {
     }
 }
 
+/// What became of a copy made on this device.
+enum LocalCopy {
+    /// Added to the history.
+    Recorded(ClipboardItem),
+    /// A link to one of this device's own shares: kept out of the history, and sent to other
+    /// desktops only as an ephemeral item.
+    OwnShareLink(ClipboardItem),
+    /// Neither recorded nor sent.
+    Skipped,
+}
+
 /// Who sent a clipboard item to this device.
 #[derive(Clone, Copy)]
 pub(crate) enum ClipboardSender<'a> {
@@ -56,6 +68,14 @@ pub(crate) enum ClipboardSender<'a> {
     Desktop(&'a TrustedDevice),
     /// A paired phone, through the LAN bridge.
     Phone(&'a TrustedDevice),
+}
+
+impl<'a> ClipboardSender<'a> {
+    fn device(self) -> &'a TrustedDevice {
+        match self {
+            Self::Desktop(device) | Self::Phone(device) => device,
+        }
+    }
 }
 
 /// Why an item from another device was not taken.
@@ -134,35 +154,63 @@ impl LightningService {
 
     /// Add a copy made on this device to the history. `None` when it is not added: history
     /// is off, the text is blank or over [`MAX_CLIPBOARD_TEXT_BYTES`], it already is the
-    /// latest entry, or it just arrived from another device.
+    /// latest entry, it just arrived from another device, or it holds a link to one of this
+    /// device's own shares.
     pub fn record_local_clipboard_text(
         &self,
         text: String,
     ) -> anyhow::Result<Option<ClipboardItem>> {
+        Ok(match self.take_local_copy(text)? {
+            LocalCopy::Recorded(item) => Some(item),
+            LocalCopy::OwnShareLink(_) | LocalCopy::Skipped => None,
+        })
+    }
+
+    fn take_local_copy(&self, text: String) -> anyhow::Result<LocalCopy> {
         let cfg = self.config();
         if !cfg.clipboard.enabled || text.trim().is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES
         {
-            return Ok(None);
+            return Ok(LocalCopy::Skipped);
         }
-        // A link to one of this device's own shares, copied to be pasted into a chat: not
-        // something to keep or to send to the other desktops (it is in the share list), and
-        // on the clipboard it is as private as a link Lightning copied itself.
         if self.is_own_share_link(&text) {
+            // A link to one of this device's own shares, copied to be pasted into a chat: not
+            // something to keep (it is in the share list), and on the clipboard it is as
+            // private as a link Lightning copied itself. It still goes to the user's other
+            // desktops, for their clipboards only.
             self.state
                 .clipboard
                 .unrecorded
                 .store(true, Ordering::SeqCst);
-            return Ok(None);
+            return Ok(self
+                .outbound_item(text, cfg)
+                .map_or(LocalCopy::Skipped, LocalCopy::OwnShareLink));
         }
         let hash = lightning_crypto::blake3_hex(text.as_bytes());
-        // Already the newest entry, e.g. typed text we put on the clipboard and then saw again.
         if self.state.db.latest_clipboard_hash()?.as_deref() == Some(hash.as_str()) {
+            // Already the newest entry, e.g. typed text we put on the clipboard and then saw
+            // again.
             self.state
                 .clipboard
                 .unrecorded
                 .store(false, Ordering::SeqCst);
-            return Ok(None);
+            return Ok(LocalCopy::Skipped);
         }
+        let max_history = cfg.clipboard.max_history;
+        let Some(item) = self.outbound_item(text, cfg) else {
+            return Ok(LocalCopy::Skipped);
+        };
+        self.state.db.insert_clipboard(&item, max_history)?;
+        self.state
+            .clipboard
+            .unrecorded
+            .store(false, Ordering::SeqCst);
+        Ok(LocalCopy::Recorded(item))
+    }
+
+    /// A copy made here as the item other devices are sent. `None` when the echo guard says
+    /// it just arrived from one of them.
+    fn outbound_item(&self, text: String, cfg: AppConfig) -> Option<ClipboardItem> {
+        let hash = lightning_crypto::blake3_hex(text.as_bytes());
         let event_id = Uuid::new_v4();
         if !self
             .state
@@ -170,9 +218,9 @@ impl LightningService {
             .echo_guard
             .accept_outbound(event_id, &hash)
         {
-            return Ok(None);
+            return None;
         }
-        let item = ClipboardItem {
+        Some(ClipboardItem {
             id: event_id,
             kind: ClipboardKind::Text,
             content_hash: hash,
@@ -184,15 +232,7 @@ impl LightningService {
             source_device_name: cfg.device_name,
             pinned: false,
             created_at: Utc::now(),
-        };
-        self.state
-            .db
-            .insert_clipboard(&item, cfg.clipboard.max_history)?;
-        self.state
-            .clipboard
-            .unrecorded
-            .store(false, Ordering::SeqCst);
-        Ok(Some(item))
+        })
     }
 
     /// Whether `text` holds a link to a share this device made.
@@ -212,21 +252,32 @@ impl LightningService {
     }
 
     /// A new local copy: add it to the history and, if sync is on, send it to trusted desktops.
+    /// A link to one of this device's own shares is not added (`None`), but is still sent, as
+    /// an ephemeral item, to the desktops that keep such items out of their history.
     pub async fn share_local_clipboard_text(
         &self,
         text: String,
     ) -> anyhow::Result<Option<ClipboardItem>> {
-        let Some(item) = self.record_local_clipboard_text(text)? else {
-            return Ok(None);
-        };
-        let _ = self
-            .state
-            .events
-            .send(AppEvent::ClipboardReceived(item.clone()));
-        if self.config().clipboard.sync_with_trusted_devices {
-            self.push_clipboard_to_devices(&item).await;
+        let sync = || self.config().clipboard.sync_with_trusted_devices;
+        match self.take_local_copy(text)? {
+            LocalCopy::Recorded(item) => {
+                let _ = self
+                    .state
+                    .events
+                    .send(AppEvent::ClipboardReceived(item.clone()));
+                if sync() {
+                    self.push_clipboard(&item, false).await;
+                }
+                Ok(Some(item))
+            }
+            LocalCopy::OwnShareLink(item) => {
+                if sync() {
+                    self.push_clipboard(&item, true).await;
+                }
+                Ok(None)
+            }
+            LocalCopy::Skipped => Ok(None),
         }
-        Ok(Some(item))
     }
 
     /// Put text Lightning shows the user on the system clipboard: a pairing token, a share
@@ -249,9 +300,64 @@ impl LightningService {
         clipboard.system.is_os()
     }
 
+    /// [`copy_for_user`](Self::copy_for_user), and for a [`CopyKind::OwnShareLink`] that
+    /// really is exactly a link to one of this device's own shares, also put it on the
+    /// clipboards of the user's other desktops, in the background (as
+    /// [`sync_copied_for_user`](Self::sync_copied_for_user)). What it returns is
+    /// `copy_for_user`'s answer.
+    pub fn copy_for_user_as(self: &Arc<Self>, text: &str, kind: CopyKind) -> bool {
+        let copied = self.copy_for_user(text);
+        if kind == CopyKind::OwnShareLink {
+            let svc = Arc::downgrade(self);
+            let text = text.to_owned();
+            tokio::spawn(async move {
+                if let Some(svc) = svc.upgrade() {
+                    svc.sync_copied_for_user(&text, kind).await;
+                }
+            });
+        }
+        copied
+    }
+
+    /// The sync half of [`copy_for_user_as`](Self::copy_for_user_as): send text copied for
+    /// the user to the other desktops as an ephemeral item, if its `kind` allows it and it
+    /// is what that kind says. Same switches, limits, capability check and local-network
+    /// rule as a copy the user made; never recorded anywhere. How many took it.
+    pub async fn sync_copied_for_user(&self, text: &str, kind: CopyKind) -> usize {
+        match kind {
+            CopyKind::Private => return 0,
+            CopyKind::OwnShareLink => {}
+        }
+        // Exactly one link, nothing around it: a caller cannot pass a secret along with a
+        // link under this kind.
+        if lightning_proto::LightningTicket::decode_uri(text).is_err()
+            || !self.is_own_share_link(text)
+        {
+            return 0;
+        }
+        let cfg = self.config();
+        if !cfg.clipboard.enabled
+            || !cfg.clipboard.sync_with_trusted_devices
+            || text.len() > MAX_CLIPBOARD_TEXT_BYTES
+        {
+            return 0;
+        }
+        let Some(item) = self.outbound_item(text.to_owned(), cfg) else {
+            return 0;
+        };
+        self.push_clipboard(&item, true).await
+    }
+
     /// Send a clipboard item to every trusted desktop that has clipboard sync on.
     /// Returns how many accepted it; unreachable devices are skipped after a short timeout.
     pub async fn push_clipboard_to_devices(&self, item: &ClipboardItem) -> usize {
+        self.push_clipboard(item, false).await
+    }
+
+    /// [`push_clipboard_to_devices`](Self::push_clipboard_to_devices); an `ephemeral` item
+    /// (for the receiving clipboard only) goes only to desktops that say they keep such
+    /// items out of their history, never to one that would record it.
+    pub(crate) async fn push_clipboard(&self, item: &ClipboardItem, ephemeral: bool) -> usize {
         let Some(text) = item.text.as_deref() else {
             return 0;
         };
@@ -261,7 +367,10 @@ impl LightningService {
         let Ok(devices) = self.state.db.list_devices() else {
             return 0;
         };
-        let msg = ControlMessage::ClipboardPush(item.clone());
+        let msg = ControlMessage::ClipboardPush {
+            item: item.clone(),
+            ephemeral,
+        };
         let sends = devices
             .iter()
             .filter(|d| d.sync_clipboard)
@@ -271,7 +380,10 @@ impl LightningService {
                 async move {
                     // Never to a desktop that does not have this one as a device too: the
                     // text would be on its way before it could say no.
-                    if !self.trusts_this_device_back(node_id).await {
+                    let Some(peer) = self.trusted_back(node_id).await else {
+                        return false;
+                    };
+                    if ephemeral && !peer.ephemeral_clipboard {
                         return false;
                     }
                     // Only over a direct path on the local network, judged on the very
@@ -287,14 +399,20 @@ impl LightningService {
         join_all(sends).await.into_iter().filter(|ok| *ok).count()
     }
 
-    /// Whether the desktop `node_id` has this one as one of its own devices, as its answer
-    /// to a ping says: the last presence round's answer if recent, else a ping now. A peer
-    /// that does not answer, answers only because this user is a contact of theirs, or is
-    /// on 0.1.0 (whose answer does not say) gets no clipboard.
+    /// [`trusted_back`](Self::trusted_back), yes or no.
+    #[cfg(test)]
     pub(crate) async fn trusts_this_device_back(&self, node_id: &str) -> bool {
+        self.trusted_back(node_id).await.is_some()
+    }
+
+    /// Whether the desktop `node_id` has this one as one of its own devices, and what else
+    /// its answer to a ping says: the last presence round's answer if recent, else a ping
+    /// now. A peer that does not answer, answers only because this user is a contact of
+    /// theirs, or is on 0.1.0 (whose answer does not say) gets no clipboard.
+    async fn trusted_back(&self, node_id: &str) -> Option<TrustedBack> {
         let devices = &self.state.devices;
-        if devices.is_trusted_back(node_id, std::time::Instant::now()) {
-            return true;
+        if let Some(known) = devices.trusted_back(node_id, std::time::Instant::now()) {
+            return Some(known);
         }
         match self
             .p2p
@@ -302,12 +420,13 @@ impl LightningService {
             .await
         {
             Ok(reply) => {
-                devices.note_trusted_back(node_id, reply.as_device, std::time::Instant::now());
-                reply.as_device
+                let now = std::time::Instant::now();
+                devices.note_ping_reply(node_id, &reply, now);
+                devices.trusted_back(node_id, now)
             }
             Err(_) => {
                 devices.forget_trusted_back(node_id);
-                false
+                None
             }
         }
     }
@@ -406,10 +525,14 @@ impl CoreState {
     /// `on_lan`: it came over a direct path to a local-network address. The clipboard syncs
     /// only on the same local network, never over a relay, a proxy or the internet, also
     /// between trusted devices.
+    ///
+    /// `ephemeral`: for the system clipboard only (a link to one of the sender's own shares),
+    /// never for the history.
     pub(crate) fn accept_peer_clipboard(
         &self,
         remote_node_id: &str,
         item: ClipboardItem,
+        ephemeral: bool,
         on_lan: bool,
     ) -> bool {
         if !on_lan {
@@ -419,8 +542,12 @@ impl CoreState {
         let Ok(Some(device)) = self.db.find_device_by_node_id(remote_node_id) else {
             return false;
         };
-        self.accept_remote_clipboard(ClipboardSender::Desktop(&device), item)
-            .is_ok()
+        let sender = ClipboardSender::Desktop(&device);
+        if ephemeral {
+            self.accept_ephemeral_clipboard(sender, item).is_ok()
+        } else {
+            self.accept_remote_clipboard(sender, item).is_ok()
+        }
     }
 
     /// A clipboard item sent by a bridge-paired phone. The error is a
@@ -448,41 +575,11 @@ impl CoreState {
         sender: ClipboardSender<'_>,
         item: ClipboardItem,
     ) -> Result<Option<ClipboardItem>, ClipboardRefusal> {
-        let (device, from_desktop) = match sender {
-            ClipboardSender::Desktop(device) => (device, true),
-            ClipboardSender::Phone(device) => (device, false),
-        };
-        let (enabled, max_history) = {
-            let cfg = self.config.read().expect("cfg lock");
-            let clipboard = &cfg.clipboard;
-            // `sync_with_trusted_devices` is the switch for computers; a phone has only its
-            // own toggle, which the user sets where it is paired.
-            let sync = !from_desktop || clipboard.sync_with_trusted_devices;
-            (clipboard.enabled && sync, clipboard.max_history)
-        };
-        if !enabled {
-            return Err(ClipboardRefusal::Off);
-        }
-        if !device.sync_clipboard {
-            return Err(ClipboardRefusal::DeviceOff);
-        }
-        let (ClipboardKind::Text, Some(text)) = (item.kind, item.text) else {
-            return Err(ClipboardRefusal::NotText);
-        };
-        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-            return Err(ClipboardRefusal::TooLarge);
-        }
-        if text.trim().is_empty() {
-            return Err(ClipboardRefusal::Empty);
-        }
-        let hash = lightning_crypto::blake3_hex(text.as_bytes());
-        if !self
-            .clipboard
-            .echo_guard
-            .accept_inbound(item.id, &item.source_device_id, &hash)
-        {
+        let device = sender.device();
+        let Some((text, hash)) = self.admit_remote_clipboard(sender, item)? else {
             return Ok(None);
-        }
+        };
+        let max_history = self.config.read().expect("cfg lock").clipboard.max_history;
         let stored = ClipboardItem {
             id: Uuid::new_v4(),
             kind: ClipboardKind::Text,
@@ -511,6 +608,75 @@ impl CoreState {
             .events
             .send(AppEvent::ClipboardReceived(stored.clone()));
         Ok(Some(stored))
+    }
+
+    /// An ephemeral item from another device: through the same checks as
+    /// [`accept_remote_clipboard`](Self::accept_remote_clipboard), then onto the system
+    /// clipboard and nowhere else. Not added to the history and no event; the watcher here
+    /// knows the write as ours, so it neither records the text nor sends it back. `false`
+    /// when it was already taken.
+    pub(crate) fn accept_ephemeral_clipboard(
+        &self,
+        sender: ClipboardSender<'_>,
+        item: ClipboardItem,
+    ) -> Result<bool, ClipboardRefusal> {
+        let Some((text, _)) = self.admit_remote_clipboard(sender, item)? else {
+            return Ok(false);
+        };
+        // Before the write, as for `copy_for_user`: the clipboard now holds something the
+        // history does not, so a phone asking for the latest copy gets nothing.
+        let was_unrecorded = self.clipboard.unrecorded.swap(true, Ordering::SeqCst);
+        // Marked secret, as on the sender: the OS clipboard history and other clipboard
+        // managers skip it too.
+        if !self.clipboard.system.set_private_text(&text) {
+            self.clipboard
+                .unrecorded
+                .store(was_unrecorded, Ordering::SeqCst);
+        }
+        Ok(true)
+    }
+
+    /// The checks every item from another device goes through: the switches, the kind, the
+    /// size, and the echo guard. Its text and that text's hash; `None` when it was already
+    /// taken (sent twice, or one of ours coming back).
+    fn admit_remote_clipboard(
+        &self,
+        sender: ClipboardSender<'_>,
+        item: ClipboardItem,
+    ) -> Result<Option<(String, String)>, ClipboardRefusal> {
+        let from_desktop = matches!(sender, ClipboardSender::Desktop(_));
+        let enabled = {
+            let cfg = self.config.read().expect("cfg lock");
+            let clipboard = &cfg.clipboard;
+            // `sync_with_trusted_devices` is the switch for computers; a phone has only its
+            // own toggle, which the user sets where it is paired.
+            let sync = !from_desktop || clipboard.sync_with_trusted_devices;
+            clipboard.enabled && sync
+        };
+        if !enabled {
+            return Err(ClipboardRefusal::Off);
+        }
+        if !sender.device().sync_clipboard {
+            return Err(ClipboardRefusal::DeviceOff);
+        }
+        let (ClipboardKind::Text, Some(text)) = (item.kind, item.text) else {
+            return Err(ClipboardRefusal::NotText);
+        };
+        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            return Err(ClipboardRefusal::TooLarge);
+        }
+        if text.trim().is_empty() {
+            return Err(ClipboardRefusal::Empty);
+        }
+        let hash = lightning_crypto::blake3_hex(text.as_bytes());
+        if !self
+            .clipboard
+            .echo_guard
+            .accept_inbound(item.id, &item.source_device_id, &hash)
+        {
+            return Ok(None);
+        }
+        Ok(Some((text, hash)))
     }
 
     /// What a bridge-paired phone gets when it asks for the clipboard: the latest copy, if it

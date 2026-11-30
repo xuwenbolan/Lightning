@@ -31,14 +31,14 @@ pub struct ConfigIssue {
 }
 
 impl ConfigIssue {
-    fn new(field: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(field: &'static str, message: impl Into<String>) -> Self {
         Self {
             field,
             message: message.into(),
         }
     }
 
-    fn into_error(self) -> AppError {
+    pub(crate) fn into_error(self) -> AppError {
         AppError::new(ErrorCode::InvalidConfig, self.message).for_field(self.field)
     }
 }
@@ -80,6 +80,7 @@ impl AppConfig {
                 .err()
                 .map(|err| ConfigIssue::new("network.custom_relay_url", err.message)),
         );
+        check(self.network.speed_issue());
         check(telemetry_endpoint_issue(
             self.telemetry.endpoint_url.as_deref(),
         ));
@@ -98,7 +99,10 @@ impl AppConfig {
             self.updater.proxy_url.as_deref(),
             PROXY_SCHEMES,
         ));
-        check(openlist_issue(self));
+        check(
+            super::proxy::proxy_issue(self)
+                .map(|(field, message)| ConfigIssue::new(field, message)),
+        );
         issues
     }
 
@@ -256,30 +260,6 @@ impl super::TelemetryConfig {
     }
 }
 
-/// The OpenList checks live with the backend; this only says which field they are about.
-fn openlist_issue(config: &AppConfig) -> Option<ConfigIssue> {
-    let openlist = &config.openlist;
-    let message = |err: lightning_storage::StorageError| err.to_string();
-    let err = openlist.validate().err()?;
-    let without_proxy = lightning_storage::OpenListConfig {
-        proxy_url: None,
-        ..openlist.clone()
-    };
-    if without_proxy.validate().is_ok() {
-        return Some(ConfigIssue::new("openlist.proxy_url", message(err)));
-    }
-    let without_site = lightning_storage::OpenListConfig {
-        public_base_url: None,
-        ..without_proxy
-    };
-    let field = if without_site.validate().is_ok() {
-        "openlist.public_base_url"
-    } else {
-        "openlist.endpoint_url"
-    };
-    Some(ConfigIssue::new(field, message(err)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,24 +350,6 @@ mod tests {
             (
                 "updater.proxy_url",
                 Box::new(|c| c.updater.proxy_url = Some("127.0.0.1:7890".into())),
-            ),
-            (
-                "openlist.endpoint_url",
-                Box::new(|c| c.openlist.endpoint_url = "nas.local:5244/dav".into()),
-            ),
-            (
-                "openlist.public_base_url",
-                Box::new(|c| {
-                    c.openlist.endpoint_url = "https://nas.example.com/dav".into();
-                    c.openlist.public_base_url = Some("http://nas.example.com".into());
-                }),
-            ),
-            (
-                "openlist.proxy_url",
-                Box::new(|c| {
-                    c.openlist.endpoint_url = "https://nas.example.com/dav".into();
-                    c.openlist.proxy_url = Some("::not a proxy::".into());
-                }),
             ),
         ];
         for (field, break_it) in cases {

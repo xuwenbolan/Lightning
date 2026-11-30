@@ -29,9 +29,11 @@ pub enum Needs {
 }
 
 pub fn needs(command: &Command) -> Needs {
+    // A command-line tool takes the proxy from its environment first.
     let one_shot = ServiceOptions {
         lan_bridge: false,
         system_clipboard: false,
+        proxy_env_first: true,
     };
     match command {
         Command::Status { .. }
@@ -48,6 +50,7 @@ pub fn needs(command: &Command) -> Needs {
         Command::Daemon { clipboard, .. } => Needs::Service(ServiceOptions {
             lan_bridge: true,
             system_clipboard: *clipboard,
+            ..one_shot
         }),
         _ => Needs::Service(one_shot),
     }
@@ -195,7 +198,7 @@ fn status(view: &LocalView, json: bool, out: &mut dyn Write) -> Result<()> {
         .count();
     let lingering = shares
         .iter()
-        .filter(|s| s.openlist.as_ref().is_some_and(|o| o.cleanup.is_some()))
+        .filter(|s| s.cloud.as_ref().is_some_and(|o| o.cleanup.is_some()))
         .count();
     let phones = devices.iter().filter(|d| d.iroh_node_id.is_none()).count();
     let running = view.is_in_use();
@@ -215,7 +218,8 @@ fn status(view: &LocalView, json: bool, out: &mut dyn Write) -> Result<()> {
                 },
                 "shares": { "total": shares.len(), "active": active, "openlist_copies_pending": lingering },
                 "devices": { "total": devices.len(), "phones": phones },
-                "openlist_configured": config.openlist.is_configured(),
+                "openlist_configured": config.storage.is_configured()
+                    || config.legacy_openlist.as_ref().is_some_and(|l| l.is_configured()),
             }),
         );
     }
@@ -263,7 +267,7 @@ fn status(view: &LocalView, json: bool, out: &mut dyn Write) -> Result<()> {
     if lingering > 0 {
         writeln!(
             out,
-            "OpenList    : {lingering} stopped share(s) may still be downloadable; their remote \
+            "Cloud       : {lingering} stopped share(s) may still be downloadable; their remote \
              copies have not been deleted yet"
         )?;
     }
@@ -296,27 +300,25 @@ pub async fn run_service(
                 expires_at: expiry(ttl_hours)?,
                 ..Default::default()
             };
-            let share = svc
-                .create_openlist_archive(paths, encryption, policy)
-                .await?;
-            writeln!(out, "Uploaded to OpenList.")?;
+            let share = svc.create_cloud_archive(paths, encryption, policy).await?;
+            writeln!(out, "Uploaded to cloud storage.")?;
             writeln!(out, "Share ID : {}", share.id)?;
             writeln!(
                 out,
                 "Mode     : {}",
                 if plain {
-                    "plain (OpenList download link)"
+                    "plain (download link)"
                 } else {
                     "end-to-end encrypted"
                 }
             )?;
             writeln!(out, "Link     :\n{}", share.share_uri)?;
-            let public = share.openlist.as_ref().is_some_and(|o| o.public_link);
+            let public = share.cloud.as_ref().is_some_and(|o| o.public_link);
             if !plain && !public {
                 writeln!(
                     out,
-                    "Note     : OpenList did not sign a download address for this archive, so \
-                     the link only works on devices set up with the same OpenList account."
+                    "Note     : the storage did not sign a download address for this archive, so \
+                     the link only works on devices set up with the same storage account."
                 )?;
             }
             Ok(())
@@ -841,12 +843,23 @@ fn print_phone_pairing(pairing: &PhonePairing, out: &mut dyn Write) -> Result<()
     for link in &pairing.pair_links {
         writeln!(out, "Pair link    : {}", link.url)?;
     }
+    // The first is the `.local` name: the origin the iPhone's Home Screen icon opens.
     if let Some(first) = pairing.pair_links.first() {
         writeln!(out, "Scan on the phone (same Wi-Fi):")?;
         writeln!(out, "{}", terminal_qr(&first.url)?)?;
     }
+    if pairing.pair_links.len() > 1 {
+        writeln!(
+            out,
+            "If the phone cannot open {}, use an IP link instead (a certificate warning every time).",
+            pairing.local_host_hint
+        )?;
+    }
     if let Some(fp) = &pairing.tls_certificate_sha256 {
-        writeln!(out, "Certificate  : {fp} (SHA-256, as the phone shows it)")?;
+        writeln!(
+            out,
+            "Certificate  : {fp} (SHA-256, as the phone shows it for the IP links)"
+        )?;
     }
     if let Some(fp) = &pairing.tls_fingerprint {
         writeln!(out, "TLS key      : {fp} (SHA-256 of the public key)")?;
@@ -1497,16 +1510,29 @@ mod tests {
             tls_certificate_sha256: Some("CERT".into()),
             desktop_id: "0123456789abcdef".into(),
             local_host_hint: "desk.local".into(),
-            pair_links: vec![lightning_core::PairLink {
-                address: "https://192.168.1.2:53318".into(),
-                url: "https://192.168.1.2:53318/#pair=CODE&id=0123456789abcdef".into(),
-                qr_svg: String::new(),
-            }],
+            pair_links: vec![
+                lightning_core::PairLink {
+                    address: "https://desk.local:53318".into(),
+                    url: "https://desk.local:53318/#pair=CODE&id=0123456789abcdef".into(),
+                    qr_svg: String::new(),
+                },
+                lightning_core::PairLink {
+                    address: "https://192.168.1.2:53318".into(),
+                    url: "https://192.168.1.2:53318/#pair=CODE&id=0123456789abcdef".into(),
+                    qr_svg: String::new(),
+                },
+            ],
         };
         let mut out = Vec::new();
         print_phone_pairing(&pairing, &mut out).unwrap();
         let android = String::from_utf8(out).unwrap();
+        assert!(android.contains("Pair link    : https://desk.local:53318/#pair=CODE"));
         assert!(android.contains("Pair link    : https://192.168.1.2:53318/#pair=CODE"));
+        assert!(
+            android.find("desk.local:53318").unwrap() < android.find("192.168.1.2").unwrap(),
+            "the .local link first"
+        );
+        assert!(android.contains("If the phone cannot open desk.local"));
         assert!(android.contains('█'), "a terminal QR code");
         assert!(!android.contains("Bearer token"));
 

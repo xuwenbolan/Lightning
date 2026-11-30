@@ -1,6 +1,6 @@
 // From the link options of the Transfer page (and Quick Send) to the `create_share` request.
 import { parseDownloadLimit } from "./validate.ts";
-import type { ArchiveEncryption, ShareMode } from "./tauri.ts";
+import type { ArchiveEncryption, ShareMode } from "./tauri/index.ts";
 
 export interface LinkOptions {
   /** How the link delivers: straight from this device, or through the user's OpenList. */

@@ -5,8 +5,17 @@ import { pickPaths } from "@/lib/files";
 import { useLatest } from "@/lib/hooks";
 import { dictionaries, fmt, plural, type SupportedLocale } from "@/lib/i18n";
 import { shareRequest } from "@/lib/share-request";
-import type { DevicePresence, TransferProgressEvent, TrustedDevice } from "@/lib/tauri";
+import type {
+  Contact,
+  ContactPresence,
+  DevicePresence,
+  OutgoingOffer,
+  TransferProgressEvent,
+  TrustedDevice,
+} from "@/lib/tauri";
 import { isImeEnter, isMod, shortcut } from "@/lib/utils";
+import type { SendTarget } from "@/state/requests-model";
+import type { RequestCenter } from "@/state/requests";
 import type { TransferSession } from "@/state/transfer";
 import { readTicketField, ReceiveTab, RECEIVE_SUBMIT_ID } from "./send/ReceiveTab";
 import { PICK_FILES_ID, SendTab } from "./send/SendTab";
@@ -24,12 +33,18 @@ export function SendPage({
   platform,
   devices,
   presence,
+  contacts,
+  contactPresence,
+  outgoing,
+  requests,
   transfers,
-  openlistConfigured,
+  onShowPeer,
+  onInvitePerson,
+  cloudConfigured,
   dropHover,
   onAddDevice,
   onAddDeviceCode,
-  onOpenListSetup,
+  onCloudSetup,
 }: {
   locale: SupportedLocale;
   session: TransferSession;
@@ -37,25 +52,31 @@ export function SendPage({
   platform: string;
   devices: TrustedDevice[];
   presence: Record<string, DevicePresence>;
+  contacts: Contact[];
+  contactPresence: Record<string, ContactPresence>;
+  outgoing: OutgoingOffer[];
+  requests: RequestCenter;
   transfers: readonly TransferProgressEvent[];
-  openlistConfigured: boolean;
+  onShowPeer: (target: SendTarget) => void;
+  onInvitePerson: () => void;
+  cloudConfigured: boolean;
   /** Files are dragged over the window: `null` anywhere, or the drop target under them. */
   dropHover: string | null | undefined;
   onAddDevice: () => void;
   onAddDeviceCode: (code: string) => void;
-  onOpenListSetup: () => void;
+  onCloudSetup: () => void;
 }) {
   const t = dictionaries[locale];
   const [scrolled, setScrolled] = useState(false);
   const { tab, items } = session;
 
-  const viaOpenList = session.options.mode === "open_list_archive";
-  const needsOpenList = viaOpenList && !openlistConfigured;
+  const viaCloud = session.options.mode === "open_list_archive";
+  const needsCloud = viaCloud && !cloudConfigured;
   const request = shareRequest(
     items.map((item) => item.path),
     session.options,
   );
-  const canCreate = request !== null && !needsOpenList && !session.creating;
+  const canCreate = request !== null && !needsCloud && !session.creating;
 
   const field = readTicketField(session.ticket);
   const alreadyRunning =
@@ -108,8 +129,8 @@ export function SendPage({
   if (tab === "send") {
     if (session.sendProblem) {
       status = <ErrorText t={t} problem={session.sendProblem} />;
-    } else if (items.length > 0 && needsOpenList) {
-      status = <StatusText>{t.openlistSetupNeeded}</StatusText>;
+    } else if (items.length > 0 && needsCloud) {
+      status = <StatusText>{t.cloudSetupNeeded}</StatusText>;
     } else if (items.length > 0 && request === null) {
       // Why the default button is off, also while the options that hold the field are folded.
       status = <StatusText tone="danger">{t.limitDownloadsInvalid}</StatusText>;
@@ -154,12 +175,19 @@ export function SendPage({
               session={session}
               devices={devices}
               presence={presence}
+              contacts={contacts}
+              contactPresence={contactPresence}
+              outgoing={outgoing}
+              transfers={transfers}
+              requests={requests}
+              onShowPeer={onShowPeer}
+              onInvitePerson={onInvitePerson}
               dropHover={dropHover}
-              openlistConfigured={openlistConfigured}
+              cloudConfigured={cloudConfigured}
               onPick={pick}
               onDismissCreated={dismissCreated}
               onAddDevice={onAddDevice}
-              onOpenListSetup={onOpenListSetup}
+              onCloudSetup={onCloudSetup}
             />
           ) : (
             <ReceiveTab

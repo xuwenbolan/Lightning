@@ -1,0 +1,153 @@
+@layer components {
+  /* Shortcut recorder */
+  .lt-recorder {
+    height: var(--ctl-h);
+    min-width: 96px;
+    padding: 0 10px;
+    border-radius: var(--r-ctl);
+    background: var(--fill-1);
+    color: var(--label);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
+    outline: none;
+  }
+  .lt-recorder:hover {
+    background: var(--fill-2);
+  }
+  .lt-recorder[data-empty] {
+    color: var(--label-2);
+    letter-spacing: 0;
+  }
+  .lt-recorder[data-recording] {
+    background: var(--control);
+    box-shadow: var(--focus);
+    color: var(--label-2);
+    letter-spacing: 0;
+  }
+  html[data-platform="windows"] .lt-recorder {
+    background: var(--control);
+    box-shadow: var(--textbox-edge);
+    letter-spacing: 0;
+  }
+  html[data-platform="windows"] .lt-recorder[data-recording] {
+    box-shadow: var(--textbox-edge-focus);
+  }
+
+  /* Pop-up button */
+  .lt-select {
+    position: relative;
+    display: inline-flex;
+    min-width: 0;
+    max-width: 100%;
+    align-items: center;
+  }
+  .lt-select select {
+    max-width: 100%;
+    height: var(--ctl-h);
+    padding: 0 21px 0 8px;
+    border-radius: var(--r-ctl);
+    background: transparent;
+    color: var(--label);
+    text-align-last: right;
+    text-overflow: ellipsis;
+    appearance: none;
+    -webkit-appearance: none;
+    outline: none;
+  }
+  .lt-select select:hover {
+    background: var(--fill-1);
+  }
+  .lt-select svg {
+    position: absolute;
+    right: 6px;
+    width: 11px;
+    height: 11px;
+    color: var(--label-2);
+    pointer-events: none;
+  }
+  .lt-select .lt-win {
+    display: none;
+  }
+  html[data-platform="windows"] .lt-select select {
+    min-width: 120px;
+    padding: 0 32px 0 11px;
+    background: var(--control);
+    box-shadow: var(--control-edge);
+    text-align-last: left;
+  }
+  html[data-platform="windows"] .lt-select svg {
+    right: 10px;
+    width: 12px;
+    height: 12px;
+  }
+  html[data-platform="windows"] .lt-select .lt-mac {
+    display: none;
+  }
+  html[data-platform="windows"] .lt-select .lt-win {
+    display: block;
+  }
+
+  /* Segmented control (macOS) / pivot (Windows) */
+  /* Concentric radii: the track is the control radius plus 1px, a segment is the track minus
+     the 2px inset. */
+  .lt-seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 7px;
+    background: rgb(var(--ink) / 0.07);
+  }
+  .lt-seg-item {
+    height: 20px;
+    min-width: 62px;
+    padding: 0 12px;
+    border-radius: 5px;
+    color: var(--label);
+  }
+  .lt-seg-item[data-selected="true"] {
+    background: var(--control);
+    box-shadow:
+      0 0 0 0.5px rgb(var(--ink) / 0.06),
+      0 1px 2.5px rgb(var(--ink) / 0.16);
+    font-weight: 500;
+  }
+  .lt-seg-item:disabled {
+    color: var(--label-3);
+  }
+  .dark .lt-seg-item[data-selected="true"] {
+    background: rgb(255 255 255 / 0.2);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+  }
+  html[data-platform="windows"] .lt-seg {
+    gap: 4px;
+    padding: 0;
+    background: transparent;
+  }
+  html[data-platform="windows"] .lt-seg-item {
+    position: relative;
+    height: var(--ctl-h);
+    min-width: 0;
+    padding: 0 12px;
+    border-radius: var(--r-ctl);
+    color: var(--label-2);
+  }
+  html[data-platform="windows"] .lt-seg-item:hover {
+    background: var(--fill-1);
+  }
+  html[data-platform="windows"] .lt-seg-item[data-selected="true"] {
+    background: transparent;
+    box-shadow: none;
+    color: var(--label);
+    font-weight: 600;
+  }
+  html[data-platform="windows"] .lt-seg-item[data-selected="true"]::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    bottom: 1px;
+    width: 16px;
+    height: 3px;
+    margin-left: -8px;
+    border-radius: 2px;
+    background: var(--tint);
+  }
+}

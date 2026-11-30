@@ -13,8 +13,8 @@
 use crate::control::{LogLimiter, REFUSAL_LOG_INTERVAL};
 use crate::node::classify_connection;
 use crate::serve::{
-    asks_for_file_bytes, ConnectionEnd, Meter, ServeAbort, ServeEvent, ServeInfo, ServeObserver,
-    BLOBS_CLOSE_REVOKED, BLOBS_CLOSE_STALLED,
+    asks_for_file_bytes, ConnectionEnd, Meter, RequestStarts, ServeAbort, ServeEvent, ServeInfo,
+    ServeObserver, BLOBS_CLOSE_REVOKED, BLOBS_CLOSE_STALLED,
 };
 use iroh::{
     endpoint::{Connection, ConnectionError},
@@ -50,6 +50,14 @@ const SEND_STALL: Duration = Duration::from_secs(2 * 60);
 const VERDICT_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How often the gate looks for downloads that went quiet.
 const STALL_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// How long after its last GET ended a download whose lease ran out still counts as under
+/// way. A parallel download's pieces often end together, and the next ones arrive a round
+/// trip (and a look into the receiver's store) later.
+const PIECE_GAP: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
 
 #[derive(Debug, Clone, Copy)]
 struct Lease {
@@ -149,7 +157,9 @@ struct Serve {
     meter: Meter,
     /// Requests for this root that are still being answered.
     in_flight: usize,
-    /// Whether the request that ended last sent everything it was asked for.
+    /// Whether every request that ended so far sent everything it was asked for. Several
+    /// run at once in a parallel download, and one that broke off is not made good by
+    /// another that finished after it.
     sent_all: bool,
     /// When the provider last reported anything about this download.
     last_activity: Instant,
@@ -457,7 +467,16 @@ impl DataAccessAuthorizer {
             return false;
         };
         let scopes = leases.scopes(&peer, root, Instant::now());
-        if scopes.is_empty() || conn.cut.is_some() {
+        // A lease that runs out stops new downloads, not the one under way: a GET that began
+        // under it runs to its end. A parallel download is many GETs on one connection, one
+        // after another for as long as it takes, so while one of them still runs (or the
+        // last ended a moment ago) the next ones go on under the scopes that let the first
+        // in. Revoking those still cuts them all.
+        let running = conn
+            .serves
+            .get(&root)
+            .is_some_and(|serve| serve.in_flight > 0 || serve.last_activity.elapsed() < PIECE_GAP);
+        if (scopes.is_empty() && !running) || conn.cut.is_some() {
             return false;
         }
         conn.allowed_by.entry(root).or_default().extend(&scopes);
@@ -485,7 +504,7 @@ impl DataAccessAuthorizer {
                         info,
                         meter: Meter::default(),
                         in_flight: 1,
-                        sent_all: false,
+                        sent_all: true,
                         last_activity: Instant::now(),
                     },
                 );
@@ -520,25 +539,47 @@ impl DataAccessAuthorizer {
 
     /// What the provider reports about a GET it is answering. A GET that is not `metered`
     /// sends no file content and only keeps the download alive.
-    fn get_update(&self, id: u64, root: Hash, update: &RequestUpdate, metered: bool) {
+    /// `starts` is `None` for a GET that sends no file content (a size check), which only
+    /// keeps the download alive.
+    fn get_update(
+        &self,
+        id: u64,
+        request: u64,
+        root: Hash,
+        update: &RequestUpdate,
+        starts: Option<&RequestStarts>,
+    ) {
         let mut state = self.state();
-        let Some(serve) = state
-            .conns
-            .get_mut(&id)
-            .and_then(|conn| conn.serves.get_mut(&root))
-        else {
+        let Some(conn) = state.conns.get_mut(&id) else {
             return;
         };
-        serve.last_activity = Instant::now();
-        if !metered {
+        let Some(serve) = conn.serves.get_mut(&root) else {
             return;
-        }
+        };
+        let conn = &conn.conn;
+        serve.last_activity = Instant::now();
+        let Some(starts) = starts else {
+            if let RequestUpdate::Started(blob) = update {
+                serve.meter.probed(blob.index, blob.size);
+            }
+            return;
+        };
         match update {
-            RequestUpdate::Started(blob) => serve.meter.blob_started(blob.index, blob.size),
+            RequestUpdate::Started(blob) => {
+                let start = starts.at(blob.index);
+                serve
+                    .meter
+                    .blob_started(request, blob.index, blob.size, start)
+            }
             RequestUpdate::Progress(progress) => {
-                serve.meter.position(progress.end_offset);
-                if serve.meter.report_due(Instant::now()) {
-                    let bytes_sent = serve.meter.bytes_sent();
+                serve.meter.position(request, progress.end_offset);
+                // The lists before the files move nothing the meter counts: reporting them
+                // would hold the first real figure back by a whole interval.
+                let bytes_sent = serve.meter.bytes_sent();
+                if bytes_sent > 0 && serve.meter.report_due(Instant::now()) {
+                    // A connection starts on the relay and usually goes direct a moment
+                    // later: each report says which way it runs now, not which way it began.
+                    (serve.info.channel, serve.info.rtt_ms) = classify_connection(conn);
                     self.notify(&serve.info, ServeEvent::Progress { bytes_sent });
                 }
             }
@@ -546,7 +587,7 @@ impl DataAccessAuthorizer {
         }
     }
 
-    fn get_ended(&self, id: u64, root: Hash, sent_all: bool, metered: bool) {
+    fn get_ended(&self, id: u64, request: u64, root: Hash, sent_all: bool, metered: bool) {
         let mut state = self.state();
         if let Some(serve) = state
             .conns
@@ -554,10 +595,10 @@ impl DataAccessAuthorizer {
             .and_then(|conn| conn.serves.get_mut(&root))
         {
             serve.in_flight = serve.in_flight.saturating_sub(1);
-            serve.sent_all = sent_all;
+            serve.sent_all &= sent_all;
             serve.last_activity = Instant::now();
             if metered {
-                serve.meter.request_ended(sent_all);
+                serve.meter.request_ended(request, sent_all);
             }
         }
         self.settle(&mut state, id);
@@ -747,8 +788,10 @@ pub(crate) fn spawn_provider_gate(
                 }
                 ProviderMessage::GetRequestReceived(msg) => {
                     let id = msg.inner.connection_id;
+                    let request = msg.inner.request_id;
                     let root = msg.inner.request.hash;
                     let metered = asks_for_file_bytes(&msg.inner.request.ranges);
+                    let ranges = metered.then(|| msg.inner.request.ranges.clone());
                     let allowed = gate.get_started(id, root);
                     if !allowed {
                         gate.log_blocked("get");
@@ -760,12 +803,13 @@ pub(crate) fn spawn_provider_gate(
                         let mut updates = msg.rx;
                         let gate = gate.clone();
                         tokio::spawn(async move {
+                            let starts = ranges.as_ref().map(RequestStarts::of);
                             let mut sent_all = false;
                             while let Ok(Some(update)) = updates.recv().await {
                                 sent_all = matches!(update, RequestUpdate::Completed(_));
-                                gate.get_update(id, root, &update, metered);
+                                gate.get_update(id, request, root, &update, starts.as_ref());
                             }
-                            gate.get_ended(id, root, sent_all, metered);
+                            gate.get_ended(id, request, root, sent_all, metered);
                         });
                     }
                 }
@@ -861,6 +905,7 @@ mod tests {
             &'a self,
             _remote_node_id: String,
             _item: ClipboardItem,
+            _ephemeral: bool,
             _on_lan: bool,
         ) -> BoxFuture<'a, bool> {
             Box::pin(async { true })
@@ -1540,6 +1585,89 @@ mod tests {
                 ..
             }
         ));
+        s.shutdown().await;
+    }
+
+    /// A lease running out stops new downloads, not one under way. A parallel download asks
+    /// for its pieces one GET after another on its connection, for as long as it takes:
+    /// while one of them runs (or one ended a moment ago), the next is let in, as the single
+    /// GET of a small share runs to its end. Once none runs, the connection is back to
+    /// needing a lease.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pieces_of_a_download_under_way_outlive_its_lease() {
+        use futures::StreamExt;
+        use iroh_blobs::api::remote::GetProgressItem;
+        use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, GetRequest};
+
+        let s = serving(64 * 1024 * 1024).await;
+        let conn = s.connect().await;
+        let remote = s.receiver.store.remote().clone();
+        let root = s.ticket.hash();
+        // Offset 2 is the file (0 the list of contents, 1 the names).
+        let piece = |chunks: std::ops::Range<u64>| {
+            GetRequest::builder()
+                .offset(2, ChunkRanges::chunks(chunks))
+                .build(root)
+        };
+        let get = |request: GetRequest| {
+            let remote = remote.clone();
+            let conn = conn.clone();
+            async move { remote.execute_get(conn, request).await }
+        };
+
+        // The list of contents first, as every download begins: it says which hash a piece
+        // of offset 2 is for.
+        get(GetRequest::new(
+            root,
+            iroh_blobs::protocol::ChunkRangesSeq::from_ranges([
+                ChunkRanges::all(),
+                ChunkRanges::all(),
+            ]),
+        ))
+        .await
+        .expect("the list of contents");
+        // A first piece, under the lease: once data flows, it is left unread, so it stays
+        // in flight (flow control holds the sender back).
+        let first = remote.execute_get(conn.clone(), piece(0..32 * 1024));
+        let mut first = Box::pin(first.stream());
+        loop {
+            match first.next().await {
+                Some(GetProgressItem::Progress(bytes)) if bytes > 0 => break,
+                Some(GetProgressItem::Progress(_)) => {}
+                other => panic!("the first piece did not get under way: {other:?}"),
+            }
+        }
+        // The lease runs out.
+        s.sender
+            .authorizer()
+            .grant_lease(&s.receiver.node_id(), root, s.share, Instant::now());
+        assert_eq!(
+            s.sender
+                .authorizer()
+                .lease_deadline(s.share, &s.receiver.node_id()),
+            None
+        );
+
+        // The next piece of the download under way is let in.
+        get(piece(40 * 1024..41 * 1024))
+            .await
+            .expect("a piece of a running download");
+
+        // The next pieces often come a round trip after the last ones ended.
+        drop(first);
+        tokio::time::sleep(PIECE_GAP / 6).await;
+        get(piece(41 * 1024..42 * 1024))
+            .await
+            .expect("a piece right after the others ended");
+
+        // With nothing running any more, a GET needs a lease again.
+        tokio::time::sleep(PIECE_GAP).await;
+        assert!(
+            get(piece(50 * 1024..50 * 1024 + 16)).await.is_err(),
+            "a GET without a lease or a running download got in"
+        );
+        // And a fresh connection without a lease gets nothing either.
+        assert!(raw_fetch(&s.receiver, &s.ticket).await.is_err());
         s.shutdown().await;
     }
 

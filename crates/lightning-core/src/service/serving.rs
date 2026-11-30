@@ -31,6 +31,8 @@ struct Row {
     /// The last progress shown and when, to tell the speed from.
     shown: (Instant, u64),
     peer: Option<TransferPeer>,
+    /// The direct send this download delivers, when it is one.
+    offer_id: Option<Uuid>,
 }
 
 impl Row {
@@ -49,7 +51,8 @@ impl Row {
         let mut event = TransferProgressEvent::started(TransferDirection::Send, self.name.clone())
             .on_channel(self.channel, self.rtt_ms)
             .with_local_path(self.local_path.clone())
-            .with_peer(self.peer.clone());
+            .with_peer(self.peer.clone())
+            .with_offer(self.offer_id);
         // The same row as the one `ActiveTransfer` opened, further along.
         event.task_id = self.transfer.task_id();
         event.state = TransferState::Transferring;
@@ -124,8 +127,10 @@ impl CoreState {
                 };
                 // Named "to Anna" when the downloader is one of the user's devices or People.
                 let peer = self.transfer_peer_for_node(&serve.remote_node_id);
+                let offer_id = self.outgoing_offer_for(&serve.scopes, &serve.remote_node_id);
                 let transfer =
                     ActiveTransfer::begin(self, TransferDirection::Send, share.name.clone())
+                        .with_offer(offer_id)
                         .with_peer(peer.clone());
                 let mut row = Row {
                     transfer,
@@ -139,12 +144,15 @@ impl CoreState {
                     },
                     shown: (Instant::now(), 0),
                     peer,
+                    offer_id,
                 };
                 self.publish_transfer(&row.progress(0));
                 rows.insert(serve.id, row);
             }
             ServeEvent::Progress { bytes_sent } => {
                 if let Some(row) = rows.get_mut(&serve.id) {
+                    // The route as of now: usually relay at the start, direct soon after.
+                    (row.channel, row.rtt_ms) = (serve.channel, serve.rtt_ms);
                     self.publish_transfer(&row.progress(bytes_sent));
                 }
             }

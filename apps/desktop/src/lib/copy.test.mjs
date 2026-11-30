@@ -54,3 +54,36 @@ test("a failing web write is reported, not thrown", async () => {
   };
   assert.equal(await writeClipboard("x", { sensitive: false }, w), false);
 });
+
+// Only a link to one of this device's own shares may be copied as `own_share_link`, which also
+// reaches the user's other desktops: tokens, invites, keys and the rest stay `private`. A new
+// place that copies with that kind has to be added here on purpose.
+test("only share-link copies are marked as such", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const { join, relative } = await import("node:path");
+  const root = new URL("../", import.meta.url).pathname;
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(ts|tsx)$/.test(entry.name)) files.push(path);
+    }
+  };
+  walk(root);
+  const marking = files
+    .filter((path) => readFileSync(path, "utf8").includes('"own_share_link"'))
+    .map((path) => relative(root, path).replaceAll("\\", "/"))
+    .sort();
+  assert.deepEqual(marking, [
+    "components/CopyButton.tsx",
+    "lib/copy-core.ts",
+    "lib/tauri/types.ts",
+    "pages/ActivityPage.tsx",
+    "pages/QuickSend.tsx",
+    "pages/send/CreatedBanner.tsx",
+    // "Copy Link Instead": the link to a share this device just made in place of a send.
+    "state/requests.ts",
+    "state/transfer.ts",
+  ]);
+});

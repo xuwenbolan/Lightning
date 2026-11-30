@@ -184,7 +184,7 @@ class SignScriptTest(unittest.TestCase):
     def run_sign(self, fake: str):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "ios-shortcuts"
-            shutil.copytree(FOLDER, folder, ignore=shutil.ignore_patterns("unsigned"))
+            shutil.copytree(FOLDER, folder, ignore=shutil.ignore_patterns("unsigned", "named"))
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
             tool = bin_dir / "shortcuts"
@@ -197,12 +197,14 @@ class SignScriptTest(unittest.TestCase):
             )
             signed = {p.name: p.read_bytes() for p in (folder / "signed").iterdir()}
             unsigned = sorted(p.name for p in (folder / "unsigned").iterdir())
+            self.named = {p.name: p.read_bytes() for p in (folder / "named").iterdir()}
             return result, before, signed, unsigned
 
     def test_an_empty_or_crashed_signing_leaves_no_empty_signed_file(self):
         # Like the real crash: the file for the form upload is left empty.
-        fake = 'out="${@: -1}"\ncase "$*" in *send-files*) : > "$out"; exit 139;; esac\nprintf AEA1x > "$out"\n'
+        fake = 'out="${@: -1}"\ncase "$*" in *发送文件*) : > "$out"; exit 139;; esac\nprintf AEA1x > "$out"\n'
         result, before, signed, unsigned = self.run_sign(fake)
+        self.assertNotIn("发送文件.shortcut", self.named, "no named copy of a failed one")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("send-files", result.stderr)
         self.assertEqual(signed["send-files.shortcut"], before, "left as it was")
@@ -211,10 +213,20 @@ class SignScriptTest(unittest.TestCase):
         self.assertIn("send-files.shortcut", unsigned, "the unsigned file is kept")
 
     def test_a_successful_signing_replaces_all_three(self):
-        result, _, signed, _ = self.run_sign('printf AEA1ok > "${@: -1}"\n')
+        # Records the file it was asked to sign: Shortcuts names an import after the file.
+        fake = 'printf "AEA1%s" "$(basename "${@: -1}" .shortcut)" > "${@: -1}"\n'
+        result, _, signed, _ = self.run_sign(fake)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for name in ("send-clipboard", "pull-clipboard", "send-files"):
-            self.assertEqual(signed[f"{name}.shortcut"], b"AEA1ok")
+        self.assertFalse([n for n in signed if n.startswith(".")], "no temporary files")
+        for name, title in (
+            ("send-clipboard", "发送剪贴板"),
+            ("pull-clipboard", "拉取剪贴板"),
+            ("send-files", "发送文件"),
+        ):
+            # Signed as the file with the Chinese name, kept under both names.
+            expected = f"AEA1{title}".encode()
+            self.assertEqual(signed[f"{name}.shortcut"], expected)
+            self.assertEqual(self.named[f"{title}.shortcut"], expected)
 
 
 if __name__ == "__main__":

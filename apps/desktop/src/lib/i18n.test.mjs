@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { dictionaries, plural, resolveLocale } from "./i18n.ts";
+import { dictionaries, fmt, plural, resolveLocale, spaceDigits } from "./i18n/index.ts";
 
 const SRC = fileURLToPath(new URL("..", import.meta.url));
 
@@ -64,7 +64,7 @@ test("English has no \"(s)\" pseudo-plurals", () => {
 
 test("every message is used by the UI", () => {
   const sources = readdirSync(SRC, { recursive: true })
-    .filter((file) => /\.tsx?$/.test(file) && !file.endsWith("i18n.ts"))
+    .filter((file) => /\.tsx?$/.test(file) && !/(^|[\\/])i18n[\\/]/.test(file))
     .map((file) => readFileSync(join(SRC, file), "utf8"))
     .join("\n");
   // Messages are read as `t.key` (or `dictionaries[locale].key`).
@@ -72,4 +72,26 @@ test("every message is used by the UI", () => {
     (key) => !new RegExp(`(?<![\\w$])(?:t|\\])\\.${key}\\b`).test(sources),
   );
   assert.deepEqual(unused, []);
+});
+
+test("fmt drops the space next to a name only between two CJK neighbours", () => {
+  assert.equal(fmt("屏蔽 {name}", { name: "安娜" }), "屏蔽安娜");
+  assert.equal(fmt("屏蔽 {name}", { name: "Anna" }), "屏蔽 Anna");
+  assert.equal(fmt("等待 {name} 接收", { name: "安娜" }), "等待安娜接收");
+  assert.equal(fmt("等待 {name} 接收", { name: "Anna Li" }), "等待 Anna Li 接收");
+  assert.equal(fmt("{name} 想发给你{summary}", { name: "安娜", summary: "「a.pdf」" }), "安娜想发给你「a.pdf」");
+  // Numbers keep their space; English is untouched.
+  assert.equal(fmt("还有 {n} 个", { n: 3 }), "还有 3 个");
+  assert.equal(fmt("Block {name}", { name: "安娜" }), "Block 安娜");
+  // A placeholder without a value stays as it is.
+  assert.equal(fmt("屏蔽 {name}", {}), "屏蔽 {name}");
+  // Values are still inserted literally.
+  assert.equal(fmt("屏蔽 {name}", { name: "$&" }), "屏蔽 $&");
+});
+
+test("relative times put a space between the number and the Chinese unit", () => {
+  const rtf = new Intl.RelativeTimeFormat("zh-CN", { numeric: "auto", style: "short" });
+  assert.equal(spaceDigits(rtf.format(-3, "day")), "3 天前");
+  assert.equal(spaceDigits(rtf.format(-1, "day")), "昨天");
+  assert.equal(spaceDigits("5 min ago"), "5 min ago");
 });

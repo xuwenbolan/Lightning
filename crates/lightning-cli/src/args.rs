@@ -8,8 +8,8 @@ use std::path::PathBuf;
 #[command(
     name = "lightning",
     version,
-    about = "Lightning: P2P and OpenList file transfer",
-    long_about = "Lightning: P2P and OpenList file transfer.\n\n\
+    about = "Lightning: P2P and cloud storage file transfer",
+    long_about = "Lightning: P2P and cloud storage file transfer.\n\n\
         The CLI uses the same data directory as the desktop app. Commands that only look \
         (status, shares, devices, history) work while the app is running. \
         Commands that send, receive or pair need the directory to themselves: quit the app \
@@ -32,14 +32,14 @@ pub struct Cli {
 pub enum Command {
     /// Share files or folders over P2P until stopped (Ctrl+C stops sharing)
     Send(SendArgs),
-    /// Upload files or folders to the configured OpenList server and print the link
+    /// Upload files or folders to the configured cloud storage and print the link
     Archive {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Upload unencrypted, for OpenList's own download links, instead of end-to-end encrypted
+        /// Upload unencrypted, for the server's own download links (OpenList), instead of end-to-end encrypted
         #[arg(long)]
         plain: bool,
-        /// Delete from OpenList after this many hours (1 to 8784)
+        /// Delete from cloud storage after this many hours (1 to 8784)
         #[arg(long, value_parser = ttl_hours())]
         ttl_hours: Option<u32>,
     },

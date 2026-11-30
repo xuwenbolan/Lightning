@@ -17,6 +17,10 @@ export function formatBytes(bytes: number): string {
 export const isMac = () => document.documentElement.dataset.platform === "macos";
 
 /** The platform's primary command modifier is down (⌘ on macOS, Ctrl elsewhere). */
+/** A sheet or another modal dialog is up: the page's own shortcuts are not for it. */
+export const modalOpen = () =>
+  typeof document !== "undefined" && document.querySelector("dialog[open]") !== null;
+
 export const isMod = (e: KeyboardEvent | React.KeyboardEvent) => (isMac() ? e.metaKey : e.ctrlKey);
 
 const MAC_KEY_GLYPHS: Record<string, string> = {

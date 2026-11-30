@@ -149,7 +149,7 @@ class CheckVersionsTest(unittest.TestCase):
         for old, new, message in (
             ("depends_on macos: :ventura", 'depends_on macos: ">= :ventura"', "not a string comparison"),
             ("depends_on macos: :ventura\n", "", "needs exactly one `depends_on macos:"),
-            ("depends_on macos: :ventura", "depends_on macos: :sonoma", "minimumSystemVersion 13.0 is :ventura"),
+            ("depends_on macos: :ventura", "depends_on macos: :sonoma", "minimumSystemVersion 13.3 is :ventura"),
         ):
             with self.subTest(new):
                 support.write(cask, original.replace(old, new))

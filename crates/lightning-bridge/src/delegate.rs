@@ -42,6 +42,15 @@ pub trait BridgeDelegate: Send + Sync {
         Err(ClaimRefused::Invalid)
     }
 
+    /// The signed-in phone `device` asks for a one-time code that re-links itself (as the
+    /// desktop's "show the QR again" does), to carry its pairing to another origin of this
+    /// bridge: its page was opened by address and moves to the `.local` name. The code is
+    /// claimed through `POST /api/v1/pair` like any other; `None`: refused. A secret: never
+    /// log it.
+    async fn relink_code(&self, _device: &TrustedDevice) -> Option<String> {
+        None
+    }
+
     /// Whether the desktop is showing an iPhone setup guide, whose one-time downloads
     /// (`GET /api/v1/setup/{token}`) can be fetched. While it is not, the route does not
     /// exist for the network.

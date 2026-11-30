@@ -6,7 +6,7 @@ use crate::http::{self, ApiError};
 use crate::listener::{self, ListenerConfig};
 use crate::mdns::{MdnsAdvertiser, SharedMdns};
 use crate::outbox::{self, DownloadLinks};
-use crate::pair::{self, PairingThrottle};
+use crate::pair::{self, PairingThrottle, RelinkThrottle};
 use crate::resumable::{self, ResumableUploads};
 use crate::tls::{self, BridgeCertificate};
 use crate::{clipboard, setup, upload, web_ui};
@@ -130,8 +130,12 @@ pub(crate) struct AppState {
     pub(crate) pairing_throttle: Arc<PairingThrottle>,
     /// Unknown setup download tokens, counted like wrong pairing codes.
     pub(crate) setup_throttle: Arc<PairingThrottle>,
+    /// Relink codes asked for by signed-in phones (`/api/v1/session/relink`).
+    pub(crate) relink_throttle: Arc<RelinkThrottle>,
     /// With TLS: the certificate, told when a setup profile with its root has gone out.
     pub(crate) certificate: Option<Arc<BridgeCertificate>>,
+    /// The port the bridge listens on, for links to its `.local` name.
+    pub(crate) port: u16,
 }
 
 impl AppState {
@@ -139,6 +143,7 @@ impl AppState {
         delegate: Arc<dyn BridgeDelegate>,
         opts: &BridgeStartOptions,
         certificate: Option<Arc<BridgeCertificate>>,
+        port: u16,
     ) -> Self {
         Self {
             delegate,
@@ -152,7 +157,9 @@ impl AppState {
             desktop_id: opts.desktop_id.as_str().into(),
             pairing_throttle: Arc::new(PairingThrottle::default()),
             setup_throttle: Arc::new(PairingThrottle::default()),
+            relink_throttle: Arc::new(RelinkThrottle::default()),
             certificate,
+            port,
         }
     }
 
@@ -266,6 +273,7 @@ impl BridgeHandle {
 fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/api/v1/session", get(session_handler))
+        .route("/api/v1/session/relink", post(pair::relink_to_local_name))
         .route(
             "/api/v1/clipboard",
             get(clipboard::get_clipboard).post(clipboard::post_clipboard),
@@ -340,7 +348,12 @@ pub async fn start_bridge(
     let tls_pin = certificate.as_ref().map(|c| c.pin());
     let tls_certificate_replaced = certificate.as_ref().is_some_and(|c| c.replaced_unusable());
 
-    let state = AppState::new(delegate.clone(), &opts, certificate.clone());
+    let state = AppState::new(
+        delegate.clone(),
+        &opts,
+        certificate.clone(),
+        local_addr.port(),
+    );
     let web_page_enabled = state.bearer_allowed();
     let download_links = state.download_links.clone();
     let resumable_uploads = state.resumable_uploads.clone();
@@ -460,6 +473,9 @@ struct SessionResponse {
     device_id: uuid::Uuid,
     device_name: String,
     sync_clipboard: bool,
+    /// `<label>.local`, the name this desktop answers to (and the origin the iPhone's Home
+    /// Screen icon opens). A page opened by address offers to move there.
+    local_host: String,
 }
 
 async fn session_handler(
@@ -472,6 +488,10 @@ async fn session_handler(
         device_id: authed.device.id,
         device_name: authed.device.name,
         sync_clipboard: authed.device.sync_clipboard,
+        local_host: format!(
+            "{}.local",
+            crate::mdns::host_label(&state.delegate.device_name(), &state.desktop_id)
+        ),
     })
 }
 

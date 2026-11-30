@@ -24,11 +24,14 @@ import {
   type BridgeStatus,
   type ClipboardItem,
   type ConfigApplied,
+  type Contact,
+  type ContactPresence,
   type DevicePresence,
   type IncomingOffer,
   type OutboxItem,
   type OutgoingOffer,
   type ShareRecord,
+  type StorageConfig,
   type TransferProgressEvent,
   type TrustedDevice,
   type WindowLabel,
@@ -42,13 +45,26 @@ type ListName =
   | "outbox"
   | "incoming"
   | "outgoing"
-  | "bridge";
+  | "bridge"
+  | "contacts";
 
 /** The lists each window renders; nothing else is fetched or kept for it. */
 const NEEDS: Record<WindowLabel, readonly ListName[]> = {
-  main: ["shares", "transfers", "clipboard", "devices", "outbox", "incoming", "outgoing", "bridge"],
-  "quick-popup": ["clipboard"],
-  "quick-send": ["devices"],
+  main: [
+    "shares",
+    "transfers",
+    "clipboard",
+    "devices",
+    "outbox",
+    "incoming",
+    "outgoing",
+    "bridge",
+    // People: `usePeopleData` keeps them for this window (MainWindow merges them in).
+  ],
+  // The popup shows a strip for pending requests; Quick Send offers people as targets and
+  // follows its sends (their offers, and the rows of sends still being prepared).
+  "quick-popup": ["clipboard", "incoming"],
+  "quick-send": ["devices", "contacts", "outgoing", "transfers"],
 };
 
 export interface CoreData {
@@ -63,6 +79,9 @@ export interface CoreData {
   /** Requests others made to this device, and this device's sends (main window only). */
   incoming: IncomingOffer[];
   outgoing: OutgoingOffer[];
+  /** People this device knows (every state; blocked ones too), and who of them is online. */
+  contacts: Contact[];
+  contactPresence: Record<string, ContactPresence>;
   /** What the LAN bridge is doing; null until known (main window only). */
   bridge: BridgeStatus | null;
   /** Transfers the core found to be on a slow relay (`channel_advice`), by task id. */
@@ -88,6 +107,8 @@ export interface CoreData {
   /** Ask the core to ping every desktop now instead of waiting for its timer. */
   pingDevices: () => Promise<void>;
   configSaved: (config: AppConfig, applied?: ConfigApplied) => void;
+  /** The storage backends changed (they are saved by their own commands, not with the config). */
+  storageSaved: (storage: StorageConfig) => void;
 }
 
 export function useCoreData(): CoreData {
@@ -105,6 +126,8 @@ export function useCoreData(): CoreData {
   const [incoming, setIncoming] = useState<IncomingOffer[]>([]);
   const [outgoing, setOutgoing] = useState<OutgoingOffer[]>([]);
   const [bridge, setBridge] = useState<BridgeStatus | null>(null);
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [contactPresence, setContactPresence] = useState<Record<string, ContactPresence>>({});
   const [slowRelay, setSlowRelay] = useState<ReadonlySet<string>>(new Set());
   const [loadProblem, setLoadProblem] = useState<Problem | null>(null);
 
@@ -118,6 +141,7 @@ export function useCoreData(): CoreData {
       incoming: new Feed<IncomingOffer[]>([], api.listIncomingOffers, setIncoming),
       outgoing: new Feed<OutgoingOffer[]>([], api.listOutgoingOffers, setOutgoing),
       bridge: new Feed<BridgeStatus | null>(null, api.getBridgeStatus, setBridge),
+      contacts: new Feed<Contact[]>([], api.listContacts, setContacts),
     }),
     [],
   );
@@ -167,6 +191,12 @@ export function useCoreData(): CoreData {
       // wait for the core's 30 s timer.
       await api.listDevicePresence().then(applyPresence, () => {});
       void pingDevices();
+    }
+    if (wants("contacts")) {
+      await api.listContactPresence().then(
+        (report) => setContactPresence(byContact(report)),
+        () => {},
+      );
     }
   }, [needs, wants, refresh, applyPresence, pingDevices]);
 
@@ -223,9 +253,14 @@ export function useCoreData(): CoreData {
         if (wants("bridge")) feeds.bridge.apply(() => ev.status);
         break;
       // A new device arrives as `lightning://devices-changed` from the shell as well.
+      case "contacts_updated":
+        if (wants("contacts")) feeds.contacts.apply(() => ev.contacts);
+        break;
+      case "contact_presence":
+        if (wants("contacts")) setContactPresence(byContact(ev.contacts));
+        break;
       case "invite_accepted":
       case "phone_pairing":
-      case "contacts_updated":
         break;
     }
   });
@@ -241,7 +276,7 @@ export function useCoreData(): CoreData {
     ),
   );
   // Theme, language, material and shortcuts changed, possibly in another window. The event
-  // carries no config (it holds the OpenList password), so the state is fetched again.
+  // carries no config, so the state is fetched again.
   useTauriEvent(api.onConfigChanged, () => void loadState());
   useTauriEvent(
     api.onResync,
@@ -276,6 +311,8 @@ export function useCoreData(): CoreData {
     incoming,
     outgoing,
     bridge,
+    contacts,
+    contactPresence,
     slowRelay,
     loadProblem,
     reload: useCallback(() => void loadLists(), [loadLists]),
@@ -320,13 +357,19 @@ export function useCoreData(): CoreData {
       (config, applied) =>
         setState((s) => {
           if (!s) return s;
-          if (!applied) return { ...s, config };
-          const { openlist_has_password, ...native } = applied;
-          // The typed password went to Rust and is never kept here (write-only).
-          const openlist = { ...config.openlist, password: "", has_password: openlist_has_password };
-          return { ...s, ...native, config: { ...config, openlist } };
+          // `update_config` leaves storage alone, so the page's copy of it is not news.
+          const next = { ...config, storage: s.config.storage };
+          if (!applied) return { ...s, config: next };
+          return { ...s, ...applied, config: next };
         }),
+      [],
+    ),
+    storageSaved: useCallback(
+      (storage) => setState((s) => (s ? { ...s, config: { ...s.config, storage } } : s)),
       [],
     ),
   };
 }
+
+const byContact = (report: ContactPresence[]) =>
+  Object.fromEntries(report.map((entry) => [entry.contact_id, entry]));

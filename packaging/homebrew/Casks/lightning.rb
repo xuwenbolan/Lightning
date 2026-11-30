@@ -14,6 +14,8 @@ cask "lightning" do
   auto_updates true
   depends_on arch: :arm64
   # A bare release name is a minimum; the string form ">= :ventura" is deprecated in Homebrew.
+  # Homebrew names releases only: the app needs 13.3 (Safari 16.4's WebKit), which macOS
+  # itself enforces from the app's LSMinimumSystemVersion.
   depends_on macos: :ventura
 
   app "Lightning.app"

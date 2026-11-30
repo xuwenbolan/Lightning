@@ -111,6 +111,9 @@ This bundle contains:
   addresses and credentials are not included, only whether they are set;
 - state.json: counts of shares, transfers, devices and clipboard entries, the error
   codes of recent failed transfers, and whether the data folder is private to you;
+- network.json: how Lightning reaches the internet: the proxy mode, where a system proxy
+  comes from (a proxy on another computer is shown by its port only), whether a proxy app
+  in TUN mode was found, and which routes were measured faster, by kind of service;
 - logs/: the app's log files of the last days.
 
 In the logs, device and file names, user names, folders and paths, network addresses,
@@ -138,6 +141,9 @@ pub(crate) struct DiagnosticFacts {
     pub(crate) outbox: Vec<lightning_proto::OutboxItem>,
     /// People: their names and node ids are scrubbed from the logs like a device's.
     pub(crate) contacts: Vec<lightning_proto::Contact>,
+    /// The network environment (`NetEnv::diagnostics`): proxies on other machines by port
+    /// only, the TUN signals, the measured choices by kind of service.
+    pub(crate) network: Option<serde_json::Value>,
 }
 
 /// Export a diagnostics bundle (.zip) for `config` and the logs in `data_dir`. See
@@ -183,6 +189,9 @@ pub(crate) fn write_bundle(
     )?;
     add_json(&mut writer, "settings.json", settings_summary(config))?;
     add_json(&mut writer, "state.json", state_summary(facts))?;
+    if let Some(network) = &facts.network {
+        add_json(&mut writer, "network.json", network.clone())?;
+    }
 
     for path in newest_log_files(&data_dir.join("logs")) {
         let Ok(log) = File::open(&path) else {
@@ -243,7 +252,11 @@ fn newest_log_files(log_dir: &Path) -> Vec<PathBuf> {
 /// else only whether it is set.
 fn settings_summary(config: &AppConfig) -> serde_json::Value {
     let set = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
-    let openlist = &config.openlist;
+    let storage = &config.storage;
+    let kind_word = |kind: crate::config::StorageKind| match kind {
+        crate::config::StorageKind::Webdav => "webdav",
+        crate::config::StorageKind::Openlist => "openlist",
+    };
     serde_json::json!({
         "locale": fixed_word(&config.locale, &["auto", "zh-CN", "en-US"]),
         "theme": fixed_word(&config.theme, &["system", "light", "dark"]),
@@ -262,14 +275,33 @@ fn settings_summary(config: &AppConfig) -> serde_json::Value {
         "network": {
             "custom_relay_set": set(&config.network.custom_relay_url),
             "custom_relay_usable": config.network.relay_url().is_ok(),
+            "lan_discovery": config.network.lan_discovery,
+            "proxy": {
+                "mode": config.network.proxy.mode,
+                "manual_set": !config.network.proxy.manual_url.trim().is_empty(),
+                "manual_kind": config.network.proxy.manual().ok().flatten().map(|m| m.scheme.kind()),
+                "username_set": !config.network.proxy.username.trim().is_empty(),
+                "relay": config.network.proxy.relay,
+                "p2p_direct": config.network.proxy.p2p_direct,
+                "no_proxy_entries": config.network.proxy.no_proxy.len(),
+                "rules": config.network.proxy.rules.len(),
+                "probe": config.network.proxy.probe,
+                "cache_ttl_secs": config.network.proxy.cache_ttl_secs,
+            },
         },
-        "openlist": {
-            "configured": openlist.is_configured(),
-            "valid": openlist.validate().is_ok(),
-            "uses_https": openlist.endpoint_url.trim().starts_with("https://"),
-            "site_address_set": set(&openlist.public_base_url),
-            "proxy_set": set(&openlist.proxy_url),
-            "allow_insecure_http": openlist.allow_insecure_http,
+        "storage": {
+            "configured": storage.is_configured(),
+            "legacy_openlist_pending": config.legacy_openlist.is_some(),
+            "backends": storage.backends.iter().map(|b| serde_json::json!({
+                "kind": kind_word(b.kind),
+                "is_default": storage.default == Some(b.id),
+                "configured": b.is_configured(),
+                "valid": b.issue().is_none(),
+                "uses_https": b.endpoint_url.trim().starts_with("https://"),
+                "site_address_set": set(&b.site_url),
+                "proxy_set": set(&b.proxy_url),
+                "allow_insecure_http": b.allow_insecure_http,
+            })).collect::<Vec<_>>(),
         },
         "telemetry": {
             "enabled": config.telemetry.enabled,
@@ -285,7 +317,6 @@ fn settings_summary(config: &AppConfig) -> serde_json::Value {
         "clipboard": {
             "enabled": config.clipboard.enabled,
             "sync_with_trusted_devices": config.clipboard.sync_with_trusted_devices,
-            "sync_via_openlist": config.clipboard.sync_via_openlist,
             "max_history": config.clipboard.max_history,
         },
     })
@@ -330,7 +361,7 @@ fn state_summary(facts: &DiagnosticFacts) -> serde_json::Value {
             "by_status": tally(&facts.shares, |s| Some(s.status)),
             "by_mode": tally(&facts.shares, |s| Some(s.mode)),
             "openlist_cleanup": tally(&facts.shares, |s| {
-                s.openlist.as_ref()?.cleanup.as_ref().map(|c| c.state)
+                s.cloud.as_ref()?.cleanup.as_ref().map(|c| c.state)
             }),
         },
         "transfers": {
@@ -366,9 +397,7 @@ fn known_values(data_dir: &Path, config: &AppConfig, facts: &DiagnosticFacts) ->
         gethostname::gethostname().to_string_lossy().into_owned(),
         config.download_dir.to_string_lossy().into_owned(),
         data_dir.to_string_lossy().into_owned(),
-        config.openlist.username.clone(),
-        config.openlist.password.clone(),
-        config.openlist.base_dir.clone(),
+        config.network.proxy.username.clone(),
         config.device_id.to_string(),
         config.telemetry.install_id.to_string(),
     ];
@@ -381,18 +410,46 @@ fn known_values(data_dir: &Path, config: &AppConfig, facts: &DiagnosticFacts) ->
     for var in ["USER", "USERNAME", "LOGNAME"] {
         values.extend(std::env::var(var).ok());
     }
+    // What identifies the storage accounts. Their passwords are in the secret store, which a
+    // log never sees.
+    for backend in &config.storage.backends {
+        values.extend([
+            backend.label.clone(),
+            backend.username.clone(),
+            backend.base_dir.clone(),
+        ]);
+    }
+    if let Some(legacy) = &config.legacy_openlist {
+        values.extend([
+            legacy.username.clone(),
+            legacy.password.clone(),
+            legacy.base_dir.clone(),
+        ]);
+    }
     // Hosts and whole addresses of the configured servers.
-    let addresses = [
-        Some(config.openlist.endpoint_url.clone()),
-        config.openlist.public_base_url.clone(),
-        config.openlist.proxy_url.clone(),
+    let storage_addresses = config.storage.backends.iter().flat_map(|b| {
+        [
+            Some(b.endpoint_url.clone()),
+            b.site_url.clone(),
+            b.proxy_url.clone(),
+        ]
+    });
+    let legacy_addresses = config.legacy_openlist.iter().flat_map(|l| {
+        [
+            Some(l.endpoint_url.clone()),
+            l.public_base_url.clone(),
+            l.proxy_url.clone(),
+        ]
+    });
+    let addresses = storage_addresses.chain(legacy_addresses).chain([
         config.network.custom_relay_url.clone(),
         config.telemetry.endpoint_url.clone(),
         config.updater.custom_endpoint_url.clone(),
         config.updater.mirror_prefix.clone(),
         config.updater.proxy_url.clone(),
-    ];
-    for address in addresses.into_iter().flatten() {
+        Some(config.network.proxy.manual_url.clone()),
+    ]);
+    for address in addresses.flatten() {
         if let Some(host) = reqwest::Url::parse(address.trim())
             .ok()
             .and_then(|u| u.host_str().map(String::from))
@@ -499,9 +556,22 @@ mod tests {
             download_dir: secrets[1].into(),
             ..Default::default()
         };
-        config.openlist.endpoint_url = format!("https://{}/dav", secrets[4]);
-        config.openlist.username = secrets[2].into();
-        config.openlist.password = secrets[3].into();
+        config
+            .storage
+            .backends
+            .push(crate::config::StorageBackendConfig {
+                id: uuid::Uuid::new_v4(),
+                endpoint_url: format!("https://{}/dav", secrets[4]),
+                username: secrets[2].into(),
+                ..Default::default()
+            });
+        // A section 0.1.0 wrote that could not be moved yet still holds a password.
+        config.legacy_openlist = Some(lightning_storage::OpenListConfig {
+            endpoint_url: format!("https://{}/dav", secrets[4]),
+            username: secrets[2].into(),
+            password: secrets[3].into(),
+            ..Default::default()
+        });
         config.network.custom_relay_url = Some(format!("https://{}", secrets[5]));
         config.telemetry.endpoint_url = Some(format!("https://{}/c?key=K", secrets[6]));
         config.updater.custom_endpoint_url = Some(format!("https://{}/latest.json", secrets[7]));
@@ -538,7 +608,8 @@ mod tests {
                 remote_path: None,
                 encryption: None,
                 created_at: now,
-                openlist: None,
+                storage_id: None,
+                cloud: None,
                 origin: Default::default(),
                 audience_node_id: None,
                 skipped_entries: 0,

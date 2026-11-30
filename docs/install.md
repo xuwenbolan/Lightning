@@ -9,7 +9,7 @@
 
 ## macOS（Apple Silicon）
 
-系统要求：Apple Silicon（M 系列芯片），macOS 13 Ventura 及以上。
+系统要求：Apple Silicon（M 系列芯片），macOS 13.3（Ventura）及以上。界面用到 macOS 13.3 起自带的 WebKit（Safari 16.4）的功能，更早的 13.x 打不开应用，请先在「软件更新」里升级。
 
 ### 方式一：Homebrew 安装（推荐）
 

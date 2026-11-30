@@ -8,7 +8,7 @@
 //! the commands can return `{ code, message }` unchanged once they stop returning strings.
 
 use chrono::{DateTime, TimeDelta, Utc};
-use lightning_core::AppConfig;
+use lightning_core::{AppConfig, CopyKind};
 use lightning_proto::{DevicePlatform, ShareMode, SharePolicy};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -25,6 +25,10 @@ pub const MAX_NAME_CHARS: usize = 64;
 /// runaway value out of the system clipboard and the database.
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CLIPBOARD_HISTORY: usize = 5000;
+/// Mirrors `lightning_secrets::MAX_SECRET_LEN`: the longest proxy password or relay token.
+pub const MAX_SECRET_BYTES: usize = 2048;
+/// The longest relay address a token is set for.
+pub const MAX_URL_BYTES: usize = 2048;
 
 /// Why an argument was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +163,7 @@ pub fn share_policy(
     let plain_password = password(plain_password)?;
     // Nothing checks a password when an OpenList link is redeemed; accepting one would
     // record protection that does not exist.
-    if mode == ShareMode::OpenListArchive && plain_password.is_some() {
+    if mode == ShareMode::CloudArchive && plain_password.is_some() {
         return Err(Invalid::input(
             "OpenList links cannot be protected with a password",
         ));
@@ -231,6 +235,14 @@ pub fn display_name(name: &str) -> Result<String, Invalid> {
     Ok(name.to_string())
 }
 
+/// An optional name ("Your name"): blank is "not set", anything else is checked like a name.
+pub fn your_name(name: Option<&str>) -> Result<Option<String>, Invalid> {
+    match name.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(name) => display_name(name).map(Some),
+    }
+}
+
 /// Only phones pair through the LAN bridge; desktops use invites.
 pub fn bridge_platform(platform: DevicePlatform) -> Result<DevicePlatform, Invalid> {
     match platform {
@@ -247,6 +259,16 @@ pub fn clipboard_text(text: &str) -> Result<(), Invalid> {
         return Err(Invalid::input("the text is too large for the clipboard"));
     }
     Ok(())
+}
+
+/// What the text `copy_text` is given is. Absent: private, which is never recorded or synced.
+/// Only the names below are taken; the core checks that a share link really is one.
+pub fn copy_kind(kind: Option<&str>) -> Result<CopyKind, Invalid> {
+    match kind {
+        None | Some("private") => Ok(CopyKind::Private),
+        Some("own_share_link") => Ok(CopyKind::OwnShareLink),
+        Some(_) => Err(Invalid::input("unknown kind of copied text")),
+    }
 }
 
 pub fn locale(locale: &str) -> Result<(), Invalid> {
@@ -291,6 +313,28 @@ pub fn diagnostics_destination(dest: &str, data_dir: &Path) -> Result<PathBuf, I
 }
 
 /// A setting that holds an address the updater talks to: empty (not set) or `https://`.
+/// A proxy password or relay token as typed: `None` or empty removes the saved one.
+pub fn secret(what: &str, value: Option<String>) -> Result<Option<String>, Invalid> {
+    match value {
+        Some(v) if v.len() > MAX_SECRET_BYTES => Err(Invalid::input(format!(
+            "the {what} is longer than {MAX_SECRET_BYTES} bytes"
+        ))),
+        Some(v) if v.trim().is_empty() => Ok(None),
+        other => Ok(other),
+    }
+}
+
+/// The address of a relay of `network.relays` (the core checks that it is listed).
+pub fn relay_url(url: &str) -> Result<(), Invalid> {
+    if url.len() > MAX_URL_BYTES {
+        return Err(Invalid::input("the relay address is too long"));
+    }
+    match Url::parse(url.trim()) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => Ok(()),
+        _ => Err(Invalid::input("the relay address must be an https:// URL")),
+    }
+}
+
 fn https_setting(name: &str, value: Option<&str>) -> Result<(), Invalid> {
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(());
@@ -335,6 +379,11 @@ pub fn config(incoming: &AppConfig, stored: &AppConfig) -> Result<(), Invalid> {
     if incoming.device_name != stored.device_name {
         display_name(&incoming.device_name).map_err(|invalid| Invalid::config(invalid.message))?;
     }
+    if incoming.display_name != stored.display_name {
+        if let Some(name) = &incoming.display_name {
+            display_name(name).map_err(|invalid| Invalid::config(invalid.message))?;
+        }
+    }
     if incoming.locale != stored.locale {
         locale(&incoming.locale)?;
     }
@@ -374,6 +423,37 @@ pub fn config(incoming: &AppConfig, stored: &AppConfig) -> Result<(), Invalid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_optional_name_is_unset_when_blank_and_checked_otherwise() {
+        assert_eq!(your_name(None).unwrap(), None);
+        assert_eq!(your_name(Some("   ")).unwrap(), None);
+        assert_eq!(your_name(Some(" Anna ")).unwrap().as_deref(), Some("Anna"));
+        assert!(your_name(Some(&"x".repeat(MAX_NAME_CHARS + 1))).is_err());
+    }
+
+    #[test]
+    fn secrets_are_bounded_and_empty_means_remove() {
+        assert_eq!(secret("token", None).unwrap(), None);
+        assert_eq!(secret("token", Some("  ".into())).unwrap(), None);
+        assert_eq!(
+            secret("token", Some("s3cret".into())).unwrap().as_deref(),
+            Some("s3cret")
+        );
+        assert!(secret("token", Some("x".repeat(MAX_SECRET_BYTES))).is_ok());
+        let err = secret("token", Some("x".repeat(MAX_SECRET_BYTES + 1))).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+    }
+
+    #[test]
+    fn relay_addresses_must_be_web_urls() {
+        assert!(relay_url("https://relay.example.com/").is_ok());
+        assert!(relay_url("http://192.168.1.2:3340").is_ok());
+        for bad in ["", "relay.example.com", "socks5://h:1", "https://"] {
+            assert!(relay_url(bad).is_err(), "{bad}");
+        }
+        assert!(relay_url(&format!("https://h/{}", "a".repeat(MAX_URL_BYTES))).is_err());
+    }
 
     fn scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -443,7 +523,7 @@ mod tests {
     fn an_openlist_share_takes_no_password() {
         let now = Utc::now();
         let refused = share_policy(
-            ShareMode::OpenListArchive,
+            ShareMode::CloudArchive,
             None,
             None,
             false,
@@ -625,6 +705,16 @@ mod tests {
         assert!(optional_name(&"x".repeat(MAX_NAME_CHARS + 1)).is_err());
         assert!(clipboard_text("hello").is_ok());
         assert!(clipboard_text(&"x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1)).is_err());
+        assert_eq!(copy_kind(None).unwrap(), CopyKind::Private);
+        assert_eq!(copy_kind(Some("private")).unwrap(), CopyKind::Private);
+        assert_eq!(
+            copy_kind(Some("own_share_link")).unwrap(),
+            CopyKind::OwnShareLink
+        );
+        // Nothing else, not even a near miss: a new caller cannot sync by guessing a name.
+        for other in ["", "share_link", "OWN_SHARE_LINK", "token", "sync"] {
+            assert_eq!(copy_kind(Some(other)).unwrap_err().code, "invalid_input");
+        }
     }
 
     #[test]

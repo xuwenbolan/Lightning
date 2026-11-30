@@ -1,0 +1,108 @@
+{
+ "start": {
+  "connected": [
+   {
+    "socket": 5,
+    "local_host": "127.0.0.1",
+    "local_port": 33304,
+    "remote_host": "127.0.0.1",
+    "remote_port": 5299
+   }
+  ],
+  "version": "iperf 3.18",
+  "system_info": "Linux bench-host 6.12.0 x86_64",
+  "timestamp": {
+   "time": "Sun, 29 Nov 2026 15:00:00 GMT",
+   "timesecs": 1795964400
+  },
+  "connecting_to": {
+   "host": "127.0.0.1",
+   "port": 5299
+  },
+  "target_bitrate": 50000000,
+  "fq_rate": 0,
+  "sock_bufsize": 0,
+  "sndbuf_actual": 212992,
+  "rcvbuf_actual": 212992,
+  "test_start": {
+   "protocol": "UDP",
+   "num_streams": 1,
+   "blksize": 32768,
+   "omit": 0,
+   "duration": 2,
+   "bytes": 0,
+   "blocks": 0,
+   "reverse": 0,
+   "tos": 0,
+   "target_bitrate": 50000000,
+   "bidir": 0,
+   "fqrate": 0,
+   "interval": 1
+  }
+ },
+ "intervals": [],
+ "end": {
+  "streams": [
+   {
+    "udp": {
+     "socket": 5,
+     "start": 0,
+     "end": 2.008417,
+     "seconds": 2.008417,
+     "bytes": 12517376,
+     "bits_per_second": 49859669.58057017,
+     "jitter_ms": 0.0241466861385649,
+     "lost_packets": 0,
+     "packets": 382,
+     "lost_percent": 0,
+     "out_of_order": 0,
+     "sender": true
+    }
+   }
+  ],
+  "sum": {
+   "start": 0,
+   "end": 2.008622,
+   "seconds": 2.008622,
+   "bytes": 12517376,
+   "bits_per_second": 49859669.58057017,
+   "jitter_ms": 0.0241466861385649,
+   "lost_packets": 0,
+   "packets": 382,
+   "lost_percent": 0,
+   "sender": true
+  },
+  "sum_sent": {
+   "start": 0,
+   "end": 2.008417,
+   "seconds": 2.008417,
+   "bytes": 12517376,
+   "bits_per_second": 49859669.58057017,
+   "jitter_ms": 0,
+   "lost_packets": 0,
+   "packets": 382,
+   "lost_percent": 0,
+   "sender": true
+  },
+  "sum_received": {
+   "start": 0,
+   "end": 2.008622,
+   "seconds": 2.008622,
+   "bytes": 12517376,
+   "bits_per_second": 49854580.90173263,
+   "jitter_ms": 0.0241466861385649,
+   "lost_packets": 0,
+   "packets": 382,
+   "lost_percent": 0,
+   "sender": false
+  },
+  "cpu_utilization_percent": {
+   "host_total": 1.9980777280756725,
+   "host_user": 0.5794191473614055,
+   "host_system": 1.4187581287165625,
+   "remote_total": 0.7794367305078586,
+   "remote_user": 0.7795363008617815,
+   "remote_system": 0
+  }
+ }
+}

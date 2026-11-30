@@ -1,0 +1,41 @@
+@layer components {
+  /* Tray / menu-bar popup: the window material shows through, like a native menu-bar extra. */
+  .lt-popup {
+    flex-direction: column;
+    background: var(--paper);
+  }
+  html[data-material="native"] .lt-popup {
+    background: transparent;
+  }
+  .lt-popup .lt-actionbar {
+    padding: 7px 10px;
+  }
+  /* Quick Send: the content scrolls and the bar with the default button stays pinned, whatever
+     the number of files and devices in the fixed-size window. */
+  .lt-popup-body {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+    overflow-y: auto;
+    padding: 16px 16px 12px;
+  }
+  /* Sections keep their height and the body scrolls, rather than each one being squeezed. */
+  .lt-popup-body > * {
+    flex-shrink: 0;
+  }
+  /* With nothing chosen yet the whole body is the drop target. */
+  .lt-popup-body > .lt-drop {
+    flex: 1 0 auto;
+  }
+  .lt-popup-body + .lt-actionbar {
+    padding: 10px 16px;
+  }
+  .lt-popup .lt-filelist {
+    max-height: 112px;
+  }
+  /* Three tiles per row in the 440px window. */
+  .lt-popup .lt-tiles {
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  }
+}

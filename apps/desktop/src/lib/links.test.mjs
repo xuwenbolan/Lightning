@@ -1,5 +1,6 @@
 // Run with: node --test "src/**/*.test.mjs"   (Node 22.18+; no dependencies)
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   extractDeviceCode,
@@ -74,6 +75,21 @@ test("OpenList tickets say their name and size", () => {
     totalBytes: 12,
     requiresPassword: false,
   });
+});
+
+test("cloud tickets of this version read like the old ones", () => {
+  const encrypted = encode({
+    kind: "cloud",
+    share_id: "x",
+    file_name: "a.txt",
+    total_bytes: 3,
+    source: { via: "own_backend", backend_fp: "f", remote_path: "x.lenc" },
+    key_b64: "k",
+  });
+  assert.equal(inspectTicket(encrypted)?.kind, "open_list_e2ee");
+  assert.equal(inspectTicket(encrypted)?.totalBytes, 3);
+  const plain = encode({ kind: "cloud", share_id: "x", file_name: "a.txt", source: { via: "link", parts: ["u"] } });
+  assert.equal(inspectTicket(plain)?.kind, "open_list_direct");
 });
 
 test("names in a ticket are read as UTF-8", () => {
@@ -160,6 +176,24 @@ test("a compact (v3) link is a share link too, in any case", () => {
   assert.equal(inspectTicket(compact(0b01)).folder, true);
   // A newer format is not previewed (the core says what it is).
   assert.equal(inspectTicket("lightning://v3/aeaa"), null);
+});
+
+test("a v3 cloud link (format 2) is previewed from the ticket in it", () => {
+  // The link `lightning-proto` writes and keeps decoding (tests/cloud_link_format.rs).
+  const link = readFileSync(
+    new URL("../../../../crates/lightning-proto/tests/fixtures/cloud/v3_e2ee_link.txt", import.meta.url),
+    "utf8",
+  ).trim();
+  assert.equal(extractShareLink(`here: ${link}.`), link);
+  assert.deepEqual(inspectTicket(link), {
+    kind: "open_list_e2ee",
+    name: "photos.zip",
+    folder: false,
+    totalBytes: 3 * 2 ** 30,
+    requiresPassword: false,
+  });
+  // Cut short: no preview (the core says the link is damaged).
+  assert.equal(inspectTicket(link.slice(0, -40)), null);
 });
 
 test("an invite is found in text, and is what the pairing field takes before a device code", () => {

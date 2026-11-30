@@ -1,0 +1,224 @@
+/* Tailwind 4's preflight differs from the Tailwind 3 one this design was drawn against in a few
+   defaults the .lt-* classes rely on without restating them. These put the old ones back, in
+   the base layer so every rule below still overrides them. */
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: #e5e7eb;
+  }
+  /* No native search-field chrome; the focus ring sits inside the field. */
+  input[type="search"] {
+    -webkit-appearance: textfield;
+    appearance: textfield;
+    outline-offset: -2px;
+  }
+  /* The universal `padding: 0` would also strip the menu items of a native <select>. */
+  option {
+    padding: revert;
+  }
+}
+
+/*
+ * Design language — "Apple-inspired native productivity".
+ *  - Neutral system grays; one restrained electric-blue accent, reserved for the default action,
+ *    selection, focus and drop targets. Status colours (ok / danger) only for status.
+ *  - Structure and control anatomy follow each platform's own guidelines (macOS HIG / Fluent).
+ *    `data-platform` on <html> (set in main.tsx) switches metrics between macOS (default) and
+ *    the Windows 11 skin. Light/dark follows the system unless the user overrides it.
+ */
+
+@layer base {
+  :root {
+    color-scheme: light;
+
+    /* Semantic tokens (macOS labelColor / separatorColor / fill colours, approximated).
+       --label-2 is the faintest level that still carries information (secondary text, hints,
+       placeholders, icon buttons): it holds 4.5:1 on every surface. --label-3 is for decoration
+       and disabled content only. The ratios are pinned by src/lib/tokens.test.mjs. */
+    --ink: 0 0 0;
+    --label: rgb(var(--ink) / 0.86);
+    --label-2: rgb(var(--ink) / 0.58);
+    --label-3: rgb(var(--ink) / 0.28);
+    --hair: rgb(var(--ink) / 0.09);
+    --fill-1: rgb(var(--ink) / 0.04);
+    --fill-2: rgb(var(--ink) / 0.075);
+    --paper: #f7f7f8;
+    --sidebar-solid: #ececee;
+    --surface: #ffffff;
+    --surface-shadow: 0 1px 1px rgb(0 0 0 / 0.03);
+    --control: #ffffff;
+    --control-edge: 0 0 0 0.5px rgb(0 0 0 / 0.14), 0 0.5px 1.5px rgb(0 0 0 / 0.12);
+
+    /* Accent: electric blue. `--tint` is the accent as a mark on the window (selection glyph,
+       focus line, drop-target edge); `--tint-fill` is the accent under white content (default
+       button, switch); `--tint-soft` is the tinted fill for drop targets. */
+    --tint-rgb: 31 107 255;
+    --tint: rgb(var(--tint-rgb));
+    --tint-fill: var(--tint);
+    --tint-soft: rgb(var(--tint-rgb) / 0.1);
+    --on-tint: #ffffff;
+    /* Focus ring: a solid accent line (3:1 against every surface) inside a soft halo. The inset
+       form is for rows that sit in a clipping group. */
+    --focus: 0 0 0 1px var(--tint), 0 0 0 3.5px rgb(var(--tint-rgb) / 0.35);
+    --focus-inset: inset 0 0 0 1px var(--tint), inset 0 0 0 3.5px rgb(var(--tint-rgb) / 0.35);
+    /* Status colours. `--ok` / `--danger` draw dots and glyphs; text uses `--ok-text`; `--on-ok`
+       is the glyph on an `--ok` fill. */
+    --ok: #20904c;
+    --ok-text: #18763e;
+    --on-ok: #ffffff;
+    --danger: #c22d27;
+    /* A person's monogram: a neutral disc, so colour keeps its one meaning. */
+    --avatar-bg: rgb(var(--ink) / 0.1);
+    --avatar-fg: var(--label);
+
+    /* Codes, keys, IDs and paths that are meant to be compared character by character. */
+    --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
+    /* Motion: short, interruptible, ease-out. Disabled entirely under Reduce Motion. */
+    --ease-out: cubic-bezier(0.25, 0.9, 0.3, 1);
+    --dur-fast: 120ms;
+    --dur: 200ms;
+    /* A sheet or the request bar coming in; every exit is quicker than its entrance. */
+    --dur-sheet: 220ms;
+    --dur-exit: 150ms;
+
+    /* The count badge, and the request bar, the one tinted surface (it is status). The bar's
+       tint is a layer over --paper. */
+    --badge-bg: var(--tint-fill);
+    --badge-fg: var(--on-tint);
+    --request-bg: rgb(var(--tint-rgb) / 0.07);
+
+    /* Metrics — macOS. */
+    --fs: 13px;
+    --fs-small: 11px;
+    --fs-title: 15px;
+    --row-h: 36px;
+    --row-px: 12px;
+    --sep-inset: 12px;
+    --ctl-h: 24px;
+    --ctl-h-lg: 28px;
+    --nav-h: 28px;
+    --toolbar-h: 52px;
+    --r-group: 8px;
+    --r-ctl: 6px;
+    --hl: 0.5px;
+  }
+
+  .dark {
+    color-scheme: dark;
+
+    --ink: 255 255 255;
+    --label: rgb(var(--ink) / 0.88);
+    --label-2: rgb(var(--ink) / 0.58);
+    --label-3: rgb(var(--ink) / 0.27);
+    --fill-1: rgb(var(--ink) / 0.05);
+    --fill-2: rgb(var(--ink) / 0.1);
+    --paper: #1d1d1f;
+    --sidebar-solid: #262628;
+    --surface: rgb(255 255 255 / 0.045);
+    --surface-shadow: none;
+    --control: rgb(255 255 255 / 0.12);
+    --control-edge: 0 0 0 0.5px rgb(255 255 255 / 0.08), 0 0.5px 1px rgb(0 0 0 / 0.4);
+
+    /* A lighter accent for marks on dark surfaces, a deeper one under white labels. */
+    --tint-rgb: 66 135 255;
+    --tint-fill: #2a6cf0;
+    --tint-soft: rgb(var(--tint-rgb) / 0.16);
+    --request-bg: rgb(var(--tint-rgb) / 0.12);
+    --focus: 0 0 0 1px var(--tint), 0 0 0 3.5px rgb(var(--tint-rgb) / 0.5);
+    --focus-inset: inset 0 0 0 1px var(--tint), inset 0 0 0 3.5px rgb(var(--tint-rgb) / 0.5);
+    --ok: #3cc472;
+    --ok-text: #3cc472;
+    /* The dark theme's green is light, so the glyph on it turns dark. */
+    --on-ok: #0d2b18;
+    /* Light enough to label a push button, the lightest surface text sits on in this theme. */
+    --danger: #ff8d86;
+    --avatar-bg: rgb(var(--ink) / 0.16);
+  }
+
+  /* Metrics — Windows 11 (also used for Linux dev builds). */
+  html[data-platform="windows"] {
+    --fs: 14px;
+    --fs-small: 12px;
+    --fs-title: 20px;
+    --row-h: 48px;
+    --row-px: 16px;
+    --sep-inset: 0px;
+    --ctl-h: 32px;
+    --ctl-h-lg: 32px;
+    --nav-h: 36px;
+    --toolbar-h: 60px;
+    --r-group: 6px;
+    --r-ctl: 4px;
+    --hl: 1px;
+    --paper: #f3f3f3;
+    --sidebar-solid: #f3f3f3;
+    --surface: rgb(255 255 255 / 0.72);
+    --surface-shadow: none;
+    --control: rgb(255 255 255 / 0.75);
+    --control-edge: 0 0 0 1px rgb(var(--ink) / 0.07), 0 1px 0 0 rgb(var(--ink) / 0.14);
+    /* Fluent text box: a hairline frame with a stronger bottom line that turns accent on focus. */
+    --textbox-edge: inset 0 0 0 1px rgb(var(--ink) / 0.07), inset 0 -1px 0 0 rgb(var(--ink) / 0.45);
+    --textbox-edge-focus: inset 0 0 0 1px rgb(var(--ink) / 0.07), inset 0 -2px 0 0 var(--tint);
+    /* Fluent focus visual: a 2px ink ring around a 1px gap line, not an accent halo. */
+    --focus: 0 0 0 1px #fff, 0 0 0 3px rgb(0 0 0 / 0.9);
+    --focus-inset: inset 0 0 0 2px rgb(0 0 0 / 0.9), inset 0 0 0 3px #fff;
+  }
+  html[data-platform="windows"].dark {
+    --paper: #202020;
+    --sidebar-solid: #202020;
+    --surface: rgb(255 255 255 / 0.05);
+    --control: rgb(255 255 255 / 0.07);
+    --control-edge: 0 0 0 1px rgb(255 255 255 / 0.07);
+    --focus: 0 0 0 1px rgb(0 0 0 / 0.6), 0 0 0 3px #fff;
+    --focus-inset: inset 0 0 0 2px #fff, inset 0 0 0 3px rgb(0 0 0 / 0.6);
+  }
+
+  *,
+  ::before,
+  ::after {
+    border-color: var(--hair);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overscroll-behavior: none;
+  }
+
+  body {
+    font-family:
+      -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI",
+      "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    color: var(--label);
+    /* Behave like an app, not a document: no I-beam over labels, no accidental selection. */
+    cursor: default;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  /* Native controls keep the arrow, not the web's pointing hand (which older preflights and
+     some user agents give buttons and labels). */
+  button,
+  [role="button"],
+  summary,
+  select,
+  label {
+    cursor: default;
+  }
+
+  html[data-platform="macos"] body {
+    -webkit-font-smoothing: antialiased;
+  }
+
+  input,
+  textarea,
+  .lt-selectable {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+}

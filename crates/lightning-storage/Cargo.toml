@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 lightning-proto.workspace = true
 lightning-crypto.workspace = true
+lightning-netenv.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true
@@ -16,6 +17,8 @@ futures.workspace = true
 bytes.workspace = true
 rusqlite.workspace = true
 reqwest.workspace = true
+# Only to install the process-wide TLS provider reqwest uses (see `http_client_builder`).
+rustls.workspace = true
 zip.workspace = true
 walkdir.workspace = true
 fs4.workspace = true

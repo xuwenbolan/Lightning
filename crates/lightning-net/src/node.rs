@@ -4,9 +4,11 @@ use crate::control::{
     LightningControlProtocol, PingReply,
 };
 use crate::lan::LanDiscovery;
+use crate::proxy::EndpointProxy;
+use crate::transport::{RelayChoice, TransportTuning};
 use iroh::{
     address_lookup::MemoryLookup,
-    endpoint::{presets, Connection, TransportAddrUsage},
+    endpoint::{presets, TransportAddrUsage},
     protocol::Router,
     Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
@@ -21,7 +23,6 @@ use iroh_blobs::{
     Hash,
 };
 use lightning_proto::{ChannelKind, ControlMessage, CONTROL_ALPN};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -33,6 +34,7 @@ pub use crate::authorizer::DataAccessAuthorizer;
 pub use crate::download::DownloadedContent;
 pub use crate::error::NetError;
 use crate::error::NetStage;
+pub use crate::route::{classify_connection, connection_on_lan};
 pub use crate::seed::SeededContent;
 
 /// How often the blob store looks for content that no share and no running download holds
@@ -67,12 +69,16 @@ pub enum StoreConfig {
 }
 
 pub enum DiscoveryConfig {
-    /// Production: N0 preset (DNS + pkarr + Relay), with optional custom Relay URL, plus the
+    /// Production: N0 preset (DNS + pkarr + Relay), with the relays `relays` names, plus the
     /// node's own address hints (remembered addresses, and with `lan_discovery` what mDNS
     /// hears on the local network; see `lan.rs`).
     Production {
-        custom_relay_url: Option<String>,
+        relays: RelayChoice,
         lan_discovery: bool,
+        /// The service's network environment: iroh's HTTP(S) traffic follows its relay
+        /// route through the relay tunnel, and its `p2p_direct` switch (read at start)
+        /// decides whether direct UDP paths are tried. `None`: always direct (see `proxy.rs`).
+        net: Option<lightning_netenv::NetEnv>,
     },
     /// Offline / unit test loopback with explicit MemoryLookup, which is also where the
     /// node's address hints go.
@@ -93,6 +99,11 @@ pub struct P2pNode {
     /// connections, or heard on the local network. iroh asks it next to its other lookups.
     hints: MemoryLookup,
     lan: Option<LanDiscovery>,
+    /// The relay tunnel the endpoint was built with; lives as long as the node.
+    pub(crate) endpoint_proxy: EndpointProxy,
+    /// Every path counts as off the local network for what this node sends (tests only:
+    /// in-process nodes always talk over loopback, which is the LAN).
+    off_lan: AtomicBool,
 }
 
 /// The endpoint of a [`DiscoveryConfig::LocalLoopback`] node: no relay, addresses only from
@@ -106,12 +117,23 @@ pub struct P2pNode {
 /// socket bound to 127.0.0.1 can reach those on Linux (they are delivered over `lo`) but
 /// not on macOS, where sending to them from a loopback-bound socket fails
 /// (`EADDRNOTAVAIL`): the connection comes up and then its packets stop going anywhere.
+#[cfg(test)]
 pub(crate) async fn bind_loopback(
     secret_key: SecretKey,
     lookup: MemoryLookup,
 ) -> Result<Endpoint, NetError> {
+    bind_loopback_tuned(secret_key, lookup, &TransportTuning::default()).await
+}
+
+/// The loopback endpoint above, its QUIC connections tuned as `tuning` says.
+pub(crate) async fn bind_loopback_tuned(
+    secret_key: SecretKey,
+    lookup: MemoryLookup,
+    tuning: &TransportTuning,
+) -> Result<Endpoint, NetError> {
     Endpoint::builder(presets::Minimal)
         .secret_key(secret_key)
+        .transport_config(tuning.quic_config())
         .relay_mode(RelayMode::Disabled)
         .address_lookup(lookup)
         .clear_ip_transports()
@@ -143,12 +165,33 @@ struct Dialable {
 }
 
 impl P2pNode {
+    /// [`start_tuned`](Self::start_tuned) with the default [`TransportTuning`].
     pub async fn start(
         secret_key: SecretKey,
         store_cfg: StoreConfig,
         discovery: DiscoveryConfig,
         delegate: Arc<dyn ControlDelegate>,
         authorizer: Arc<DataAccessAuthorizer>,
+    ) -> Result<Self, NetError> {
+        Self::start_tuned(
+            secret_key,
+            store_cfg,
+            discovery,
+            delegate,
+            authorizer,
+            TransportTuning::default(),
+        )
+        .await
+    }
+
+    /// Start the node, its endpoint's QUIC connections tuned as `tuning` says.
+    pub async fn start_tuned(
+        secret_key: SecretKey,
+        store_cfg: StoreConfig,
+        discovery: DiscoveryConfig,
+        delegate: Arc<dyn ControlDelegate>,
+        authorizer: Arc<DataAccessAuthorizer>,
+        tuning: TransportTuning,
     ) -> Result<Self, NetError> {
         // The store first: a second instance on the same data directory stops here, before
         // it has put a second endpoint with this node's identity on the network.
@@ -178,28 +221,32 @@ impl P2pNode {
         // What the local network announces is kept apart from the remembered addresses: it
         // replaces itself with every announcement and is bounded (`lan.rs`).
         let lan_hints = lan_discovery.then(|| MemoryLookup::with_provenance("lightning-lan"));
+        let mut endpoint_proxy = EndpointProxy::none();
         let endpoint = match discovery {
-            DiscoveryConfig::Production {
-                custom_relay_url, ..
-            } => {
+            DiscoveryConfig::Production { relays, net, .. } => {
                 let mut builder = Endpoint::builder(presets::N0)
                     .secret_key(secret_key)
+                    .transport_config(tuning.quic_config())
                     .address_lookup(hints.clone());
                 if let Some(lan_hints) = &lan_hints {
                     builder = builder.address_lookup(lan_hints.clone());
                 }
-                if let Some(url_str) = custom_relay_url {
-                    let relay_url: RelayUrl = url_str
-                        .parse()
-                        .map_err(|e| NetError::Iroh(format!("invalid relay url: {e}")))?;
-                    builder = builder.relay_mode(RelayMode::Custom(relay_url.into()));
+                if relays != RelayChoice::Default {
+                    let mode = relays
+                        .relay_mode()
+                        .map_err(|e| NetError::Iroh(e.to_string()))?;
+                    builder = builder.relay_mode(mode);
                 }
+                let (builder, applied) = crate::proxy::apply(builder, net.as_ref()).await?;
+                endpoint_proxy = applied;
                 builder
                     .bind()
                     .await
                     .map_err(|e| NetError::Iroh(e.to_string()))?
             }
-            DiscoveryConfig::LocalLoopback(lookup) => bind_loopback(secret_key, lookup).await?,
+            DiscoveryConfig::LocalLoopback(lookup) => {
+                bind_loopback_tuned(secret_key, lookup, &tuning).await?
+            }
         };
 
         let lan = lan_hints.and_then(|lan_hints| LanDiscovery::start(&endpoint, lan_hints));
@@ -233,6 +280,8 @@ impl P2pNode {
             },
             hints,
             lan,
+            endpoint_proxy,
+            off_lan: AtomicBool::new(false),
         })
     }
 
@@ -249,7 +298,7 @@ impl P2pNode {
     }
 
     pub fn endpoint_addr(&self) -> EndpointAddr {
-        self.router.endpoint().addr()
+        crate::proxy::without_fake_ips(self.router.endpoint().addr())
     }
 
     /// Where `node_id` can be reached, as far as this node knows from talking to it lately:
@@ -266,6 +315,7 @@ impl P2pNode {
         addrs.sort_by_key(|addr| !matches!(addr.usage(), TransportAddrUsage::Active));
         for addr in addrs {
             match addr.into_addr() {
+                TransportAddr::Ip(socket) if lightning_netenv::is_fake_ip(socket.ip()) => {}
                 TransportAddr::Ip(socket) if known.direct.len() < MAX_REMEMBERED_ADDRS => {
                     known.direct.push(socket)
                 }
@@ -283,6 +333,7 @@ impl P2pNode {
         let Ok(id) = node_id.parse::<iroh::EndpointId>() else {
             return false;
         };
+        let addr = &crate::proxy::peer_addr_without_fake_ips(addr);
         let mut hint = EndpointAddr::new(id);
         if let Some(relay) = addr
             .relay_url
@@ -309,7 +360,7 @@ impl P2pNode {
     /// the local network where that can be had within [`ONLINE_WAIT`].
     pub(crate) async fn ticket_addr(&self) -> EndpointAddr {
         self.wait_until_dialable().await;
-        self.router.endpoint().addr()
+        crate::proxy::without_fake_ips(self.router.endpoint().addr())
     }
 
     async fn wait_until_dialable(&self) {
@@ -374,15 +425,29 @@ impl P2pNode {
         node_id: &str,
         msg: &ControlMessage,
     ) -> Result<ControlMessage, NetError> {
+        let lan_check: fn(&iroh::endpoint::Connection) -> bool =
+            if self.off_lan.load(Ordering::SeqCst) {
+                |_| false
+            } else {
+                connection_on_lan
+            };
         send_control_request_on_lan(
             self.router.endpoint(),
             addr_for_node(node_id)?,
             msg,
             ControlTimeouts::default(),
-            connection_on_lan,
+            lan_check,
         )
         .await
         .map_err(|err| NetError::Other(err.into()))
+    }
+
+    /// For tests of what depends on the local network: from now on (`true`)
+    /// [`send_control_to_node_on_lan`](Self::send_control_to_node_on_lan) takes every path
+    /// for one off the LAN and sends nothing. In-process nodes are always on loopback.
+    #[doc(hidden)]
+    pub fn treat_paths_as_off_lan(&self, off: bool) {
+        self.off_lan.store(off, Ordering::SeqCst);
     }
 
     /// Check that a peer is reachable and how: LAN, direct over the internet, or via relay.
@@ -629,138 +694,6 @@ pub(crate) fn addr_for_node(node_id: &str) -> Result<EndpointAddr, NetError> {
     Ok(EndpointAddr::from(id))
 }
 
-/// Inspect active `iroh` QUIC paths to classify LAN Direct vs Public P2P Direct vs Relay.
-pub fn classify_connection(conn: &Connection) -> (ChannelKind, Option<u32>) {
-    let paths = conn.paths();
-    let selected = paths
-        .iter()
-        .find(|p| p.is_selected())
-        .or_else(|| paths.iter().next());
-
-    let Some(path) = selected else {
-        return (ChannelKind::Unknown, None);
-    };
-
-    let rtt_ms = Some(path.rtt().as_millis().min(u32::MAX as u128) as u32);
-
-    if path.is_relay() {
-        return (ChannelKind::Relay, rtt_ms);
-    }
-
-    if let TransportAddr::Ip(sock_addr) = path.remote_addr() {
-        if is_local_ip(sock_addr.ip()) || on_own_subnet(sock_addr.ip()) {
-            return (ChannelKind::LanDirect, rtt_ms);
-        }
-        return (ChannelKind::P2pDirect, rtt_ms);
-    }
-
-    (ChannelKind::Unknown, rtt_ms)
-}
-
-/// Whether `conn` runs, right now, over a direct path to an address on the local network:
-/// the only way the clipboard may travel ("剪贴板只在同一局域网内生效").
-///
-/// Stricter than [`ChannelKind::LanDirect`]: only the selected path counts (never the first
-/// one listed when none is selected), and the shared address space 100.64.0.0/10 does not
-/// count, since that is a VPN overlay (Tailscale, ZeroTier) or a carrier's network, not the
-/// room the user is in.
-pub fn connection_on_lan(conn: &Connection) -> bool {
-    let paths = conn.paths();
-    let Some(path) = paths.iter().find(|p| p.is_selected()) else {
-        return false;
-    };
-    match path.remote_addr() {
-        TransportAddr::Ip(addr) if !path.is_relay() => is_lan_address(addr.ip(), on_own_subnet),
-        _ => false,
-    }
-}
-
-/// Whether a direct path to `ip` stays on the local network: loopback, private and
-/// link-local IPv4, IPv6 unique-local and link-local, or an address in the subnet of one of
-/// this machine's interfaces (`on_subnet`, injectable for tests). Never the shared
-/// 100.64.0.0/10 space, whatever an interface claims.
-pub(crate) fn is_lan_address(ip: IpAddr, on_subnet: impl Fn(IpAddr) -> bool) -> bool {
-    // An IPv4 peer seen on a dual-stack socket.
-    let ip = ip.to_canonical();
-    if let IpAddr::V4(v4) = ip {
-        let [a, b, ..] = v4.octets();
-        if a == 100 && (b & 0xc0) == 64 {
-            return false;
-        }
-    }
-    is_local_ip(ip) || on_subnet(ip)
-}
-
-fn is_local_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                // 100.64.0.0/10 (RFC 6598 shared/CGNAT space): Tailscale / ZeroTier overlays
-                // and carrier-internal networks, never the public internet. Tailscale's IPv6
-                // (fd7a::/48) already counts as local via the ULA check below.
-                || (a == 100 && (b & 0xc0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
-    }
-}
-
-/// Whether `ip` is in the subnet of one of this machine's interfaces: the same LAN, also for
-/// global IPv6 addresses (a home network hands every device one), which [`is_local_ip`]
-/// cannot tell from the internet.
-fn on_own_subnet(ip: IpAddr) -> bool {
-    /// Interfaces change rarely, and paths are classified several times a second.
-    const FRESH_FOR: Duration = Duration::from_secs(30);
-    /// Each interface's address and prefix length, and when they were read.
-    type Subnets = Option<(Instant, Vec<(IpAddr, u8)>)>;
-    static SUBNETS: Mutex<Subnets> = Mutex::new(None);
-
-    let mut cached = SUBNETS.lock().unwrap_or_else(PoisonError::into_inner);
-    if cached
-        .as_ref()
-        .is_none_or(|(at, _)| at.elapsed() >= FRESH_FOR)
-    {
-        let subnets = if_addrs::get_if_addrs()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|interface| !interface.is_loopback())
-            .map(|interface| match interface.addr {
-                if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
-                if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
-            })
-            .collect();
-        *cached = Some((Instant::now(), subnets));
-    }
-    let subnets = cached
-        .as_ref()
-        .map(|(_, s)| s.as_slice())
-        .unwrap_or_default();
-    subnets
-        .iter()
-        .any(|(own, prefix)| same_subnet(*own, *prefix, ip))
-}
-
-fn same_subnet(own: IpAddr, prefix: u8, other: IpAddr) -> bool {
-    match (own, other) {
-        // A prefix this short is no LAN, whatever an interface claims.
-        (IpAddr::V4(own), IpAddr::V4(other)) if (8..=32).contains(&prefix) => {
-            let mask = u32::MAX << (32 - u32::from(prefix));
-            u32::from(own) & mask == u32::from(other) & mask
-        }
-        (IpAddr::V6(own), IpAddr::V6(other)) if (32..=128).contains(&prefix) => {
-            let mask = u128::MAX << (128 - u32::from(prefix));
-            u128::from(own) & mask == u128::from(other) & mask
-        }
-        _ => false,
-    }
-}
-
 /// This device's identity: the key in `path`, or a new one when there is no file yet.
 ///
 /// A file that is there but does not hold a key is an error ([`NetError::KeyDamaged`]),
@@ -876,95 +809,6 @@ fn restrict_to_owner(_path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
-
-    #[test]
-    fn local_ip_classification() {
-        let local = |s: &str| is_local_ip(s.parse().unwrap());
-        for ip in [
-            "127.0.0.1",
-            "192.168.0.60",
-            "10.1.2.3",
-            "172.17.0.1",
-            "169.254.1.1",
-            "100.64.0.1",
-            "100.109.120.90", // Tailscale
-            "100.127.255.254",
-            "::1",
-            "fe80::1",
-            "fd7a:115c:a1e0::1", // Tailscale IPv6 (ULA)
-        ] {
-            assert!(local(ip), "{ip} should be local");
-        }
-        for ip in [
-            "8.8.8.8",
-            "100.63.255.255",
-            "100.128.0.1",
-            "2001:4860::8888",
-        ] {
-            assert!(!local(ip), "{ip} should be public");
-        }
-    }
-
-    #[test]
-    fn only_local_network_addresses_carry_the_clipboard() {
-        let no_subnet = |_: IpAddr| false;
-        let lan = |s: &str| is_lan_address(s.parse().unwrap(), no_subnet);
-        for ip in [
-            "127.0.0.1",
-            "192.168.1.20",
-            "10.0.0.5",
-            "172.16.4.4",
-            "169.254.10.10",
-            "::1",
-            "fe80::1",
-            "fd12:3456::1",
-            "::ffff:192.168.1.20", // IPv4 on a dual-stack socket
-        ] {
-            assert!(lan(ip), "{ip} is on the local network");
-        }
-        for ip in [
-            "8.8.8.8",
-            "1.1.1.1",
-            "100.64.0.1",     // carrier-grade NAT
-            "100.109.120.90", // Tailscale
-            "2001:4860::8888",
-            "::ffff:8.8.8.8",
-        ] {
-            assert!(!lan(ip), "{ip} is not the local network");
-        }
-        // A global address is on the LAN when it is in one of this machine's subnets...
-        let home = |ip: IpAddr| ip.to_string().starts_with("2001:db8:1:2:");
-        assert!(is_lan_address("2001:db8:1:2::10".parse().unwrap(), home));
-        assert!(!is_lan_address("2001:db8:9::10".parse().unwrap(), home));
-        // ...but the shared space is never, whatever an interface claims.
-        assert!(!is_lan_address("100.64.0.9".parse().unwrap(), |_| true));
-    }
-
-    #[test]
-    fn a_peer_in_one_of_our_subnets_is_on_the_lan() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        // A home network's global IPv6 prefix: same /64 is the same LAN.
-        assert!(same_subnet(
-            ip("2001:db8:1:2::10"),
-            64,
-            ip("2001:db8:1:2::99")
-        ));
-        assert!(!same_subnet(
-            ip("2001:db8:1:2::10"),
-            64,
-            ip("2001:db8:1:3::99")
-        ));
-        assert!(same_subnet(ip("203.0.113.10"), 24, ip("203.0.113.77")));
-        assert!(!same_subnet(ip("203.0.113.10"), 24, ip("203.0.114.77")));
-        // Never across families, and never for a prefix that would take in the world.
-        assert!(!same_subnet(
-            ip("203.0.113.10"),
-            24,
-            ip("::ffff:203.0.113.77")
-        ));
-        assert!(!same_subnet(ip("203.0.113.10"), 0, ip("8.8.8.8")));
-        assert!(!same_subnet(ip("2001:db8::1"), 0, ip("2001:4860::8888")));
-    }
 
     #[test]
     fn the_node_key_is_created_once_and_read_back() {

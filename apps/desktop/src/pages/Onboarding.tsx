@@ -17,6 +17,7 @@ import { api, type AppConfig, type HotkeyConfig, type LocaleSetting } from "@/li
 import { dictionaries, resolveLocale } from "@/lib/i18n";
 import { isImeEnter, isMac, keyLabel } from "@/lib/utils";
 import { cleanDeviceName, DEVICE_NAME_MAX } from "@/lib/validate";
+import { answerNameNotice } from "@/lib/notices";
 
 /**
  * First launch: one short page, like a system setup sheet. Every choice has a sensible
@@ -31,6 +32,9 @@ export function Onboarding({
 }) {
   const [locale, setLocale] = useState<LocaleSetting>(config.locale);
   const [deviceName, setDeviceName] = useState(config.device_name);
+  const [displayName, setDisplayName] = useState(config.display_name ?? "");
+  // On for new installs (people know who sent the files).
+  const [shareIdentity, setShareIdentity] = useState(config.privacy.share_identity);
   const [autostart, setAutostart] = useState(true);
   const [shortcuts, setShortcuts] = useState<HotkeyConfig>(config.shortcuts);
   const [telemetryEnabled, setTelemetryEnabled] = useState(config.telemetry.enabled);
@@ -57,7 +61,12 @@ export function Onboarding({
         shortcuts,
         telemetry_enabled: telemetryEnabled,
         autostart,
+        // Blank: not set, people see the device name.
+        display_name: cleanDeviceName(displayName),
+        share_identity: shareIdentity,
       });
+      // Asked here already: the "add your name" notice is for those who upgraded.
+      answerNameNotice(typeof window !== "undefined" ? window.localStorage : undefined);
       onDone(updated);
     } catch (error) {
       setProblem(toProblem(error));
@@ -79,12 +88,25 @@ export function Onboarding({
             <p>{t.onboardingSubtitle}</p>
           </header>
 
-          <Section title={t.onboardingDevice}>
+          <Section title={t.sectionYou} note={t.nameNote}>
             <Group>
-              <Row label={t.deviceName}>
+              <Row label={<label htmlFor="onboard-display-name">{t.yourName}</label>}>
                 <Field
+                  id="onboard-display-name"
                   width="md"
-                  aria-label={t.deviceName}
+                  maxLength={DEVICE_NAME_MAX}
+                  value={displayName}
+                  placeholder={t.yourNamePlaceholder}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && isImeEnter(e)) e.preventDefault();
+                  }}
+                />
+              </Row>
+              <Row label={<label htmlFor="onboard-device-name">{t.deviceName}</label>}>
+                <Field
+                  id="onboard-device-name"
+                  width="md"
                   maxLength={DEVICE_NAME_MAX}
                   value={deviceName}
                   placeholder={config.device_name}
@@ -95,6 +117,18 @@ export function Onboarding({
                   }}
                 />
               </Row>
+              <Row label={t.showNameToOthers}>
+                <Toggle
+                  label={t.showNameToOthers}
+                  checked={shareIdentity}
+                  onChange={setShareIdentity}
+                />
+              </Row>
+            </Group>
+          </Section>
+
+          <Section title={t.onboardingDevice}>
+            <Group>
               <Row label={t.settingsLanguage}>
                 <Select
                   aria-label={t.settingsLanguage}
@@ -138,17 +172,20 @@ export function Onboarding({
             </Group>
           </Section>
 
-          <Section title={t.onboardingPrivacy} note={t.telemetryDesc}>
-            <Group>
-              <Row label={t.settingsTelemetry}>
-                <Toggle
-                  label={t.settingsTelemetry}
-                  checked={telemetryEnabled}
-                  onChange={setTelemetryEnabled}
-                />
-              </Row>
-            </Group>
-          </Section>
+          {/* No built-in statistics server: without one the switch would do nothing. */}
+          {(config.telemetry.endpoint_url ?? "").trim() !== "" && (
+            <Section title={t.onboardingPrivacy} note={t.telemetryDesc}>
+              <Group>
+                <Row label={t.settingsTelemetry}>
+                  <Toggle
+                    label={t.settingsTelemetry}
+                    checked={telemetryEnabled}
+                    onChange={setTelemetryEnabled}
+                  />
+                </Row>
+              </Group>
+            </Section>
+          )}
         </div>
       </div>
 

@@ -1,0 +1,74 @@
+{
+    "report": {
+        "mtr": {
+            "src": "bench-a",
+            "dst": "192.0.2.10",
+            "tos": 0,
+            "tests": 100,
+            "psize": "64",
+            "bitpattern": "0x00"
+        },
+        "hubs": [
+            {
+                "count": 1,
+                "host": "_gateway (198.51.100.1)",
+                "ASN": "AS???",
+                "Loss%": 0.0,
+                "Snt": 100,
+                "Last": 0.41,
+                "Avg": 0.52,
+                "Best": 0.33,
+                "Wrst": 2.1,
+                "StDev": 0.21
+            },
+            {
+                "count": 2,
+                "host": "203.0.113.5",
+                "ASN": "AS4134",
+                "Loss%": 1.0,
+                "Snt": 100,
+                "Last": 8.2,
+                "Avg": 9.1,
+                "Best": 7.9,
+                "Wrst": 21.4,
+                "StDev": 1.8
+            },
+            {
+                "count": 3,
+                "host": "203.0.113.77",
+                "ASN": "AS4134",
+                "Loss%": 0.0,
+                "Snt": 100,
+                "Last": 30.5,
+                "Avg": 31.2,
+                "Best": 29.8,
+                "Wrst": 44.0,
+                "StDev": 2.2
+            },
+            {
+                "count": 4,
+                "host": "???",
+                "ASN": "AS???",
+                "Loss%": 100.0,
+                "Snt": 100,
+                "Last": 0.0,
+                "Avg": 0.0,
+                "Best": 0.0,
+                "Wrst": 0.0,
+                "StDev": 0.0
+            },
+            {
+                "count": 5,
+                "host": "192.0.2.10",
+                "ASN": "AS2516",
+                "Loss%": 2.5,
+                "Snt": 100,
+                "Last": 52.3,
+                "Avg": 53.04,
+                "Best": 51.7,
+                "Wrst": 88.12,
+                "StDev": 4.61
+            }
+        ]
+    }
+}

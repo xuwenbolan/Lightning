@@ -230,6 +230,65 @@ class WorkflowPolicyTest(unittest.TestCase):
             self.assertIn(f"- run: {command}\n", ci)
 
 
+class NpmInstallScriptsTest(unittest.TestCase):
+    """npm 12 blocks dependency install scripts that package.json does not allow (npm 11.19,
+    which Node 24 ships, runs them with a notice). With strict-allow-scripts both refuse an
+    unreviewed one, so `npm ci` does the same thing everywhere; these tests keep the allowed
+    list equal to what the lock file actually needs."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.package = repo.read_json(repo.ROOT, f"{repo.DESKTOP_DIR}/package.json")
+        cls.lock = repo.read_json(repo.ROOT, f"{repo.DESKTOP_DIR}/package-lock.json")
+
+    def scripted_packages(self) -> set[str]:
+        names = set()
+        for path, entry in self.lock.get("packages", {}).items():
+            if path and entry.get("hasInstallScript"):
+                names.add(path.rsplit("node_modules/", 1)[-1])
+        return names
+
+    def test_exactly_the_packages_that_need_an_install_script_are_allowed(self) -> None:
+        policy = self.package.get("allowScripts")
+        self.assertIsInstance(policy, dict, "package.json needs an allowScripts field")
+        self.assertTrue(all(isinstance(value, bool) for value in policy.values()), policy)
+        # Name-only entries: the lock file pins the version, and an entry pinned to a version
+        # would stop matching (and fail every install) after a Dependabot bump.
+        for name in policy:
+            self.assertNotIn("@", name.lstrip("@"), f"{name}: use the bare package name")
+        # Every package the lock file marks as having an install script is decided, one way
+        # or the other, on every platform (fsevents only installs on macOS, where an
+        # undecided entry fails `npm ci`); nothing else is listed.
+        self.assertEqual(set(policy), self.scripted_packages())
+        allowed = {name for name, value in policy.items() if value}
+        # Since Vite 8 (Rolldown) no dependency needs its script: esbuild, whose postinstall
+        # put the native binary in place, is no longer in the tree. fsevents 2.3.3 ships its
+        # prebuilt fsevents.node and no install script, but its lock entry still carries the
+        # flag (and npm acts on it), so it is denied: nothing is built.
+        self.assertEqual(allowed, set())
+        self.assertIs(policy.get("fsevents"), False)
+
+    def test_an_unreviewed_install_script_fails_the_install(self) -> None:
+        npmrc = repo.read_text(repo.ROOT, f"{repo.DESKTOP_DIR}/.npmrc")
+        settings = [line.strip() for line in npmrc.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertIn("strict-allow-scripts=true", settings)
+        for setting in settings:
+            self.assertNotRegex(setting, r"^(ignore-scripts|dangerously-allow-all-scripts|allow-scripts)\s*=")
+
+    def test_workflows_do_not_bypass_the_policy(self) -> None:
+        for where, line in code_lines():
+            self.assertNotRegex(line, r"--(ignore-scripts|dangerously-allow-all-scripts|allow-scripts)\b", where)
+
+    def test_the_node_version_ships_an_npm_that_knows_the_policy(self) -> None:
+        # Node 24's bundled npm reads allowScripts from 24.18 on (npm 11.16; checked with npm
+        # 11.17, 11.19.0, 11.19.1 and 12.2.3). setup-node resolves `24` to the newest 24.x
+        # unless the runner's tool cache already holds an older one, whose npm (before 11.16)
+        # ignores the policy and runs every script, as npm always did.
+        node = (repo.ROOT / ".node-version").read_text(encoding="utf-8").strip()
+        self.assertGreaterEqual(int(node.split(".")[0]), 24)
+
+
+
 class AdvisoryIgnoreListTest(unittest.TestCase):
     """.cargo/audit.toml accepts some advisories because the vulnerable API is not used here.
     That is a statement about the code, so it is checked against the code: while an advisory
@@ -305,25 +364,6 @@ class AdvisoryIgnoreListTest(unittest.TestCase):
             declared = repo.read_toml(repo.ROOT, f"{member}/Cargo.toml").get("dependencies", {}).get("zip")
             if isinstance(declared, dict):
                 self.assertNotIn("aes-crypto", declared.get("features", []), member)
-
-    def test_sqlite_only_opens_the_apps_own_database(self) -> None:
-        if "RUSTSEC-2026-0459" not in self.ignored:
-            self.skipTest("no longer ignored")
-        # The advisory needs a database file an attacker supplied. Connections are opened by
-        # the state database module only (and by tests, on files they create themselves).
-        elsewhere = []
-        for path in self.sources:
-            relative = path.relative_to(repo.ROOT).as_posix()
-            if relative.startswith("crates/lightning-storage/src/db/") or "/tests/" in relative:
-                continue
-            if re.search(r"Connection::open(_with_flags)?\(", path.read_text(encoding="utf-8", errors="replace")):
-                elsewhere.append(relative)
-        self.assertEqual(
-            elsewhere,
-            [],
-            "SQLite files are opened outside the state database module; RUSTSEC-2026-0459 is "
-            "ignored in .cargo/audit.toml on the grounds that only the app's own database is opened",
-        )
 
 
 class ToolchainPinTest(unittest.TestCase):

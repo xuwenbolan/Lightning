@@ -1,5 +1,5 @@
 // Which shares Activity's Sharing tab lists as being shared now, and which as ended.
-import type { ShareRecord } from "./tauri.ts";
+import type { ShareRecord } from "./tauri/index.ts";
 
 /** Whether a share's expiry time has passed, even if the core has not swept it yet. */
 export const isExpired = (share: ShareRecord, now = Date.now()) =>
@@ -33,8 +33,8 @@ export function splitShares(
 export const canStillStop = (share: ShareRecord) => share.status === "completed";
 
 /**
- * Whether a cloud share's copy on OpenList could not be deleted and nothing retries it any more
- * (OpenList is no longer set up, or set up with another account). Removing the record leaves
+ * Whether a cloud share's copy in cloud storage could not be deleted and nothing retries it any
+ * more (the storage is no longer set up, or set up with another account). Removing the record leaves
  * that copy on the cloud storage, where it has to be deleted by hand.
  */
 export const remoteCopyLeft = (share: ShareRecord) =>

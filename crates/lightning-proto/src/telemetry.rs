@@ -142,8 +142,11 @@ impl<'de> Deserialize<'de> for AppVersion {
 #[serde(rename_all = "snake_case")]
 pub enum TransferFailure {
     P2pReceiveFailed,
-    OpenlistUploadFailed,
-    OpenlistReceiveFailed,
+    /// Wire names kept from 0.1.0.
+    #[serde(rename = "openlist_upload_failed")]
+    CloudUploadFailed,
+    #[serde(rename = "openlist_receive_failed")]
+    CloudReceiveFailed,
 }
 
 /// Strictly allowlisted anonymous telemetry events, sent only when the user opted in AND a
@@ -197,12 +200,12 @@ mod tests {
             },
             TelemetryEvent::TransferFinished {
                 install_id,
-                mode: ShareMode::OpenListArchive,
-                channel: ChannelKind::OpenList,
+                mode: ShareMode::CloudArchive,
+                channel: ChannelKind::Cloud,
                 size_bucket: SizeBucket::Small1To10Mb,
                 duration_ms: 1234,
                 success: false,
-                error_code: Some(TransferFailure::OpenlistUploadFailed),
+                error_code: Some(TransferFailure::CloudUploadFailed),
                 timestamp,
             },
         ];

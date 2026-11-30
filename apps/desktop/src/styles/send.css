@@ -1,0 +1,101 @@
+@layer components {
+  /* ---------- Drop target ---------- */
+
+  .lt-drop {
+    /* No word left alone on the last line of the hint. */
+    text-wrap: pretty;
+    display: flex;
+    min-height: 148px;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    border: 1px dashed rgb(var(--ink) / 0.18);
+    border-radius: var(--r-group);
+    transition:
+      background var(--dur-fast),
+      border-color var(--dur-fast);
+  }
+  .lt-drop svg.lt-drop-icon {
+    width: 24px;
+    height: 24px;
+    margin-bottom: 8px;
+    color: var(--label-3);
+    transition:
+      transform var(--dur) var(--ease-out),
+      color var(--dur-fast);
+  }
+  .lt-drop-title {
+    font-weight: 600;
+  }
+  .lt-drop-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .lt-drop:hover {
+    border-color: rgb(var(--ink) / 0.28);
+  }
+  .lt-drop[data-active="true"],
+  .lt-group[data-active="true"] {
+    border-color: var(--tint);
+    border-style: solid;
+    background: var(--tint-soft);
+  }
+  .lt-drop[data-active="true"] svg.lt-drop-icon {
+    color: var(--tint);
+    transform: translateY(-2px);
+  }
+
+  .lt-filelist {
+    max-height: 168px;
+    overflow-y: auto;
+  }
+  .lt-filelist .lt-row {
+    min-height: 32px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+  .lt-file-name {
+    display: flex;
+    min-width: 0;
+    align-items: baseline;
+    gap: 8px;
+  }
+  /* A long name ends in an ellipsis instead of pushing the folder out: the folder keeps a
+     share of the row (it is what tells two files with similar names apart) and otherwise
+     takes what the name leaves. */
+  .lt-file-name > span:first-child {
+    min-width: 3ch;
+    flex: 0 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .lt-file-name > span:last-child {
+    min-width: min(30%, 10em);
+    flex: 1 1 0;
+  }
+  .lt-truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* A row's name that opens the file it names (download-manager convention). */
+  .lt-row-open {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border-radius: 3px;
+    text-align: start;
+  }
+  .lt-row-open:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .lt-mono {
+    font-family: var(--font-mono);
+    font-size: var(--fs-small);
+  }
+}

@@ -31,8 +31,10 @@ pub enum ShareMode {
     P2pInstant,
     /// Background seeding in system tray waiting for receiver(s) to connect.
     P2pSeeding,
-    /// Archived to OpenList (WebDAV) for asynchronous download.
-    OpenListArchive,
+    /// Archived to the user's cloud storage (WebDAV, OpenList) for asynchronous download.
+    /// Stored and sent under the name 0.1.0 gave it.
+    #[serde(rename = "open_list_archive")]
+    CloudArchive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,9 +64,11 @@ pub enum ShareControlScope {
     /// Lightning enforces password, max_downloads, burn-after-read, expiry, and instant revocation
     /// directly at the `iroh-blobs` data transfer layer.
     LightningEnforced,
-    /// Hosted on OpenList WebDAV. E2EE protects confidentiality, and TTL cleanup is best-effort
-    /// while the desktop client is online; raw OpenList direct links bypass download counts.
-    OpenListNative,
+    /// Hosted in cloud storage. E2EE protects confidentiality, and TTL cleanup is best-effort
+    /// while the desktop client is online; direct links bypass download counts. Stored and
+    /// sent under the name 0.1.0 gave it.
+    #[serde(rename = "open_list_native")]
+    CloudNative,
 }
 
 /// Access & lifecycle policy inspired by diced/zipline.
@@ -140,9 +144,15 @@ pub struct ShareRecord {
     /// most shares; when it is not, the sender should be told that the copy is incomplete.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped_entries: u32,
-    /// The state of the copy on OpenList, for shares archived there by this version or later.
+    /// The storage backend (`[[storage.backends]]` id) a cloud archive was uploaded to: its
+    /// copy is deleted there, and only there. Absent for P2P shares and for archives made
+    /// before backends had ids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub openlist: Option<crate::openlist::OpenListShareState>,
+    pub storage_id: Option<Uuid>,
+    /// The state of the copy in cloud storage, for shares archived there by this version or
+    /// later. Stored and sent as `openlist`, the name 0.1.0 gave it.
+    #[serde(rename = "openlist", default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<crate::cloud::CloudShareState>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -168,6 +178,8 @@ pub enum LightningTicket {
         #[serde(default)]
         requires_password: bool,
     },
+    /// An encrypted cloud archive as 0.1.0 linked it (and this version until `Cloud`). Still
+    /// read.
     OpenListE2ee {
         share_id: Uuid,
         remote_path: String,
@@ -184,7 +196,15 @@ pub enum LightningTicket {
         /// only helps a receiver that uses the same account. Untrusted on the receiving side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fetch_url: Option<String>,
+        /// For an archive stored in parts (`remote_path` is then a folder of them): the
+        /// server-signed download address of every part, in order. The ciphertext is their
+        /// concatenation. `fetch_url` is absent then. Empty for an archive stored as one
+        /// object, and when the server would not sign the parts. Untrusted on the receiving
+        /// side.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fetch_parts: Vec<String>,
     },
+    /// A plain cloud archive as 0.1.0 linked it. Still read.
     OpenListDirect {
         share_id: Uuid,
         download_url: String,
@@ -196,12 +216,56 @@ pub enum LightningTicket {
     /// A P2P share as links name it now (`lightning://v3/`): without network addresses.
     /// Always encoded in the compact form, never as v2 JSON.
     P2pCompact(CompactShareTicket),
+    /// An archive in cloud storage, as this version links it. The ticket never carries a
+    /// credential: anyone may fetch a `Link`, and an `OwnBackend` archive is fetched with the
+    /// receiver's own account. The key, when there is one, is only ever in the ticket.
+    Cloud {
+        share_id: Uuid,
+        #[serde(default)]
+        file_name: String,
+        #[serde(default)]
+        is_zip: bool,
+        #[serde(default)]
+        total_bytes: u64,
+        source: CloudSource,
+        /// The E2EE key (base64); `None` for a plain archive, which opens in a browser.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_b64: Option<String>,
+    },
+}
+
+/// Where a [`LightningTicket::Cloud`] archive is fetched from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "via", rename_all = "snake_case")]
+pub enum CloudSource {
+    /// Download addresses that need no account, issued by the server (OpenList signs them);
+    /// anyone with the ticket can fetch the archive. One address today; more once large
+    /// archives are stored in parts. Untrusted on the receiving side.
+    Link {
+        parts: Vec<String>,
+        /// When the addresses stop working, if the server said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<DateTime<Utc>>,
+        /// The object's path in the sender's folder: a receiver whose default backend is the
+        /// same account can still fetch it after the addresses expired.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_path: Option<String>,
+    },
+    /// For the sender's own devices only: the backend cannot issue links, so the receiver
+    /// uses its own configured backend with the same fingerprint (address, folder, user).
+    OwnBackend {
+        backend_fp: String,
+        remote_path: String,
+    },
 }
 
 impl LightningTicket {
     pub fn encode_uri(&self) -> Result<String, TicketError> {
-        if let LightningTicket::P2pCompact(compact) = self {
-            return compact.encode_uri();
+        match self {
+            LightningTicket::P2pCompact(compact) => return compact.encode_uri(),
+            // As a v3 link of its own format: 0.1.0 then says the link is from a newer version.
+            LightningTicket::Cloud { .. } => return crate::share_link::encode_cloud_uri(self),
+            _ => {}
         }
         let json = serde_json::to_vec(self)?;
         let encoded = URL_SAFE_NO_PAD.encode(json);
@@ -209,6 +273,7 @@ impl LightningTicket {
     }
 
     /// The part of a v2 link after its prefix. Decoding as a whole is in `share_link.rs`.
+    /// (A cloud ticket as v2 JSON is still read: development builds of 0.2.0 wrote them.)
     pub(crate) fn decode_v2_payload(payload: &str) -> Result<Self, TicketError> {
         let bytes = URL_SAFE_NO_PAD.decode(payload)?;
         let ticket: Self = serde_json::from_slice(&bytes)?;
@@ -225,7 +290,8 @@ impl LightningTicket {
         match self {
             LightningTicket::P2p { share_id, .. }
             | LightningTicket::OpenListE2ee { share_id, .. }
-            | LightningTicket::OpenListDirect { share_id, .. } => *share_id,
+            | LightningTicket::OpenListDirect { share_id, .. }
+            | LightningTicket::Cloud { share_id, .. } => *share_id,
             LightningTicket::P2pCompact(compact) => compact.share_id,
         }
     }

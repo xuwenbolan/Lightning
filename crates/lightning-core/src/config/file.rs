@@ -368,6 +368,30 @@ fn set_at(table: &mut toml::Table, path: &[String], value: toml::Value) {
     }
 }
 
+/// The copy of `config.toml` kept the first time 0.2.0 moves 0.1.0's `[openlist]` section
+/// (and its password) out of the file. Restoring it (with 0.2.0 quit) gives the file back as
+/// 0.1.0 wrote it, for going back to 0.1.0. Holds the password in clear text, so it is
+/// owner-only like the config itself.
+pub const PRE_MIGRATION_BACKUP: &str = "config.toml.0.1.bak";
+
+/// Keep `config.toml` as it is now as [`PRE_MIGRATION_BACKUP`], once: an existing backup (or
+/// anything else by that name) is never replaced, so it stays the file 0.1.0 wrote. `Ok(None)`
+/// when there is no `config.toml` to copy (the config was handed over in memory).
+pub(crate) fn back_up_before_migration(data_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let backup = data_dir.join(PRE_MIGRATION_BACKUP);
+    // `symlink_metadata`: whatever is there, even a link, is left alone.
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        return Ok(Some(backup));
+    }
+    let original = match std::fs::read(data_dir.join(CONFIG_FILE)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    write_private_atomic(&backup, &original)?;
+    Ok(Some(backup))
+}
+
 enum BackUp {
     /// Leave the original where it is until the repaired file replaces it.
     Copy,
@@ -395,7 +419,8 @@ fn back_up(path: &Path, how: BackUp) -> Option<PathBuf> {
     }
 }
 
-/// The file holds the OpenList password. Files written by 0.1.0 are readable by everyone.
+/// Files written by 0.1.0 are readable by everyone, and hold the OpenList password until it
+/// has been moved into the secret store.
 fn restrict_to_owner(path: &Path) {
     #[cfg(unix)]
     {
@@ -480,9 +505,15 @@ mod tests {
             cfg.network.custom_relay_url.as_deref(),
             Some("https://relay.example.com")
         );
-        assert_eq!(cfg.openlist.endpoint_url, "https://alist.example.com/dav");
-        assert_eq!(cfg.openlist.password, "s3cret");
-        assert_eq!(cfg.openlist.base_dir, "lightning-drop");
+        assert_eq!(
+            cfg.legacy_openlist.as_ref().unwrap().endpoint_url,
+            "https://alist.example.com/dav"
+        );
+        assert_eq!(cfg.legacy_openlist.as_ref().unwrap().password, "s3cret");
+        assert_eq!(
+            cfg.legacy_openlist.as_ref().unwrap().base_dir,
+            "lightning-drop"
+        );
         assert!(cfg.telemetry.enabled);
         assert_eq!(
             cfg.telemetry.install_id.to_string(),
@@ -493,6 +524,8 @@ mod tests {
         assert_eq!(cfg.clipboard.max_history, 50);
         // Added after 0.1.0 and privacy-sensitive: off until the user turns it on.
         assert!(!cfg.privacy.share_identity);
+        // Presence for People stays as 0.1.0 had it: it already answered contacts' pings.
+        assert!(cfg.privacy.share_presence);
         assert_eq!(cfg.display_name, None);
         // Nothing generated was missing, so the file is left exactly as it was.
         assert_eq!(on_disk(dir.path()), baseline_full());
@@ -505,6 +538,7 @@ mod tests {
         assert!(loaded.config.clipboard.sync_with_trusted_devices);
         assert!(!loaded.config.telemetry.enabled);
         assert_eq!(loaded.config.network.custom_relay_url, None);
+        assert!(loaded.config.privacy.share_presence);
         assert_eq!(on_disk(dir.path()), baseline_fresh());
     }
 
@@ -560,6 +594,27 @@ mod tests {
         assert_eq!(on_disk(dir.path()), newer);
     }
 
+    /// `clipboard.sync_via_openlist` was in 0.1.0's file but never did anything and is gone.
+    /// A file that has it, even switched on, still loads as it is, and a save drops it.
+    #[test]
+    fn the_removed_openlist_clipboard_switch_is_ignored() {
+        let dir = tempdir().unwrap();
+        let old = baseline_full().replace("sync_via_openlist = false", "sync_via_openlist = true");
+        assert_ne!(old, baseline_full());
+        write(dir.path(), &old);
+
+        let loaded = AppConfig::load(dir.path());
+        assert_eq!(loaded.recovery, None);
+        assert_eq!(loaded.config.device_name, "Alice-PC");
+        assert!(loaded.config.clipboard.enabled);
+        assert!(!loaded.config.clipboard.sync_with_trusted_devices);
+        assert_eq!(on_disk(dir.path()), old);
+
+        loaded.config.save(dir.path()).unwrap();
+        assert!(!on_disk(dir.path()).contains("sync_via_openlist"));
+        assert_eq!(AppConfig::load(dir.path()).recovery, None);
+    }
+
     #[test]
     fn a_file_missing_fields_loads_and_is_completed_once() {
         let dir = tempdir().unwrap();
@@ -606,9 +661,15 @@ mod tests {
             "[openlist]\nendpoint_url = \"https://alist.example.com/dav\"\n",
         );
         let cfg = AppConfig::load(dir.path()).config;
-        assert_eq!(cfg.openlist.endpoint_url, "https://alist.example.com/dav");
+        assert_eq!(
+            cfg.legacy_openlist.as_ref().unwrap().endpoint_url,
+            "https://alist.example.com/dav"
+        );
         // Not the empty string, which would mean the WebDAV root.
-        assert_eq!(cfg.openlist.base_dir, "lightning-drop");
+        assert_eq!(
+            cfg.legacy_openlist.as_ref().unwrap().base_dir,
+            "lightning-drop"
+        );
     }
 
     #[test]
@@ -655,9 +716,9 @@ mod tests {
         assert_eq!(cfg.device_name, "Alice-PC");
         assert!(cfg.onboarding_completed);
         assert_eq!(cfg.bridge.port, 53318);
-        assert_eq!(cfg.openlist.username, "alice");
+        assert_eq!(cfg.legacy_openlist.as_ref().unwrap().username, "alice");
         // The half-written line and everything after it are gone ...
-        assert_eq!(cfg.openlist.password, "");
+        assert_eq!(cfg.legacy_openlist.as_ref().unwrap().password, "");
         // ... and the switches that were there are off, not back at "on".
         assert!(!cfg.clipboard.enabled);
         assert!(!cfg.clipboard.sync_with_trusted_devices);
@@ -695,7 +756,6 @@ mod tests {
             );
             // Off in the file; the defaults (on) must never show through.
             assert!(!cfg.clipboard.sync_with_trusted_devices, "cut {cut}");
-            assert!(!cfg.clipboard.sync_via_openlist, "cut {cut}");
 
             // The identity survives as soon as its line is whole.
             if stated(cut, "device_id = \"10000000-0000-4000-8000-000000000009\"") {
@@ -723,7 +783,7 @@ mod tests {
         assert!(cfg.telemetry.enabled);
         assert!(cfg.clipboard.enabled);
         assert_eq!(cfg.clipboard.max_history, 50);
-        assert_eq!(cfg.openlist.password, "s3cret");
+        assert_eq!(cfg.legacy_openlist.as_ref().unwrap().password, "s3cret");
     }
 
     #[test]
@@ -736,7 +796,7 @@ mod tests {
         // The section's keys are not read into the section above it.
         assert_eq!(cfg.bridge.port, AppConfig::default().bridge.port);
         assert_eq!(cfg.shortcuts.quick_send, "Ctrl+Shift+L");
-        assert_eq!(cfg.openlist.username, "alice");
+        assert_eq!(cfg.legacy_openlist.as_ref().unwrap().username, "alice");
         assert!(cfg.telemetry.enabled);
     }
 
@@ -776,7 +836,7 @@ mod tests {
         assert_eq!(cfg.clipboard.max_history, 50);
         assert_eq!(cfg.device_name, "Alice-PC");
         assert!(cfg.telemetry.enabled);
-        assert_eq!(cfg.openlist.password, "s3cret");
+        assert_eq!(cfg.legacy_openlist.as_ref().unwrap().password, "s3cret");
 
         let backup = recovery.backup_path.unwrap();
         assert_eq!(std::fs::read_to_string(backup).unwrap(), bad_values);
@@ -841,13 +901,19 @@ mod tests {
         };
         cfg.save(dir.path()).unwrap();
         cfg.device_name = "Second".into();
-        cfg.openlist.password = "hunter2".into();
+        let backend = crate::StorageBackendConfig {
+            id: uuid::Uuid::new_v4(),
+            endpoint_url: "https://pan.example.com/dav".into(),
+            ..Default::default()
+        };
+        cfg.storage.backends.push(backend.clone());
+        cfg.storage.default = Some(backend.id);
         cfg.save(dir.path()).unwrap();
 
         let loaded = AppConfig::load(dir.path());
         assert_eq!(loaded.recovery, None);
         assert_eq!(loaded.config.device_name, "Second");
-        assert_eq!(loaded.config.openlist.password, "hunter2");
+        assert_eq!(loaded.config.storage, cfg.storage);
         let names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -900,6 +966,39 @@ mod tests {
         let recovery = AppConfig::load(dir.path()).recovery.unwrap();
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&recovery.backup_path.unwrap()), 0o600);
+    }
+
+    /// Before 0.1.0's `[openlist]` section leaves the file, the file is kept once, owner-only,
+    /// byte for byte; a backup that exists is never replaced.
+    #[test]
+    fn the_file_0_1_0_wrote_is_kept_once_before_the_migration() {
+        let dir = tempdir().unwrap();
+        // Nothing on disk: nothing to keep.
+        assert_eq!(back_up_before_migration(dir.path()).unwrap(), None);
+
+        write(dir.path(), baseline_full());
+        let backup = back_up_before_migration(dir.path()).unwrap().unwrap();
+        assert_eq!(backup, dir.path().join(PRE_MIGRATION_BACKUP));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), baseline_full());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // A later start (or a second migration after a crash) does not replace it with the
+        // file as 0.2.0 rewrote it.
+        AppConfig::default().save(dir.path()).unwrap();
+        assert_eq!(
+            back_up_before_migration(dir.path()).unwrap(),
+            Some(backup.clone())
+        );
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), baseline_full());
+        assert!(!dir
+            .path()
+            .join(format!("{PRE_MIGRATION_BACKUP}.tmp"))
+            .exists());
     }
 
     #[cfg(unix)]

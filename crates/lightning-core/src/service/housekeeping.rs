@@ -2,7 +2,7 @@
 //! history, log files and temp files. Runs at startup and then every [`HOUSEKEEPING_INTERVAL`] (see `background.rs`).
 //! Files queued for phones are the outbox's own business.
 
-use super::openlist::sweep_temp_dir_older_than;
+use super::cloud::sweep_temp_dir_older_than;
 use super::LightningService;
 use crate::logfile::{prune_logs, MAX_LOG_AGE, MAX_TOTAL_LOG_BYTES};
 use chrono::{DateTime, Utc};

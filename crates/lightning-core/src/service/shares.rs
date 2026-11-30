@@ -235,7 +235,8 @@ impl LightningService {
             origin,
             audience_node_id,
             skipped_entries: seeded.skipped.total(),
-            openlist: None,
+            storage_id: None,
+            cloud: None,
         };
         // Seeded but never a share, nothing else would ever release the content: the
         // caller does, on this error.
@@ -293,7 +294,7 @@ impl LightningService {
         self.release_share_content(share_id).await;
         // One delete of the OpenList copy now; the cleanup loop retries what fails.
         if share.remote_path.is_some() {
-            let share = self.remove_openlist_copy_now(share).await;
+            let share = self.remove_cloud_copy_now(share).await;
             self.state.announce_share(&share);
         }
         Ok(true)
@@ -319,13 +320,13 @@ impl LightningService {
         Ok(cleaned)
     }
 
-    /// Mark an OpenList share's remote copy as due for deletion; the cleanup loop
-    /// (`openlist.rs`) deletes it and retries what fails. Nothing for other shares.
+    /// Mark a cloud share's remote copy as due for deletion; the cleanup loop
+    /// (`cloud.rs`) deletes it and retries what fails. Nothing for other shares.
     fn mark_remote_cleanup(&self, share: &ShareRecord) -> anyhow::Result<()> {
-        if share.mode == ShareMode::OpenListArchive && share.remote_path.is_some() {
+        if share.mode == ShareMode::CloudArchive && share.remote_path.is_some() {
             self.state
                 .db
-                .update_share(share.id, super::openlist::begin_remote_cleanup)?;
+                .update_share(share.id, super::cloud::begin_remote_cleanup)?;
         }
         Ok(())
     }
@@ -358,10 +359,10 @@ impl LightningService {
     /// Returns whether there was such a record; a direct send never is one.
     ///
     /// A share whose time has passed but that the expiry sweep has not reached yet is ended
-    /// first, exactly as the sweep would end it (for an OpenList share that is when its copy
-    /// is deleted). An OpenList share that ended earlier had its copy deleted then: removing
+    /// first, exactly as the sweep would end it (for a cloud share that is when its copy
+    /// is deleted). A cloud share that ended earlier had its copy deleted then: removing
     /// its record never contacts the server. While that deletion is still being retried the
-    /// record stays (`share_cleanup_pending`); one whose deletion was given up on (OpenList
+    /// record stays (`share_cleanup_pending`); one whose deletion was given up on (cloud storage
     /// no longer set up, or another account) may be removed, and nothing retries it after.
     ///
     /// Refused with `share_active` while the share is active, or a node it counted may still
@@ -383,7 +384,7 @@ impl LightningService {
             .into()),
             ShareRemoval::CleanupPending => Err(AppError::new(
                 ErrorCode::ShareCleanupPending,
-                "the share's OpenList copy is still being deleted",
+                "the share's cloud storage copy is still being deleted",
             )
             .into()),
         }
@@ -418,7 +419,7 @@ impl LightningService {
         };
         self.release_share_content(share.id).await;
         if share.remote_path.is_some() {
-            let share = self.remove_openlist_copy_now(share).await;
+            let share = self.remove_cloud_copy_now(share).await;
             self.state.announce_share(&share);
         }
         Ok(())

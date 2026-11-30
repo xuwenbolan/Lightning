@@ -1,0 +1,55 @@
+[package]
+name = "lightning-netenv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Lightning's network environment: system proxy detection, the proxy plan and the one HTTP client factory"
+
+# The lowest network crate: it knows nothing of Lightning's storage, peers or settings file.
+# lightning-storage, lightning-net and lightning-core build every HTTP client through it.
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true
+reqwest.workspace = true
+url.workspace = true
+serde.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
+# Roots for a TLS (`https://`) proxy that the relay tunnel dials itself; already linked by
+# reqwest's `rustls-tls-native-roots`.
+rustls-native-certs = "0.8"
+# Network changes (a new Wi-Fi, a VPN coming up) are when proxy settings are read again on
+# systems without a proxy-change notification. Already linked by iroh.
+netwatch = "0.20"
+n0-watcher = "1"
+# Interface names, kinds, gateways and DNS servers for the TUN checks (Windows names its
+# adapters by GUID in netwatch; this has the friendly name). Already linked by netwatch.
+netdev = "0.47"
+# The connector layer on every HTTP client (observes connections for the measured routes).
+tower.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# SCDynamicStore: the proxy dictionary and its change notification. Already linked.
+system-configuration = "0.8"
+core-foundation = "0.10"
+# CFNetwork's PAC functions are declared here; the base types come from this. Already linked.
+core-foundation-sys = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+# The WinINET / WinHTTP proxy settings and their change notification. Already linked.
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_Networking_WinHttp"] }
+
+[features]
+# An in-process CONNECT / forward proxy, for the tests of crates that build on this one.
+testing = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+serde_json.workspace = true

@@ -1,0 +1,127 @@
+/* Settings. Its rules go in `@layer components`, like the other files here. */
+
+@layer components {
+  /* Release notes under "What's New" (Updates). */
+  .lt-update-notes {
+    padding: 0 var(--row-px) 10px;
+    font-size: var(--fs-small);
+    line-height: 1.5;
+    color: var(--label-2);
+    white-space: pre-wrap;
+  }
+
+  /* SizeField: the number and its unit side by side. */
+  .lt-size-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+}
+
+@layer components {
+  /* Network status: one line per fact, a dot and words (the dot only repeats them). */
+  .lt-net-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 2px;
+  }
+  .lt-net-line {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    color: var(--label-2);
+  }
+  .lt-net-line > .lt-dot,
+  .lt-net-line > svg {
+    flex-shrink: 0;
+    transform: translateY(-1px);
+  }
+  .lt-net-line[data-tone="danger"] {
+    color: var(--danger);
+  }
+  .lt-net-line .lt-dot[data-tone="danger"] {
+    background: var(--danger);
+  }
+  .lt-net-rules > summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0;
+    color: var(--label);
+    cursor: default;
+  }
+  .lt-net-rules-note {
+    padding: 2px 0 4px;
+  }
+  .lt-net-rule {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 8px;
+  }
+  .lt-net-rule-app {
+    width: 9em;
+    flex-shrink: 0;
+  }
+  .lt-net-rule > code {
+    min-width: 0;
+    flex: 1 1 auto;
+    color: var(--label);
+  }
+
+  /* Connection test results: target, then route and time, in two aligned columns. */
+  .lt-net-table {
+    margin-top: 4px;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+  .lt-net-table th {
+    /* The target column keeps one width whatever the names (max-content, at least 120 px). */
+    min-width: 120px;
+    white-space: nowrap;
+    padding: 1px 14px 1px 0;
+    font-weight: inherit;
+    text-align: start;
+    color: var(--label-2);
+  }
+  .lt-net-table td {
+    padding: 1px 0;
+    color: var(--label);
+  }
+
+  /* Cloud storage list: the name picks the storage the form below edits. */
+  .lt-storage-item[data-current="true"] {
+    background: var(--tint-soft);
+  }
+  .lt-storage-pick {
+    display: block;
+    max-width: 100%;
+    color: var(--label);
+    text-align: start;
+  }
+  .lt-storage-add {
+    padding-top: 8px;
+  }
+}
+
+@layer components {
+  /* A warning under a field's description starts on a line of its own. */
+  .lt-net-warn {
+    display: block;
+    padding-top: 2px;
+  }
+  /* Disclosures inside a group get the same hairline between rows as plain rows. */
+  .lt-row + .lt-disclosure > summary.lt-row::before,
+  .lt-disclosure + .lt-disclosure > summary.lt-row::before,
+  .lt-disclosure + .lt-row::before,
+  .lt-disclosure > summary.lt-row + .lt-row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: var(--sep-inset);
+    right: var(--sep-inset);
+    height: var(--hl);
+    background: var(--hair);
+  }
+}

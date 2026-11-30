@@ -1,0 +1,37 @@
+/* Accessibility: honour Reduce Motion and Reduce Transparency. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+  /* "Busy" must still read as busy without movement: a steady bar in place of the sweeping
+     one, and a spinner that breathes instead of turning (a frozen one looks broken). */
+  .lt-progress[data-indeterminate="true"] > span {
+    width: 100%;
+    opacity: 0.35;
+    animation: none !important;
+  }
+  .lt-spin {
+    animation: lt-breathe 1.6s ease-in-out infinite alternate !important;
+  }
+  @keyframes lt-breathe {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0.35;
+    }
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .lt-sidebar {
+    background: var(--sidebar-solid) !important;
+  }
+  .lt-content,
+  .lt-popup {
+    background: var(--paper) !important;
+  }
+}

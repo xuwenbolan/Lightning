@@ -1,9 +1,8 @@
 use argon2::{
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Argon2,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rand::RngCore;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
@@ -13,14 +12,11 @@ pub enum AuthError {
     PasswordHash(String),
 }
 
-/// Hash a share access password using Argon2id.
+/// Hash a share access password using Argon2id (default parameters, a random 16-byte salt from
+/// the operating system).
 pub fn hash_password(password: &str) -> Result<String, AuthError> {
-    let mut salt_bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt_bytes);
-    let salt =
-        SaltString::encode_b64(&salt_bytes).map_err(|e| AuthError::PasswordHash(e.to_string()))?;
     let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map_err(|e| AuthError::PasswordHash(e.to_string()))?;
     Ok(hash.to_string())
 }
@@ -38,7 +34,7 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 /// Generate a 256-bit cryptographically random pairing token (URL-safe base64).
 pub fn generate_pairing_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::fill(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -73,6 +69,18 @@ mod tests {
         let hashed = hash_password("s3cr3t-pass").expect("hash");
         assert!(verify_password("s3cr3t-pass", &hashed));
         assert!(!verify_password("wrong-pass", &hashed));
+    }
+
+    #[test]
+    fn hashes_from_earlier_versions_still_verify() {
+        // Made by argon2 0.5 (Lightning 0.1.0), which share passwords in existing databases
+        // were hashed with.
+        let stored = "$argon2id$v=19$m=19456,t=2,p=1$BwcHBwcHBwcHBwcHBwcHBw$cTLmpgKLeruU6za+t2cUZ3fNfHVCYhGoJ8inpcUNcwc";
+        assert!(verify_password("correct horse", stored));
+        assert!(!verify_password("correct horsE", stored));
+        assert!(hash_password("x")
+            .unwrap()
+            .starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
     }
 
     #[test]

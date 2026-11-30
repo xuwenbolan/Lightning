@@ -6,9 +6,20 @@
 
 mod defaults;
 mod file;
+mod proxy;
+mod speed;
+mod storage;
 mod validate;
 
-pub use file::{ConfigRecovery, LoadedConfig};
+pub(crate) use file::back_up_before_migration;
+pub use file::{ConfigRecovery, LoadedConfig, PRE_MIGRATION_BACKUP};
+pub use proxy::{ProxyConfig, ProxyRuleConfig};
+pub use speed::{CongestionSetting, QuicWindows, RelayEntry, PARALLEL_STREAMS_RANGE};
+pub use storage::{
+    migrate_legacy_openlist, LegacyMigration, StorageBackendConfig, StorageConfig, StorageKind,
+    DEFAULT_BASE_DIR,
+};
+pub(crate) use storage::{secret_error_kind, secret_key};
 pub use validate::{
     ConfigIssue, BRIDGE_PORT_RANGE, CLIPBOARD_HISTORY_RANGE, MAX_DEVICE_NAME_CHARS,
 };
@@ -79,6 +90,24 @@ pub struct NetworkConfig {
     /// Lightning runs here, with this device's node id (no name). Off means peers are found
     /// through n0's lookup service and relays only.
     pub lan_discovery: bool,
+    /// `[network.proxy]`: how Lightning reaches the internet (see `config/proxy.rs`).
+    pub proxy: ProxyConfig,
+    /// More relay servers, each with an optional token. Used next to n0's relays (see
+    /// `default_relays`); the node takes the one with the lowest latency as its home relay.
+    /// Ignored while `custom_relay_url` is set, which keeps its old meaning: that one relay
+    /// and no other.
+    pub relays: Vec<RelayEntry>,
+    /// Whether n0's public relays stay in the list next to `relays`. Without `relays` they
+    /// are always used.
+    pub default_relays: bool,
+    /// QUIC flow-control windows: `long_range` (16 MiB per stream, 64 MiB per connection,
+    /// for paths up to about 250 ms) or `standard` (the QUIC library's 1.25 MB / 10 MB).
+    pub quic_windows: QuicWindows,
+    /// Congestion controller: `cubic` (default) or `bbr3`. Takes effect at the next start.
+    pub congestion_control: CongestionSetting,
+    /// Streams a large file (32 MiB and more) is fetched over at once, per sender; 1 fetches
+    /// everything on one stream. Between 1 and 16.
+    pub parallel_streams: u8,
 }
 
 impl Default for NetworkConfig {
@@ -86,6 +115,12 @@ impl Default for NetworkConfig {
         Self {
             custom_relay_url: None,
             lan_discovery: true,
+            proxy: ProxyConfig::default(),
+            relays: Vec::new(),
+            default_relays: true,
+            quic_windows: QuicWindows::default(),
+            congestion_control: CongestionSetting::default(),
+            parallel_streams: speed::DEFAULT_PARALLEL_STREAMS,
         }
     }
 }
@@ -193,7 +228,6 @@ impl UpdaterConfig {
 pub struct ClipboardConfig {
     pub enabled: bool,
     pub sync_with_trusted_devices: bool,
-    pub sync_via_openlist: bool,
     pub max_history: usize,
 }
 
@@ -202,7 +236,6 @@ impl Default for ClipboardConfig {
         Self {
             enabled: true,
             sync_with_trusted_devices: true,
-            sync_via_openlist: false,
             max_history: 100,
         }
     }
@@ -217,12 +250,19 @@ pub struct PrivacyConfig {
     /// invites and pairing. Off: nothing is sent, other people see this device by its key
     /// fingerprint only and cannot be suggested as contacts on the other side.
     pub share_identity: bool,
+    /// Let the user's People see when this device is online: answer their presence pings,
+    /// and ping them in turn (a ping says as much as its answer). Off: People see this
+    /// device as offline and this device shows no presence for them; what they queue for
+    /// it still arrives on their next retry. The user's own devices always see it. On for
+    /// a file that does not say (0.1.0 answered contacts' pings already).
+    pub share_presence: bool,
 }
 
 impl Default for PrivacyConfig {
     fn default() -> Self {
         Self {
             share_identity: true,
+            share_presence: true,
         }
     }
 }
@@ -281,7 +321,14 @@ pub struct AppConfig {
     pub shortcuts: HotkeyConfig,
     pub bridge: BridgeConfig,
     pub network: NetworkConfig,
-    pub openlist: OpenListConfig,
+    /// The user's cloud storage backends. Not changed by `update_config`: it has commands of
+    /// its own, which keep the passwords in the secret store.
+    pub storage: StorageConfig,
+    /// `[openlist]` as 0.1.0 wrote it, password included, until the service moves it into
+    /// `storage` and the secret store ([`migrate_legacy_openlist`]). Never written back once
+    /// it is gone; never shown to a webview.
+    #[serde(rename = "openlist", skip_serializing_if = "Option::is_none")]
+    pub legacy_openlist: Option<OpenListConfig>,
     pub telemetry: TelemetryConfig,
     pub updater: UpdaterConfig,
     pub clipboard: ClipboardConfig,
@@ -304,10 +351,8 @@ impl Default for AppConfig {
             shortcuts: HotkeyConfig::default(),
             bridge: BridgeConfig::default(),
             network: NetworkConfig::default(),
-            openlist: OpenListConfig {
-                base_dir: "lightning-drop".into(),
-                ..Default::default()
-            },
+            storage: StorageConfig::default(),
+            legacy_openlist: None,
             telemetry: TelemetryConfig::default(),
             updater: UpdaterConfig::default(),
             clipboard: ClipboardConfig::default(),
@@ -337,11 +382,6 @@ const PRIVACY_TOGGLES: &[PrivacyToggle] = &[
         turn_off: |c| c.clipboard.sync_with_trusted_devices = false,
     },
     PrivacyToggle {
-        section: "clipboard",
-        key: "sync_via_openlist",
-        turn_off: |c| c.clipboard.sync_via_openlist = false,
-    },
-    PrivacyToggle {
         section: "telemetry",
         key: "enabled",
         turn_off: |c| c.telemetry.enabled = false,
@@ -351,6 +391,8 @@ const PRIVACY_TOGGLES: &[PrivacyToggle] = &[
         key: "share_identity",
         turn_off: |c| c.privacy.share_identity = false,
     },
+    // Not `privacy.share_presence`: 0.1.0 already answered its contacts' presence pings, so
+    // an upgraded config that does not state it keeps doing that (owner decision for 0.2.0).
 ];
 
 impl AppConfig {
@@ -376,25 +418,57 @@ impl AppConfig {
         let mut copy = self.clone();
         copy.device_name = "<redacted>".into();
         copy.display_name = copy.display_name.map(|_| "<redacted>".into());
-        copy.openlist.endpoint_url = if copy.openlist.endpoint_url.is_empty() {
-            String::new()
-        } else {
-            "<configured>".into()
+        // Of a storage backend only its kind and switches are kept.
+        let configured_text = |value: &str| {
+            if value.trim().is_empty() {
+                String::new()
+            } else {
+                "<configured>".to_owned()
+            }
         };
-        copy.openlist.username = "<redacted>".into();
-        copy.openlist.password = "<redacted>".into();
-        copy.openlist.public_base_url =
-            copy.openlist.public_base_url.map(|_| "<configured>".into());
-        copy.openlist.proxy_url = copy.openlist.proxy_url.map(|_| "<configured>".into());
+        for backend in &mut copy.storage.backends {
+            backend.label = configured_text(&backend.label);
+            backend.endpoint_url = configured_text(&backend.endpoint_url);
+            backend.username = "<redacted>".into();
+            backend.base_dir = "<redacted>".into();
+            backend.site_url = backend.site_url.take().map(|_| "<configured>".into());
+            backend.proxy_url = backend.proxy_url.take().map(|_| "<configured>".into());
+        }
+        if let Some(legacy) = copy.legacy_openlist.as_mut() {
+            legacy.endpoint_url = configured_text(&legacy.endpoint_url);
+            legacy.username = "<redacted>".into();
+            legacy.password = "<redacted>".into();
+            legacy.base_dir = "<redacted>".into();
+            legacy.public_base_url = legacy.public_base_url.take().map(|_| "<configured>".into());
+            legacy.proxy_url = legacy.proxy_url.take().map(|_| "<configured>".into());
+        }
         copy.updater.proxy_url = copy.updater.proxy_url.map(|_| "<configured>".into());
         // The download folder holds the OS user name; the custom addresses can name a
         // private host. Whether they are set is what helps, not what they are.
         copy.download_dir = PathBuf::from("<redacted>");
         let configured = |value: Option<String>| value.map(|_| "<configured>".to_owned());
         copy.network.custom_relay_url = configured(copy.network.custom_relay_url);
+        for relay in &mut copy.network.relays {
+            relay.url = "<configured>".into();
+            relay.auth_token = relay.auth_token.take().map(|_| "<redacted>".into());
+        }
         copy.telemetry.endpoint_url = configured(copy.telemetry.endpoint_url);
         copy.updater.custom_endpoint_url = configured(copy.updater.custom_endpoint_url);
         copy.updater.mirror_prefix = configured(copy.updater.mirror_prefix);
+        if !copy.network.proxy.manual_url.trim().is_empty() {
+            copy.network.proxy.manual_url = "<configured>".into();
+        }
+        if !copy.network.proxy.no_proxy.is_empty() {
+            copy.network.proxy.no_proxy = vec!["<configured>".into()];
+        }
+        if !copy.network.proxy.username.is_empty() {
+            copy.network.proxy.username = "<redacted>".into();
+        }
+        for rule in &mut copy.network.proxy.rules {
+            if rule.target.contains(':') {
+                rule.target = "<configured>".into();
+            }
+        }
         copy
     }
 }
@@ -466,32 +540,10 @@ mod tests {
     }
 
     #[test]
-    fn an_openlist_address_that_cannot_work_is_refused_before_it_is_saved() {
-        let mut cfg = AppConfig::default();
-        cfg.validate().unwrap();
-        for typo in [
-            "nas.local:5244/dav",
-            "ftp://nas/dav",
-            "http://alist.example.com/dav",
-        ] {
-            cfg.openlist.endpoint_url = typo.into();
-            let err = cfg.validate().unwrap_err();
-            assert_eq!(err.code, ErrorCode::InvalidConfig, "{typo}");
-        }
-        cfg.openlist.endpoint_url = "https://alist.example.com/dav".into();
-        cfg.validate().unwrap();
-        // Cleartext to the internet only when the user said so.
-        cfg.openlist.endpoint_url = "http://alist.example.com/dav".into();
-        cfg.openlist.allow_insecure_http = true;
-        cfg.validate().unwrap();
-    }
-
-    #[test]
     fn recovery_defaults_share_nothing() {
         let config = AppConfig::recovery_defaults();
         assert!(!config.clipboard.enabled);
         assert!(!config.clipboard.sync_with_trusted_devices);
-        assert!(!config.clipboard.sync_via_openlist);
         assert!(!config.telemetry.enabled);
         assert!(!config.privacy.share_identity);
         // Everything else is the ordinary default.
@@ -506,8 +558,21 @@ mod tests {
             display_name: Some("Alice Liddell".into()),
             ..Default::default()
         };
-        cfg.openlist.endpoint_url = "https://priv.example.com/dav".into();
-        cfg.openlist.password = "supersecret".into();
+        cfg.storage.backends.push(StorageBackendConfig {
+            id: Uuid::new_v4(),
+            label: "Alice's NAS".into(),
+            endpoint_url: "https://priv.example.com/dav".into(),
+            username: "alice-login".into(),
+            base_dir: "alice-drops".into(),
+            site_url: Some("https://site.priv.example.com".into()),
+            ..Default::default()
+        });
+        cfg.legacy_openlist = Some(OpenListConfig {
+            endpoint_url: "https://old.priv.example.com/dav".into(),
+            username: "alice-old".into(),
+            password: "supersecret".into(),
+            ..Default::default()
+        });
         cfg.download_dir = PathBuf::from("/Users/alice/Downloads/Lightning");
         cfg.network.custom_relay_url = Some("https://relay.alice.internal".into());
         cfg.telemetry.endpoint_url = Some("https://t.alice.internal".into());

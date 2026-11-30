@@ -2,7 +2,7 @@
 // record that changed, so it is merged into the list the window already has; a list is fetched
 // whole only at startup, after a resync, and after an action of this window whose result no
 // event reports.
-import type { ClipboardItem, ShareRecord, TransferProgressEvent } from "./tauri.ts";
+import type { ClipboardItem, ShareRecord, TransferProgressEvent } from "./tauri/index.ts";
 
 /**
  * One list that is both fetched and changed by events. A fetch takes time, and events keep

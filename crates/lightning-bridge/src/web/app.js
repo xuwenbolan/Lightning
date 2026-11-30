@@ -24,6 +24,9 @@
   };
   let token = store.get(KEY);
   let desktopName = store.get(NAME_KEY);
+  // The computer's `<label>.local` name, from the session; see "Moving to the .local name".
+  let localHost = '';
+  const IP_HOST = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:.]+\])$/i;
 
   // ---------------------------------------------------------------------------------------
   // Words
@@ -63,6 +66,10 @@
       pairInvalid: 'This QR code has expired or was already used. Show a new one on the computer.',
       pairTooMany: 'Too many attempts. Wait a minute, then scan again.',
       pairUnreachable: 'Can’t reach the computer. Make sure this phone and the computer are on the same network.',
+      moveTitle: (h) => 'Open with ' + h + ' instead',
+      moveBody: 'No certificate warning, and it is the same page as the Home Screen icon. This page, opened by address, then shows Not paired.',
+      moveNow: 'Switch',
+      moveFailed: 'Could not switch. Try again, or keep using this page.',
       installTitle: 'Add Lightning to your Home screen',
       installAndroid: 'Open it like an app next time: in the browser menu (⋮), choose Add to Home screen.',
       installIos: 'Open it like an app next time: tap Share, then Add to Home Screen.',
@@ -167,6 +174,10 @@
       pairInvalid: '二维码已过期或已用过，请在电脑上重新显示二维码。',
       pairTooMany: '尝试次数过多，请一分钟后再扫。',
       pairUnreachable: '连不上电脑，请确认手机和电脑在同一个网络。',
+      moveTitle: (h) => '改用 ' + h + ' 打开',
+      moveBody: '没有证书警告，和主屏幕图标是同一个页面。改用后，这个按 IP 地址打开的页面会显示「未配对」。',
+      moveNow: '改用',
+      moveFailed: '没能改用，请重试，或继续使用这个页面。',
       installTitle: '把 Lightning 添加到主屏幕',
       installAndroid: '下次像 App 一样直接打开：在浏览器菜单（⋮）里选择“添加到主屏幕”。',
       installIos: '下次像 App 一样直接打开：点“分享”，再选“添加到主屏幕”。',
@@ -266,7 +277,7 @@
       // A radio group is one stop for Tab; the arrow keys move within it.
       b.tabIndex = checked ? 0 : -1;
     }
-    renderInstallTip();
+    renderMoveTip();
     renderConn();
     renderOutbox(true);
     renderQueue();
@@ -496,6 +507,10 @@
         if (r.data.desktop_name && r.data.desktop_name !== desktopName) {
           desktopName = r.data.desktop_name;
           store.set(NAME_KEY, desktopName);
+        }
+        if ((r.data.local_host || '') !== localHost) {
+          localHost = r.data.local_host || '';
+          renderMoveTip();
         }
         setConn('ok');
         renderConn();
@@ -1150,7 +1165,8 @@
     renderInstallTip();
   });
   function renderInstallTip() {
-    const show = !!token && store.get(TIP_KEY) !== 'dismissed' && !standalone();
+    // Opened by address: adding this origin to the Home screen would keep the warning.
+    const show = !!token && store.get(TIP_KEY) !== 'dismissed' && !standalone() && !moveOffered();
     $('installTip').hidden = !show;
     if (!show) return;
     const ua = navigator.userAgent;
@@ -1166,6 +1182,37 @@
     installPrompt = null;
     store.set(TIP_KEY, 'dismissed');
     renderInstallTip();
+  });
+
+  // Moving to the .local name. Opened by address (a pairing QR's fallback link) while the computer has a `.local` name:
+  // offer to move there. That origin is the one the iPhone's Home Screen icon opens and the
+  // one its root certificate vouches for, but it keeps its own storage, so the pairing is
+  // carried over with a one-time code that re-links this same phone (asked for signed in;
+  // no token goes into the link). The new page claims it as it claims any pairing link.
+  function moveOffered() {
+    return !!token && !!localHost && location.protocol === 'https:' && IP_HOST.test(location.hostname);
+  }
+  function renderMoveTip() {
+    const show = moveOffered();
+    $('moveTip').hidden = !show;
+    if (show) $('moveTitle').textContent = S.moveTitle(localHost);
+    renderInstallTip();
+  }
+  $('moveNow').addEventListener('click', async () => {
+    const btn = $('moveNow');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/v1/session/relink', { method: 'POST' });
+      const url = r.ok && r.data && typeof r.data.url === 'string' ? r.data.url : '';
+      if (url.startsWith(location.protocol + '//' + localHost + ':')) {
+        location.assign(url);
+        return;
+      }
+      toast(r.status === 429 ? S.pairTooMany : S.moveFailed);
+    } catch {
+      toast(S.moveFailed);
+    }
+    btn.disabled = false;
   });
 
   // ---------------------------------------------------------------------------------------

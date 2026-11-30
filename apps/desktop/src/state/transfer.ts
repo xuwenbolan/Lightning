@@ -3,15 +3,23 @@
 // it), so looking at another page, or leaving through the page's own "Add Device", neither
 // empties the selection nor loses the result of something that was still running.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { LinkClaims } from "@/lib/activity";
 import { copyText } from "@/lib/copy";
 import { localProblem, toProblem, type Problem } from "@/lib/errors";
 import { describePaths, mergeItems, type PickedItem } from "@/lib/files";
+import { useTauriEvent } from "@/lib/hooks";
 import { extractShareLink, inspectTicket, type TicketPreview } from "@/lib/links";
 import { isPhone } from "@/lib/present";
 import { DEFAULT_LINK_OPTIONS, shareRequest, type LinkOptions } from "@/lib/share-request";
-import { api, type ShareRecord, type TrustedDevice } from "@/lib/tauri";
+import { api, type ShareRecord } from "@/lib/tauri";
+import { targetId, targetName, type SendTarget } from "./requests-model";
 
-export type DeviceSend = { kind: "sending" } | { kind: "sent" } | { kind: "error"; problem: Problem };
+/** A direct send this window started, by target id, until the core has it (then `offers_updated`). */
+export type DeviceSend =
+  | { kind: "sending" }
+  | { kind: "sent" }
+  /** `send_to_*` refused: shown as a failed row of the sending strip until dismissed. */
+  | { kind: "error"; problem: Problem; name: string; paths: string[] };
 
 export interface CreatedShare {
   share: ShareRecord;
@@ -31,9 +39,8 @@ export interface ReceiveJob {
   problem: Problem | null;
 }
 
-/** How long a tile keeps showing "Sent", and how long it keeps a failure. */
+/** How long a tile keeps showing "Sent" (the offer's own state takes over from there). */
 const SENT_MS = 2500;
-const FAILED_MS = 8000;
 /** Finished receives kept on the Receive tab; the full history is in Activity. */
 const KEPT_RECEIVES = 5;
 
@@ -48,8 +55,10 @@ export interface TransferSession {
   removeItem: (path: string) => void;
 
   deviceSends: Record<string, DeviceSend>;
-  /** Send `paths` to a trusted device. Its tile shows the progress and the result. */
-  sendTo: (device: TrustedDevice, paths: string[]) => Promise<void>;
+  /** Send `paths` to a device or a person. Its tile and the sending strip follow it. */
+  sendTo: (target: SendTarget, paths: string[]) => Promise<void>;
+  /** Forget a send that could not be started (its strip row's ✕). */
+  dismissSendFailure: (targetId: string) => void;
 
   options: LinkOptions;
   setOptions: (patch: Partial<LinkOptions>) => void;
@@ -77,6 +86,13 @@ export interface TransferSession {
   dismissReceive: (id: number) => void;
   /** Put a failed receive's link back into the form, to try again (with a password, say). */
   retryReceive: (job: ReceiveJob) => void;
+  /**
+   * The link of each transfer row that is a link receive started in this window, by task id:
+   * what Activity's "Try Again" receives again. Links are not kept across a restart.
+   */
+  retryLinks: ReadonlyMap<string, string>;
+  /** Receive the link of transfer `taskId` again (Activity's "Try Again"). */
+  retryLink: (taskId: string) => void;
   /** A share link arrived from outside the form (pasted on any page): show it in the form. */
   offerLink: (link: string) => void;
   /** Such a link is in the form and the form has not moved focus to it yet. */
@@ -98,6 +114,10 @@ export function useTransferSession(onShare: (share: ShareRecord) => void): Trans
   const [ticketProblem, setTicketProblem] = useState<Problem | null>(null);
   const [receives, setReceives] = useState<ReceiveJob[]>([]);
   const [linkOffered, setLinkOffered] = useState(false);
+  const claims = useRef(new LinkClaims());
+  const [retryLinks, setRetryLinks] = useState<ReadonlyMap<string, string>>(() => new Map());
+  /** The password each retryable link was received with, by link; only in memory. */
+  const linkPasswords = useRef(new Map<string, string | undefined>());
 
   const timers = useRef(new Map<string, number>());
   useEffect(() => {
@@ -139,34 +159,43 @@ export function useTransferSession(onShare: (share: ShareRecord) => void): Trans
 
   const sending = useRef(new Set<string>());
   const sendTo = useCallback(
-    async (device: TrustedDevice, paths: string[]) => {
-      if (paths.length === 0 || sending.current.has(device.id)) return;
-      sending.current.add(device.id);
-      setSendProblem(null);
-      setDeviceSends((sends) => ({ ...sends, [device.id]: { kind: "sending" } }));
+    async (target: SendTarget, paths: string[]) => {
+      const id = targetId(target);
+      if (paths.length === 0 || sending.current.has(id)) return;
+      sending.current.add(id);
+      setDeviceSends((sends) => ({ ...sends, [id]: { kind: "sending" } }));
       let shown: DeviceSend;
       try {
-        if (isPhone(device)) {
+        if (target.kind === "person") {
+          await api.sendToContact(id, paths);
+        } else if (isPhone(target.device)) {
           // A phone has no P2P node: the files wait in a queue it downloads from the bridge page.
-          await api.queueForPhone(device.id, paths);
+          await api.queueForPhone(id, paths);
         } else {
-          // A direct send is not a link: it is followed through `offers_updated`.
-          await api.sendToDevice(device.id, paths);
+          // A direct send is not a link: it is followed through `offers_updated`. An offline
+          // desktop is not an error; the send waits for it (queued).
+          await api.sendToDevice(id, paths);
         }
         shown = { kind: "sent" };
         removeSent(paths);
       } catch (error) {
-        const problem = toProblem(error);
-        shown = { kind: "error", problem };
-        setSendProblem(problem);
+        // Never a dialog: the strip shows it as a failed row (design-w2 4.7).
+        shown = { kind: "error", problem: toProblem(error), name: targetName(target), paths };
       } finally {
-        sending.current.delete(device.id);
+        sending.current.delete(id);
       }
-      setDeviceSends((sends) => ({ ...sends, [device.id]: shown }));
-      expireSend(device.id, shown, shown.kind === "sent" ? SENT_MS : FAILED_MS);
+      setDeviceSends((sends) => ({ ...sends, [id]: shown }));
+      if (shown.kind === "sent") expireSend(id, shown, SENT_MS);
     },
     [removeSent, expireSend],
   );
+  const dismissSendFailure = useCallback((id: string) => {
+    setDeviceSends((sends) => {
+      if (sends[id]?.kind !== "error") return sends;
+      const { [id]: _dismissed, ...rest } = sends;
+      return rest;
+    });
+  }, []);
 
   const setOptions = useCallback(
     (patch: Partial<LinkOptions>) => setOptionsState((current) => ({ ...current, ...patch })),
@@ -189,7 +218,7 @@ export function useTransferSession(onShare: (share: ShareRecord) => void): Trans
       onShare(share);
       removeSent(request.paths);
       // The link is the whole point of creating a share, so put it on the clipboard right away.
-      setCreated({ share, copied: await copyText(share.share_uri) });
+      setCreated({ share, copied: await copyText(share.share_uri, { kind: "own_share_link" }) });
     } catch (error) {
       setSendProblem(toProblem(error));
     } finally {
@@ -210,41 +239,67 @@ export function useTransferSession(onShare: (share: ShareRecord) => void): Trans
   const finishReceive = useCallback((id: number, patch: Partial<ReceiveJob>) => {
     setReceives((jobs) => jobs.map((job) => (job.id === id ? { ...job, ...patch } : job)));
   }, []);
+  /** Start downloading `link`; false when that link is downloading already. */
+  const startReceive = useCallback(
+    (link: string, password: string | undefined) => {
+      // The same link twice at once would download the same files into the same folder.
+      if (receiving.current.has(link)) return false;
+      receiving.current.add(link);
+      const id = nextJob.current++;
+      const job: ReceiveJob = {
+        id,
+        link,
+        preview: inspectTicket(link),
+        state: "running",
+        files: [],
+        problem: null,
+      };
+      setReceives((jobs) => {
+        const finished = jobs.filter((other) => other.state !== "running");
+        const dropped = new Set(finished.slice(KEPT_RECEIVES).map((other) => other.id));
+        return [job, ...jobs.filter((other) => !dropped.has(other.id))];
+      });
+      linkPasswords.current.set(link, password);
+      claims.current.expect(id, link, Date.now());
+      // Not awaited: its row is in Activity, and the form takes the next link.
+      api
+        .receiveTicket(link, password)
+        .then(
+          (files) => finishReceive(id, { state: "done", files }),
+          (error) => finishReceive(id, { state: "failed", problem: toProblem(error) }),
+        )
+        .finally(() => {
+          receiving.current.delete(link);
+          claims.current.settle(id);
+        });
+      return true;
+    },
+    [finishReceive],
+  );
   const receive = useCallback(() => {
     const link = extractShareLink(ticket);
     if (!link) {
       if (ticket.trim()) setTicketProblem(localProblem("invalid_ticket"));
       return;
     }
-    // The same link twice at once would download the same files into the same folder.
-    if (receiving.current.has(link)) return;
-    receiving.current.add(link);
-    const id = nextJob.current++;
-    const job: ReceiveJob = {
-      id,
-      link,
-      preview: inspectTicket(link),
-      state: "running",
-      files: [],
-      problem: null,
-    };
-    setReceives((jobs) => {
-      const finished = jobs.filter((other) => other.state !== "running");
-      const dropped = new Set(finished.slice(KEPT_RECEIVES).map((other) => other.id));
-      return [job, ...jobs.filter((other) => !dropped.has(other.id))];
-    });
-    // The download is not awaited here: its row is in Activity, and the form takes the next link.
-    api
-      .receiveTicket(link, ticketPassword.trim() || undefined)
-      .then(
-        (files) => finishReceive(id, { state: "done", files }),
-        (error) => finishReceive(id, { state: "failed", problem: toProblem(error) }),
-      )
-      .finally(() => receiving.current.delete(link));
+    if (!startReceive(link, ticketPassword.trim() || undefined)) return;
     setTicketText("");
     setTicketPassword("");
     setTicketProblem(null);
-  }, [ticket, ticketPassword, finishReceive]);
+  }, [ticket, ticketPassword, startReceive]);
+
+  // Which transfer row each link receive opened, for Activity's "Try Again".
+  useTauriEvent(api.onCoreEvent, (ev) => {
+    if (ev.event !== "transfer_progress") return;
+    if (claims.current.observe(ev, Date.now())) setRetryLinks(claims.current.links());
+  });
+  const retryLink = useCallback(
+    (taskId: string) => {
+      const link = claims.current.links().get(taskId);
+      if (link) startReceive(link, linkPasswords.current.get(link));
+    },
+    [startReceive],
+  );
 
   const dismissReceive = useCallback(
     (id: number) => setReceives((jobs) => jobs.filter((job) => job.id !== id)),
@@ -275,6 +330,7 @@ export function useTransferSession(onShare: (share: ShareRecord) => void): Trans
     removeItem,
     deviceSends,
     sendTo,
+    dismissSendFailure,
     options,
     setOptions,
     optionsOpen,
@@ -295,6 +351,8 @@ export function useTransferSession(onShare: (share: ShareRecord) => void): Trans
     receive,
     dismissReceive,
     retryReceive,
+    retryLinks,
+    retryLink,
     offerLink,
     linkOffered,
     linkOfferHandled: useCallback(() => setLinkOffered(false), []),

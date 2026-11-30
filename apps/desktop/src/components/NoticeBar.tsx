@@ -1,4 +1,4 @@
-import { X } from "lucide-react";
+import { AlertTriangle, X } from "lucide-react";
 import { IconButton, PushButton } from "@/components/ui/primitives";
 
 /**
@@ -23,6 +23,7 @@ export function NoticeBar({
 }) {
   return (
     <div className="lt-notice" data-tone={tone} role={tone === "danger" ? "alert" : "status"}>
+      {tone === "danger" && <AlertTriangle className="lt-notice-icon" strokeWidth={2} aria-hidden />}
       <div className="lt-notice-text">{children}</div>
       {action && onAction && <PushButton onClick={onAction}>{action}</PushButton>}
       {dismissLabel && onDismiss && (

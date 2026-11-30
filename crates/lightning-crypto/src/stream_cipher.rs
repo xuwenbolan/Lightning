@@ -3,7 +3,6 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use rand::RngCore;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -35,7 +34,7 @@ pub enum CipherError {
 
 pub fn generate_key() -> [u8; 32] {
     let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
+    rand::fill(&mut key);
     key
 }
 
@@ -97,7 +96,7 @@ where
 
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut base_nonce = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut base_nonce);
+    rand::fill(&mut base_nonce);
 
     let mut header = [0u8; HEADER_LEN];
     header[..4].copy_from_slice(STREAM_MAGIC);
@@ -151,6 +150,113 @@ where
 
     writer.flush().await?;
     Ok(written)
+}
+
+/// The same format as [`encrypt_stream`], but with every chunk encrypted on its own: the
+/// nonce and the authenticated data of a chunk depend only on the header, its index and
+/// whether it is the last one, all known up front from the plain length. So different parts
+/// of one input can be encrypted at the same time, in any order, and a part can be encrypted
+/// again (for a retried upload) with exactly the same result. The concatenation of
+/// [`ChunkEncryptor::header`] and every chunk's frame in index order is a stream
+/// [`decrypt_stream`] reads.
+pub struct ChunkEncryptor {
+    cipher: XChaCha20Poly1305,
+    header: [u8; HEADER_LEN],
+    base_nonce: [u8; 16],
+    chunk_size: u32,
+    plain_len: u64,
+}
+
+impl ChunkEncryptor {
+    /// An encryptor for `plain_len` bytes of input, with a fresh random nonce.
+    pub fn new(key: &[u8; 32], chunk_size: u32, plain_len: u64) -> Result<Self, CipherError> {
+        let mut base_nonce = [0u8; 16];
+        rand::fill(&mut base_nonce);
+        Self::with_nonce(key, chunk_size, plain_len, base_nonce)
+    }
+
+    fn with_nonce(
+        key: &[u8; 32],
+        chunk_size: u32,
+        plain_len: u64,
+        base_nonce: [u8; 16],
+    ) -> Result<Self, CipherError> {
+        if chunk_size == 0 || chunk_size > 16 * 1024 * 1024 {
+            return Err(CipherError::InvalidChunkSize(chunk_size));
+        }
+        let mut header = [0u8; HEADER_LEN];
+        header[..4].copy_from_slice(STREAM_MAGIC);
+        header[4] = STREAM_VERSION;
+        header[5..9].copy_from_slice(&chunk_size.to_le_bytes());
+        header[9..25].copy_from_slice(&base_nonce);
+        Ok(Self {
+            cipher: XChaCha20Poly1305::new(key.into()),
+            header,
+            base_nonce,
+            chunk_size,
+            plain_len,
+        })
+    }
+
+    /// What the stream starts with.
+    pub fn header(&self) -> &[u8] {
+        &self.header
+    }
+
+    pub fn chunk_size(&self) -> u32 {
+        self.chunk_size
+    }
+
+    /// How many chunks the input is cut into. An empty input still has one, empty, chunk.
+    pub fn chunk_count(&self) -> u64 {
+        self.plain_len.div_ceil(u64::from(self.chunk_size)).max(1)
+    }
+
+    /// Where chunk `index` starts in the input, and how long it is.
+    pub fn chunk_plain_range(&self, index: u64) -> (u64, usize) {
+        let start = index.saturating_mul(u64::from(self.chunk_size));
+        let len = self
+            .plain_len
+            .saturating_sub(start)
+            .min(u64::from(self.chunk_size));
+        (start, len as usize)
+    }
+
+    /// The size of chunk `index`'s frame in the stream.
+    pub fn frame_len(&self, index: u64) -> u64 {
+        let (_, len) = self.chunk_plain_range(index);
+        (1 + 4 + POLY1305_TAG_LEN + len) as u64
+    }
+
+    /// The frame for chunk `index`: its flag, its length and its ciphertext. `plain` must be
+    /// exactly that chunk of the input.
+    pub fn encrypt_chunk(&self, index: u64, plain: &[u8]) -> Result<Vec<u8>, CipherError> {
+        let chunks = self.chunk_count();
+        if index >= chunks || plain.len() != self.chunk_plain_range(index).1 {
+            return Err(CipherError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the chunk does not match the input it was made for",
+            )));
+        }
+        let is_final = index + 1 == chunks;
+        let nonce = derive_chunk_nonce(&self.base_nonce, index);
+        let aad = build_aad(&self.header, index, is_final);
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plain,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CipherError::AuthenticationFailed(index))?;
+        let mut frame = Vec::with_capacity(5 + ciphertext.len());
+        frame.push(u8::from(is_final));
+        frame.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&ciphertext);
+        Ok(frame)
+    }
 }
 
 /// Stream-decrypt authenticated chunks produced by `encrypt_stream`.
@@ -281,6 +387,57 @@ mod tests {
             .expect("decrypt");
         assert_eq!(plain_len as usize, data.len());
         assert_eq!(decrypted, data);
+    }
+
+    /// Chunks encrypted on their own, in any order, make the same stream as
+    /// `encrypt_stream` with the same nonce, and that stream decrypts.
+    #[tokio::test]
+    async fn chunks_encrypted_separately_form_the_same_stream() {
+        let key = generate_key();
+        for (len, chunk) in [
+            (0usize, 1024u32),
+            (1, 1024),
+            (1024, 1024),
+            (5000, 1024),
+            (3, 1),
+        ] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut streamed = Vec::new();
+            encrypt_stream(data.as_slice(), &mut streamed, &key, chunk)
+                .await
+                .unwrap();
+            let nonce: [u8; 16] = streamed[9..25].try_into().unwrap();
+            let enc = ChunkEncryptor::with_nonce(&key, chunk, len as u64, nonce).unwrap();
+            assert_eq!(enc.header(), &streamed[..HEADER_LEN]);
+
+            let mut frames: Vec<(u64, Vec<u8>)> = (0..enc.chunk_count())
+                .rev()
+                .map(|i| {
+                    let (start, n) = enc.chunk_plain_range(i);
+                    let start = start as usize;
+                    let frame = enc.encrypt_chunk(i, &data[start..start + n]).unwrap();
+                    assert_eq!(frame.len() as u64, enc.frame_len(i));
+                    (i, frame)
+                })
+                .collect();
+            frames.sort_by_key(|(i, _)| *i);
+            let mut joined = enc.header().to_vec();
+            for (_, frame) in frames {
+                joined.extend(frame);
+            }
+            assert_eq!(joined, streamed, "len {len}");
+            assert_eq!(joined.len() as u64, encrypted_len(len as u64, chunk));
+
+            let mut out = Vec::new();
+            decrypt_stream(joined.as_slice(), &mut out, &key)
+                .await
+                .unwrap();
+            assert_eq!(out, data);
+        }
+        // A chunk of the wrong size is refused rather than producing a broken stream.
+        let enc = ChunkEncryptor::new(&key, 1024, 2000).unwrap();
+        assert!(enc.encrypt_chunk(0, &[0u8; 10]).is_err());
+        assert!(enc.encrypt_chunk(2, &[]).is_err());
     }
 
     #[tokio::test]

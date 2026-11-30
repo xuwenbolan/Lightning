@@ -1,0 +1,10 @@
+{
+ "start": {
+  "connected": [],
+  "version": "iperf 3.18",
+  "system_info": "Linux bench-host 6.12.0 x86_64"
+ },
+ "intervals": [],
+ "end": {},
+ "error": "unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: Connection refused"
+}

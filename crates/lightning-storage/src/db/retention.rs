@@ -69,7 +69,7 @@ impl StateDb {
                 let ended = share.status != ShareStatus::Active;
                 let old = share.created_at < older_than
                     && share.policy.expires_at.is_none_or(|at| at < older_than);
-                let cleanup_due = share.openlist.as_ref().is_some_and(|o| o.cleanup.is_some());
+                let cleanup_due = share.cloud.as_ref().is_some_and(|o| o.cleanup.is_some());
                 if ended && old && !cleanup_due {
                     doomed.push(id);
                 }
@@ -89,7 +89,7 @@ mod tests {
     use super::*;
     use chrono::Duration;
     use lightning_proto::{
-        OpenListShareState, RemoteCleanup, RemoteCleanupState, ShareControlScope, ShareMode,
+        CloudShareState, RemoteCleanup, RemoteCleanupState, ShareControlScope, ShareMode,
         SharePolicy, TransferDirection,
     };
     use uuid::Uuid;
@@ -171,7 +171,8 @@ mod tests {
             origin: Default::default(),
             audience_node_id: None,
             skipped_entries: 0,
-            openlist: cleanup.then_some(OpenListShareState {
+            storage_id: None,
+            cloud: cleanup.then_some(CloudShareState {
                 origin: None,
                 public_link: true,
                 cleanup: Some(RemoteCleanup {

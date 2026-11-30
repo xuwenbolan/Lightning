@@ -7,7 +7,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const css = readFileSync(new URL("../index.css", import.meta.url), "utf8").replace(
+// index.css imports the stylesheet in parts (src/styles/); read them in its order.
+const index = readFileSync(new URL("../index.css", import.meta.url), "utf8");
+const css = [...index.matchAll(/@import "\.\/(styles\/[\w-]+\.css)";/g)]
+  .map((m) => readFileSync(new URL(`../${m[1]}`, import.meta.url), "utf8"))
+  .join("\n")
+  .replace(
   /\/\*[\s\S]*?\*\//g,
   "",
 );
@@ -94,15 +99,25 @@ const SURFACES = {
   // A push button or a focused field in a row of a group: the lightest stack in the dark theme.
   "control in a group": ["--paper", "--surface", "--control"],
   "tile under the pointer": ["--paper", "--surface", "--tint-soft"],
+  // The request bar is the one tinted surface.
+  "request bar": ["--paper", "--request-bg"],
+  // A monogram in a list row or a tile, and one in a selected row.
+  "monogram on paper": ["--paper", "--avatar-bg"],
+  "monogram on a surface": ["--paper", "--surface", "--avatar-bg"],
+  "monogram in a selected row": ["--paper", "--fill-2", "--avatar-bg"],
 };
+
+/** Everywhere text sits, except inside a monogram (only its letters go there). */
+const WINDOW_SURFACES = Object.keys(SURFACES).filter((name) => !name.startsWith("monogram"));
 
 const TEXT = 4.5;
 const MARK = 3;
 
 // [token, minimum ratio, surfaces it appears on]
 const PAIRINGS = [
-  ["--label", TEXT, Object.keys(SURFACES)],
-  ["--label-2", TEXT, Object.keys(SURFACES)],
+  ["--label", TEXT, WINDOW_SURFACES],
+  ["--label-2", TEXT, WINDOW_SURFACES],
+  ["--danger", TEXT, ["request bar"]],
   [
     "--danger",
     TEXT,
@@ -113,6 +128,11 @@ const PAIRINGS = [
   ["--ok", MARK, ["paper", "surface", "sidebar", "selected row"]],
   ["--danger", MARK, ["selected row"]],
   ["--tint-fill", MARK, ["paper", "surface"]],
+  [
+    "--avatar-fg",
+    TEXT,
+    ["monogram on paper", "monogram on a surface", "monogram in a selected row"],
+  ],
 ];
 
 for (const [themeName, theme] of Object.entries(THEMES)) {
@@ -135,6 +155,11 @@ for (const [themeName, theme] of Object.entries(THEMES)) {
   test(`${themeName}: the default button's label reads on the accent fill`, () => {
     const ratio = contrast(color("--on-tint"), color("--tint-fill"));
     assert.ok(ratio >= TEXT, `--on-tint on --tint-fill: ${ratio.toFixed(2)}:1`);
+  });
+
+  test(`${themeName}: the count badge's number reads on its fill`, () => {
+    const ratio = contrast(color("--badge-fg"), color("--badge-bg"));
+    assert.ok(ratio >= TEXT, `--badge-fg on --badge-bg: ${ratio.toFixed(2)}:1`);
   });
 
   test(`${themeName}: the success badge's glyph reads on the status green`, () => {

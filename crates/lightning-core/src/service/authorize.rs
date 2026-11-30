@@ -642,7 +642,8 @@ mod tests {
             origin: Default::default(),
             audience_node_id: None,
             skipped_entries: 0,
-            openlist: None,
+            storage_id: None,
+            cloud: None,
         }
     }
 

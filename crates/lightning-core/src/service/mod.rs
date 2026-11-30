@@ -6,10 +6,12 @@
 //!
 //! - `shares`: creating and restoring P2P shares; revoking, expiring and listing shares
 //! - `authorize`: answering a peer that asks to download a share
-//! - `openlist`: archiving to OpenList, receiving from it, the connection test
+//! - `openlist`: archiving to OpenList, receiving from it, cleaning up after it
+//! - `storage`: the storage backends in Settings, their passwords in the secret store
 //! - `transfers`: receiving tickets; the active-transfer count and the Activity rows
 //! - `devices`: trusted desktops, sending to them, presence, incoming offers
 //! - `contacts`: People (other humans), their suggestions and the identity sent to peers
+//! - `contact_presence`: whether People are online
 //! - `invites`: pairing a device or adding a person with a one-time invite
 //! - `offers`: direct sends to devices and people, and the requests they become
 //! - `bridge`: when the LAN bridge listens and what state it is in; transfers through it
@@ -27,6 +29,8 @@ pub(crate) mod authorize;
 mod background;
 pub(crate) mod bridge;
 pub(crate) mod clipboard_sync;
+pub(crate) mod cloud;
+pub(crate) mod contact_presence;
 pub(crate) mod contacts;
 mod describe;
 pub(crate) mod devices;
@@ -34,14 +38,16 @@ mod housekeeping;
 pub(crate) mod invites;
 pub(crate) mod ios_setup;
 mod ios_shortcut_links;
+pub(crate) mod network;
 pub(crate) mod offers;
-mod openlist;
 pub(crate) mod outbox;
 pub(crate) mod pairing;
 mod password_throttle;
 mod peers;
+mod relay_tokens;
 mod serving;
 pub(crate) mod shares;
+pub(crate) mod storage;
 pub(crate) mod transfers;
 
 #[cfg(test)]
@@ -49,6 +55,7 @@ mod tests;
 
 pub use crate::events::{AppEvent, StartupNotice};
 pub use bridge::BridgeStatus;
+pub use cloud::StorageCheck;
 pub use housekeeping::{
     HousekeepingReport, ENDED_SHARE_DAYS, TRANSFER_HISTORY_DAYS, TRANSFER_HISTORY_MAX,
 };
@@ -56,10 +63,15 @@ pub use invites::{Invite, InviteDetails};
 pub use ios_setup::{
     IosSetup, IosShortcutKind, IosShortcutOffer, IosShortcutSource, SETUP_TOKEN_TTL, SETUP_TTL,
 };
-pub use openlist::OpenListCheck;
+pub use lightning_netenv::NetworkStatus;
+pub use network::{
+    ConnectionTest, NetworkTestRow, NetworkTestTarget, ProxyCredentials, UpdaterRoute,
+};
 pub use pairing::{
     PairLink, PhonePairing, PhonePairingOutcome, ShortcutCredentials, PAIRING_CODE_TTL,
 };
+pub use relay_tokens::RelayTokenState;
+pub use storage::{SecretBackend, StorageBackendView, StorageSettings};
 
 use crate::clipboard::SystemClipboard;
 use crate::config::AppConfig;
@@ -80,7 +92,9 @@ use lightning_net::{
     load_or_reset_secret_key, DataAccessAuthorizer, DiscoveryConfig, P2pNode, SecretKey,
     StoreConfig,
 };
+use lightning_netenv::NetEnv;
 use lightning_proto::{AppVersion, TelemetryArch, TelemetryEvent, TelemetryLocale, TelemetryOs};
+use lightning_secrets::SecretStore;
 use lightning_storage::StateDb;
 use offers::OffersState;
 use std::net::{IpAddr, Ipv4Addr};
@@ -109,6 +123,9 @@ pub struct ServiceOptions {
     pub lan_bridge: bool,
     /// Watch the system clipboard and write text from other devices to it.
     pub system_clipboard: bool,
+    /// Proxy environment variables (`HTTPS_PROXY`, ...) come before the system's proxy
+    /// settings, as a command-line tool is expected to behave. Always so on Linux.
+    pub proxy_env_first: bool,
 }
 
 impl Default for ServiceOptions {
@@ -117,6 +134,7 @@ impl Default for ServiceOptions {
         Self {
             lan_bridge: true,
             system_clipboard: true,
+            proxy_env_first: false,
         }
     }
 }
@@ -136,6 +154,12 @@ struct StartOptions {
     instance: Option<InstanceLock>,
     /// The address the LAN bridge binds.
     bridge_bind: IpAddr,
+    /// Where secrets are kept: the storage backends' and the proxy's passwords.
+    secrets: SecretStore,
+    /// The network environment, and whether it follows this machine's proxy settings.
+    net: NetEnv,
+    net_attached: bool,
+    proxy_env_first: bool,
 }
 
 impl LightningService {
@@ -156,11 +180,17 @@ impl LightningService {
     ) -> anyhow::Result<Arc<Self>> {
         let OwnedDataDir {
             instance,
-            config,
+            mut config,
             db,
             mut notices,
         } = OwnedDataDir::take(&data_dir)?;
-        let (discovery, relay_notice) = production_discovery(&config);
+        let secrets = SecretStore::system(&data_dir);
+        // Before the relay map is built from them.
+        relay_tokens::load_relay_tokens(&mut config, &secrets, &data_dir).await;
+        // Reading the system's proxy settings can take a moment (gsettings on Linux).
+        let settings = config.proxy_settings(options.proxy_env_first);
+        let net = tokio::task::spawn_blocking(move || NetEnv::detect(settings)).await?;
+        let (discovery, relay_notice) = production_discovery(&config, &net);
         notices.extend(relay_notice);
         // A damaged key file is set aside and reported, never silently replaced.
         let (secret_key, damaged_key) = load_or_reset_secret_key(&data_dir.join("node.key"))?;
@@ -181,6 +211,10 @@ impl LightningService {
             },
             instance: Some(instance),
             bridge_bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            secrets,
+            net,
+            net_attached: true,
+            proxy_env_first: options.proxy_env_first,
         })
         .await?;
         notices.extend(svc.blob_store_notice());
@@ -218,16 +252,21 @@ impl LightningService {
     /// A service started this way leaves the system clipboard alone: it is not watched, and
     /// text that arrives from other devices goes into the history only. Only [`start`](Self::start)
     /// attaches the service to the clipboard of the machine it runs on. Its LAN bridge, if
-    /// enabled, listens on loopback only.
+    /// enabled, listens on loopback only. Passwords are kept in a file in `data_dir`, never in
+    /// the system keychain. Its proxy settings are the config's alone: the system's and the
+    /// environment's are not read.
     pub async fn start_with_options(
         data_dir: PathBuf,
-        config: AppConfig,
+        mut config: AppConfig,
         db: StateDb,
         secret_key: SecretKey,
         store_cfg: StoreConfig,
         discovery: DiscoveryConfig,
         enable_bridge: bool,
     ) -> anyhow::Result<Arc<Self>> {
+        let secrets = SecretStore::file(data_dir.join(lightning_secrets::FALLBACK_FILE_NAME));
+        relay_tokens::load_relay_tokens(&mut config, &secrets, &data_dir).await;
+        let net = NetEnv::with_settings(config.proxy_settings(false));
         Self::start_inner(StartOptions {
             data_dir,
             config,
@@ -239,6 +278,10 @@ impl LightningService {
             clipboard: SystemClipboard::detached(),
             instance: None,
             bridge_bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            secrets,
+            net,
+            net_attached: false,
+            proxy_env_first: false,
         })
         .await
     }
@@ -246,7 +289,7 @@ impl LightningService {
     async fn start_inner(options: StartOptions) -> anyhow::Result<Arc<Self>> {
         let StartOptions {
             data_dir,
-            config,
+            mut config,
             db,
             secret_key,
             store_cfg,
@@ -255,10 +298,30 @@ impl LightningService {
             clipboard,
             instance,
             bridge_bind,
+            secrets,
+            net,
+            net_attached,
+            proxy_env_first,
         } = options;
+        let migrated_storage =
+            storage::migrate_legacy_storage(&mut config, &secrets, &data_dir).await;
+        let proxy_password = {
+            let (secrets, config) = (secrets.clone(), config.clone());
+            tokio::task::spawn_blocking(move || network::read_proxy_password(&secrets, &config))
+                .await?
+        };
         let (events, _) = broadcast::channel(256);
-        let telemetry: Arc<dyn TelemetrySink> = BatchTelemetrySink::from_config(&config.telemetry);
+        let telemetry: Arc<dyn TelemetrySink> =
+            BatchTelemetrySink::from_config_with_net(&config.telemetry, &net);
         let authorizer = DataAccessAuthorizer::new();
+        let net = network::NetState::new(
+            net,
+            &config,
+            proxy_env_first,
+            net_attached,
+            secrets.clone(),
+            proxy_password,
+        );
 
         let (offers_tx, offers_rx) = mpsc::unbounded_channel();
         let state = Arc::new(CoreState {
@@ -268,6 +331,7 @@ impl LightningService {
             authorizer: authorizer.clone(),
             telemetry,
             events,
+            secrets,
             startup_notices: OnceLock::new(),
             shares: SharesState::default(),
             transfers: TransfersState::default(),
@@ -277,19 +341,31 @@ impl LightningService {
             clipboard: ClipboardState::new(&config, clipboard),
             bridge: bridge::BridgeState::new(enable_bridge, bridge_bind),
             pairing: pairing::PairingState::default(),
+            cloud: cloud::CloudState::default(),
+            storage: storage::StorageState::default(),
+            net,
             ios_setup: ios_setup::IosSetupState::default(),
         });
         serving::observe(&state);
         let ctrl_delegate = Arc::new(CoreControlDelegate::new(state.clone()));
 
         let p2p = Arc::new(
-            P2pNode::start(secret_key, store_cfg, discovery, ctrl_delegate, authorizer).await?,
+            P2pNode::start_tuned(
+                secret_key,
+                store_cfg,
+                discovery,
+                ctrl_delegate,
+                authorizer,
+                config.network.transport_tuning(),
+            )
+            .await?,
         );
 
         // The node is up, so this process owns the data directory: whatever the previous run
         // left running is dead.
         state.fail_interrupted_transfers();
-        openlist::sweep_temp_dir(&state.data_dir);
+        state.backfill_share_storage_ids(migrated_storage);
+        cloud::sweep_temp_dir(&state.data_dir);
         state.sweep_outbox_archives();
 
         // Record anonymous AppStart telemetry ONLY if user explicitly opted in.
@@ -308,6 +384,7 @@ impl LightningService {
             bridge: Arc::new(Mutex::new(None)),
             _instance: instance,
         });
+        network::NetState::watch(&svc, net_attached);
         svc.start_bridge_at_launch().await;
 
         // P1: Immediately catch up on TTL expiration that elapsed while offline,
@@ -328,7 +405,7 @@ impl LightningService {
         background::spawn_offer_rounds(&svc);
         background::spawn_presence_refresh(&svc);
         background::spawn_address_memory(&svc);
-        background::spawn_openlist_cleanup(&svc);
+        background::spawn_cloud_cleanup(&svc);
         background::spawn_telemetry_flush(&svc);
         background::spawn_housekeeping(&svc);
         background::spawn_outbox_expiry(&svc);
@@ -358,6 +435,9 @@ impl LightningService {
     /// `AppError::field`) when a changed value cannot work or an id differs; then nothing is
     /// changed, in memory or on disk.
     pub fn update_config(&self, new_cfg: AppConfig) -> anyhow::Result<()> {
+        // A new proxy address's password comes from the keychain, which may ask the user:
+        // read before the settings are locked.
+        self.state.net.prefetch_password(&new_cfg);
         // Held across the save, so that of two concurrent updates the one written last is
         // also the one left in memory.
         let mut current = self.state.config.write().expect("cfg lock");
@@ -377,6 +457,19 @@ impl LightningService {
                 "a settings change must be a JSON object"
             ));
         }
+        // As in `update_config`: a new proxy address's password is read before the settings
+        // are locked (from the settings as they are now; should they change meanwhile, it is
+        // read under the lock instead).
+        let provisional = {
+            let current = self.state.config.read().expect("cfg lock");
+            serde_json::to_value(&*current).ok().and_then(|mut merged| {
+                merge_json(&mut merged, patch.clone());
+                serde_json::from_value::<AppConfig>(merged).ok()
+            })
+        };
+        if let Some(provisional) = provisional {
+            self.state.net.prefetch_password(&provisional);
+        }
         let mut current = self.state.config.write().expect("cfg lock");
         let mut merged = serde_json::to_value(&*current)?;
         merge_json(&mut merged, patch);
@@ -386,16 +479,31 @@ impl LightningService {
                 format!("a setting has a value of the wrong type: {err}"),
             )
         })?;
-        self.replace_config(&mut current, new_cfg.clone())?;
-        Ok(new_cfg)
+        self.replace_config(&mut current, new_cfg)?;
+        Ok(current.clone())
     }
 
-    fn replace_config(&self, current: &mut AppConfig, new_cfg: AppConfig) -> anyhow::Result<()> {
+    fn replace_config(
+        &self,
+        current: &mut AppConfig,
+        mut new_cfg: AppConfig,
+    ) -> anyhow::Result<()> {
+        // Storage has its own commands (`service/storage.rs`), which keep passwords in the
+        // secret store and out of reach of whoever sends a whole config.
+        new_cfg.storage = current.storage.clone();
+        new_cfg.legacy_openlist = current.legacy_openlist.clone();
+        relay_tokens::keep_relay_tokens(current, &mut new_cfg);
         new_cfg.validate_change(current)?;
         new_cfg.save(&self.state.data_dir)?;
         self.state.telemetry.configure(&new_cfg.telemetry);
+        self.state.net.apply_config(&new_cfg);
+        let hides_presence = current.privacy.share_presence && !new_cfg.privacy.share_presence;
         let renamed = new_cfg.device_name != current.device_name;
         *current = new_cfg;
+        if hides_presence {
+            // At once, not at the next People round: the UI drops the dots now.
+            self.forget_all_contact_presence();
+        }
         if renamed {
             self.follow_device_name();
         }
@@ -499,6 +607,7 @@ impl LightningService {
             clipboard: db.list_clipboard(10_000).unwrap_or_default(),
             outbox: db.list_outbox(None).unwrap_or_default(),
             contacts: db.list_contacts().unwrap_or_default(),
+            network: serde_json::to_value(self.state.net.env.diagnostics()).ok(),
         }
     }
 }
@@ -552,20 +661,24 @@ fn merge_json(target: &mut serde_json::Value, patch: serde_json::Value) {
     }
 }
 
-/// How the production node finds peers. A custom relay URL that cannot work is left out and
+/// How the production node finds peers. A relay URL that cannot work is left out and
 /// reported: it is free text in Settings, and iroh refuses to start on one it cannot parse,
 /// which used to keep the app from ever launching again.
-fn production_discovery(config: &AppConfig) -> (DiscoveryConfig, Option<StartupNotice>) {
-    let (custom_relay_url, notice) = match config.network.relay_url() {
-        Ok(url) => (url, None),
-        Err(err) => {
-            warn!(%err, "ignoring the custom relay URL from the settings; using the default relays");
-            (None, Some(StartupNotice::RelayUrlIgnored))
+fn production_discovery(
+    config: &AppConfig,
+    net: &NetEnv,
+) -> (DiscoveryConfig, Option<StartupNotice>) {
+    let (relays, notice) = match config.network.relay_choice() {
+        Ok(relays) => (relays, None),
+        Err(usable) => {
+            warn!("ignoring relay URLs from the settings that cannot work");
+            (usable, Some(StartupNotice::RelayUrlIgnored))
         }
     };
     let discovery = DiscoveryConfig::Production {
-        custom_relay_url,
+        relays,
         lan_discovery: config.network.lan_discovery,
+        net: Some(net.clone()),
     };
     (discovery, notice)
 }

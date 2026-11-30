@@ -7,7 +7,7 @@
 // web APIs cannot. So a sensitive copy (the default) is not retried through them when the Rust
 // write fails: the caller shows that the copy failed instead. See `copy-core.ts`.
 import { type CopyOptions, writeClipboard } from "./copy-core.ts";
-import { ABSENT, api } from "./tauri.ts";
+import { ABSENT, api } from "./tauri/index.ts";
 
 /** Synchronous copy through a selection; works without the async Clipboard API's conditions. */
 function copyThroughSelection(text: string): boolean {
@@ -36,7 +36,8 @@ function copyThroughSelection(text: string): boolean {
  */
 export function copyText(text: string, options: CopyOptions = {}): Promise<boolean> {
   return writeClipboard(text, options, {
-    native: async (value) => ((await api.copyText(value)) === ABSENT ? "absent" : "done"),
+    native: async (value) =>
+      (await api.copyText(value, options.kind)) === ABSENT ? "absent" : "done",
     web: async (value) => {
       try {
         await navigator.clipboard.writeText(value);

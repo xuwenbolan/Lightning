@@ -54,11 +54,12 @@ impl ControlDelegate for CoreControlDelegate {
         &'a self,
         remote_node_id: String,
         item: ClipboardItem,
+        ephemeral: bool,
         on_lan: bool,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             self.state
-                .accept_peer_clipboard(&remote_node_id, item, on_lan)
+                .accept_peer_clipboard(&remote_node_id, item, ephemeral, on_lan)
         })
     }
 

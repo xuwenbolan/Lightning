@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/lightning-proto",
+    "crates/lightning-secrets",
+    "crates/lightning-netenv",
     "crates/lightning-crypto",
     "crates/lightning-storage",
     "crates/lightning-net",
@@ -14,7 +16,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 # The minor of the toolchain pinned in rust-toolchain.toml: the only compiler CI builds with,
 # so the only one this can honestly promise. (1.91 was never built; the locked dependencies
@@ -44,6 +46,8 @@ lightning-storage = { path = "crates/lightning-storage" }
 lightning-net = { path = "crates/lightning-net" }
 lightning-bridge = { path = "crates/lightning-bridge" }
 lightning-core = { path = "crates/lightning-core" }
+lightning-secrets = { path = "crates/lightning-secrets" }
+lightning-netenv = { path = "crates/lightning-netenv" }
 
 # Async & futures
 tokio = { version = "1", features = ["full"] }
@@ -56,14 +60,20 @@ bytes = "1"
 iroh = "1.5"
 iroh-blobs = "0.105"
 iroh-tickets = "1.0"
-mdns-sd = "0.13"
-if-addrs = "0.13"
+# The congestion controllers (BBRv3) iroh's transport config takes but does not re-export.
+# Same version as iroh's own dependency, so nothing new is built.
+noq-proto = { version = "1.5", default-features = false }
+mdns-sd = "0.22"
+if-addrs = "0.15"
 
 # HTTP server & client (rustls avoids OpenSSL system deps)
 axum = { version = "0.8", features = ["multipart"] }
+# The connector layer of the HTTP client factory (lightning-netenv).
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream", "json", "socks"] }
+# TLS through rustls with the *ring* provider (like iroh and the bridge), certificates checked
+# by the OS verifier. `rustls-no-provider` keeps aws-lc out of the build; the provider is
+# installed by `lightning_netenv::NetEnv::http_client`, where every client starts.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json", "socks"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
@@ -77,25 +87,25 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 
 # Crypto & hashing
 blake3 = "1.8"
-chacha20poly1305 = "0.10"
-argon2 = "0.5"
-rand = "0.8"
+chacha20poly1305 = "0.11"
+argon2 = "0.6"
+rand = "0.10"
 subtle = "2.6"
 # Free disk space: checked before files are taken without asking and before archives are
 # downloaded or unpacked.
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 
 # Storage & compression
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 walkdir = "2"
 
 # Serialization & data types
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 url = { version = "2", features = ["serde"] }
@@ -109,7 +119,7 @@ anyhow = "1"
 
 # Desktop & CLI utilities
 arboard = "3"
-directories = "5"
+directories = "6"
 gethostname = "1"
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 clap = { version = "4", features = ["derive"] }

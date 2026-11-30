@@ -1,9 +1,10 @@
-// One way to turn a failure into words. Commands reject with `{ code, message }`
+// One way to turn a failure into words, and the one place that says what can be done about it
+// (`errorAction`). Commands reject with `{ code, message }`
 // (`lightning_core::AppError`) or, from a shell that has not switched yet, with a plain string;
 // transfers carry `error_code` + `error`. All of them become a `Problem`, and `problemText` is
 // the only place that maps a code to what the user reads. `message` is English and may name
 // node ids or paths, so it is never the headline: it is what the details disclosure shows.
-import type { Dictionary } from "./i18n.ts";
+import type { Dictionary } from "./i18n/index.ts";
 
 /** Mirrors `lightning_core::ErrorCode` (snake_case), in the order of `error_codes!` in error.rs. */
 export const ERROR_CODES = [
@@ -52,12 +53,18 @@ export const ERROR_CODES = [
   "link_expired",
   "link_needs_account",
   "no_space",
+  "secret_store_unavailable",
   "file_not_found",
   "permission_denied",
   "invalid_input",
   "invalid_config",
   "already_running",
   "identity_damaged",
+  "proxy_unreachable",
+  "proxy_refused",
+  "proxy_cleartext_refused",
+  "network_unreachable",
+  "proxy_blocked",
   "internal",
 ] as const;
 
@@ -160,28 +167,113 @@ const TEXT: Record<ErrorCode, (t: Dictionary) => string> = {
   bridge_port_unavailable: (t) => t.errBridgePortUnavailable,
   bridge_unavailable: (t) => t.errBridgeUnavailable,
   bridge_tls_required: (t) => t.errBridgeTlsRequired,
-  openlist_not_configured: (t) => t.errOpenlistNotConfigured,
-  openlist_auth_failed: (t) => t.errOpenlistAuthFailed,
-  openlist_unreachable: (t) => t.errOpenlistUnreachable,
-  openlist_error: (t) => t.errOpenlistError,
+  openlist_not_configured: (t) => t.errStorageNotConfigured,
+  openlist_auth_failed: (t) => t.errStorageAuthFailed,
+  openlist_unreachable: (t) => t.errStorageUnreachable,
+  openlist_error: (t) => t.errStorageError,
   decrypt_failed: (t) => t.errDecryptFailed,
   archive_rejected: (t) => t.errArchiveRejected,
   unsafe_link: (t) => t.errUnsafeLink,
   link_expired: (t) => t.errLinkExpired,
   link_needs_account: (t) => t.errLinkNeedsAccount,
   no_space: (t) => t.errNoSpace,
+  secret_store_unavailable: (t) => t.errSecretStoreUnavailable,
   file_not_found: (t) => t.errFileNotFound,
   permission_denied: (t) => t.errPermissionDenied,
   invalid_input: (t) => t.errInvalidInput,
   invalid_config: (t) => t.errInvalidConfig,
   already_running: (t) => t.errAlreadyRunning,
   identity_damaged: (t) => t.errIdentityDamaged,
+  proxy_unreachable: (t) => t.errProxyUnreachable,
+  proxy_refused: (t) => t.errProxyRefused,
+  proxy_cleartext_refused: (t) => t.errProxyCleartextRefused,
+  network_unreachable: (t) => t.errNetworkUnreachable,
+  proxy_blocked: (t) => t.errProxyBlocked,
   internal: (t) => t.errInternal,
 };
 
-/** What the user reads for a problem, in the language of `t`. */
-export function problemText(t: Dictionary, problem: Problem): string {
+/**
+ * The codes whose sentence names the other side: the `…Named` message (with `{name}`) when
+ * the caller knows who it is, the generic one ("the other device") otherwise.
+ */
+const NAMED: Partial<Record<ErrorCode, (t: Dictionary) => string>> = {
+  peer_unreachable: (t) => t.errPeerUnreachableNamed,
+  peer_refused: (t) => t.errPeerRefusedNamed,
+  unsupported: (t) => t.errUnsupportedNamed,
+  device_not_trusted: (t) => t.errDeviceNotTrustedNamed,
+  not_allowed: (t) => t.errNotAllowedNamed,
+  offer_mismatch: (t) => t.errOfferMismatchNamed,
+};
+
+/**
+ * What the user reads for a problem, in the language of `t`. `peer` is the name of the
+ * device or person on the other side, when the context has one.
+ */
+export function problemText(t: Dictionary, problem: Problem, peer?: string | null): string {
+  const named = peer ? NAMED[problem.code] : undefined;
+  if (named) return named(t).replace("{name}", () => peer as string);
   return TEXT[problem.code](t);
+}
+
+/** Where in Settings an action leads. Mapped to the page's categories by the caller. */
+export type SettingsTarget = "storage" | "files" | "network" | "phone" | "updates";
+
+/**
+ * What the UI offers next to a failure (design-w2 5.6). Every failure also has its raw text
+ * behind Details (`ErrorText`), so "Details" is not an action here. An action is offered only
+ * where it works: `retry` needs a way to try the same thing again (5.3), `copy_link_instead`
+ * a send to someone, `change_folder` a receive.
+ */
+export type ErrorAction =
+  | { kind: "retry" }
+  | { kind: "check_updates" }
+  | { kind: "open_settings"; target: SettingsTarget }
+  | { kind: "change_folder" }
+  | { kind: "add_device" }
+  | { kind: "copy_link_instead" }
+  | { kind: "show_request" }
+  | { kind: "focus_password" };
+
+const RETRY: ErrorAction = { kind: "retry" };
+const settings = (target: SettingsTarget): ErrorAction => ({ kind: "open_settings", target });
+
+const ACTIONS: Partial<Record<ErrorCode, ErrorAction>> = {
+  unsupported_ticket: { kind: "check_updates" },
+  password_required: { kind: "focus_password" },
+  wrong_password: { kind: "focus_password" },
+  peer_unreachable: RETRY,
+  timeout: RETRY,
+  interrupted: RETRY,
+  device_not_trusted: { kind: "add_device" },
+  not_allowed: { kind: "copy_link_instead" },
+  too_large: { kind: "show_request" },
+  openlist_not_configured: settings("storage"),
+  openlist_auth_failed: settings("storage"),
+  openlist_unreachable: RETRY,
+  no_space: { kind: "change_folder" },
+  permission_denied: { kind: "change_folder" },
+  invalid_config: settings("files"),
+  bridge_disabled: settings("phone"),
+  bridge_port_unavailable: settings("phone"),
+  bridge_tls_required: settings("phone"),
+  proxy_unreachable: settings("network"),
+  proxy_refused: settings("network"),
+  proxy_blocked: settings("network"),
+  proxy_cleartext_refused: settings("storage"),
+  network_unreachable: RETRY,
+};
+
+/** The action for a failure with `code`, or null when the text is all there is. */
+export function errorAction(code: ErrorCode): ErrorAction | null {
+  return ACTIONS[code] ?? null;
+}
+
+/**
+ * Failures that are not the product going wrong: shown in the neutral colour, without the
+ * red mark (the user stopped it, or Lightning quit while it ran).
+ */
+export function isNeutralFailure(code: ErrorCode): boolean {
+  return code === "cancelled" || code === "interrupted";
 }
 
 /**

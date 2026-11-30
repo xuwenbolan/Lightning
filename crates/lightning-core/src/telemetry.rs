@@ -8,6 +8,7 @@
 
 use crate::config::TelemetryConfig;
 use async_trait::async_trait;
+use lightning_netenv::{NetEnv, Purpose};
 use lightning_proto::TelemetryEvent;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -64,22 +65,36 @@ pub struct BatchTelemetrySink {
     /// `DO_NOT_TRACK`, read once: it wins over every setting.
     do_not_track: bool,
     queue: Mutex<Vec<TelemetryEvent>>,
-    client: reqwest::Client,
+    /// `None` if no client could be built: then nothing is ever sent.
+    client: Option<reqwest::Client>,
 }
 
 impl BatchTelemetrySink {
+    /// A sink whose requests take the proxy the environment variables name, if any.
     pub fn from_config(cfg: &TelemetryConfig) -> Arc<Self> {
-        Self::new(cfg, is_do_not_track_env_set())
+        Self::with_net(cfg, is_do_not_track_env_set(), &NetEnv::standalone())
     }
 
+    /// A sink whose requests take the routes of a service's network environment.
+    pub fn from_config_with_net(cfg: &TelemetryConfig, net: &NetEnv) -> Arc<Self> {
+        Self::with_net(cfg, is_do_not_track_env_set(), net)
+    }
+
+    #[cfg(test)]
     fn new(cfg: &TelemetryConfig, do_not_track: bool) -> Arc<Self> {
-        let client = reqwest::Client::builder()
+        Self::with_net(cfg, do_not_track, &NetEnv::direct())
+    }
+
+    fn with_net(cfg: &TelemetryConfig, do_not_track: bool, net: &NetEnv) -> Arc<Self> {
+        // The address is https, or http to this computer (which never takes a proxy), so
+        // nothing crosses a proxy unencrypted.
+        let client = net
+            .http_client(Purpose::Telemetry)
             .timeout(Duration::from_secs(3))
-            .user_agent(lightning_proto::USER_AGENT)
             // The address is the one the user configured; a redirect is not.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .ok();
         let sink = Arc::new(Self {
             enabled: AtomicBool::new(false),
             endpoint: RwLock::new(None),
@@ -163,8 +178,11 @@ impl TelemetrySink for BatchTelemetrySink {
         if batch.is_empty() {
             return;
         }
+        let Some(client) = &self.client else {
+            return;
+        };
         // Best effort; the outcome is not worth more than a debug line.
-        let sent = self.client.post(url).json(&batch).send().await;
+        let sent = client.post(url).json(&batch).send().await;
         debug!(
             count = batch.len(),
             ok = sent.as_ref().is_ok_and(|r| r.status().is_success()),

@@ -13,6 +13,7 @@
 //! whatever self-signed certificate it is shown once the user taps through the warning; only
 //! a client that pins the key from the QR closes that gap.
 
+use crate::auth::{Authed, Channel};
 use crate::clipboard::read_bounded;
 use crate::delegate::{ClaimRefused, PairingClaim};
 use crate::http::ApiError;
@@ -158,6 +159,87 @@ async fn claim_inner(
             Err(refused(ApiError::PAIRING_INVALID))
         }
         Err(ClaimRefused::Failed) => Err(ApiError::INTERNAL),
+    }
+}
+
+/// Codes one signed-in phone may ask for in [`FAILURE_WINDOW`] to move its page. One is
+/// all an honest page needs; each new one replaces the previous one anyway.
+const MAX_RELINKS_PER_DEVICE: usize = 5;
+
+#[derive(Serialize)]
+pub(crate) struct RelinkResponse {
+    /// `https://<label>.local:<port>/#pair=<code>&id=<desktop id>[&fp=<pin>]&relink=1`: the
+    /// page opens it, and the page on that origin claims the code like any pairing link.
+    url: String,
+}
+
+/// `POST /api/v1/session/relink`: a paired page opened by address asks for a one-time code
+/// that re-links its own device, to carry its pairing to this desktop's `.local` name (a
+/// different origin, so different browser storage). Behind authentication like every API
+/// route; no body is read. The device is always the authenticated one: there is no way to
+/// ask for another. No long-lived credential goes into the link, only the one-time code.
+pub(crate) async fn relink_to_local_name(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<RelinkResponse>, ApiError> {
+    // A download link opens exactly one file and nothing else.
+    if matches!(authed.channel, Channel::Link(_)) {
+        return Err(ApiError::UNAUTHORIZED);
+    }
+    // The code is a credential for whoever claims it, and the page that claims it uses its
+    // bearer token: neither may travel in the clear.
+    if !state.bearer_allowed() {
+        return Err(ApiError::TLS_REQUIRED);
+    }
+    if !state
+        .relink_throttle
+        .allows(authed.device.id, Instant::now())
+    {
+        return Err(ApiError::TOO_MANY_ATTEMPTS);
+    }
+    let code = state
+        .delegate
+        .relink_code(&authed.device)
+        .await
+        .ok_or(ApiError::UNAUTHORIZED)?;
+    let label = crate::mdns::host_label(&state.delegate.device_name(), &state.desktop_id);
+    let scheme = if state.tls_enabled { "https" } else { "http" };
+    let mut url = format!(
+        "{scheme}://{label}.local:{}/#pair={code}&id={}",
+        state.port, state.desktop_id
+    );
+    if let Some(certificate) = &state.certificate {
+        url.push_str(&format!("&fp={}", certificate.pin()));
+    }
+    url.push_str("&relink=1");
+    Ok(Json(RelinkResponse { url }))
+}
+
+/// Requests for a relink code in the last [`FAILURE_WINDOW`], per signed-in device.
+#[derive(Default)]
+pub(crate) struct RelinkThrottle {
+    recent: Mutex<HashMap<Uuid, VecDeque<Instant>>>,
+}
+
+impl RelinkThrottle {
+    /// Counts the request when it is allowed.
+    pub(crate) fn allows(&self, device: Uuid, now: Instant) -> bool {
+        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        recent.retain(|_, times| {
+            while times
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= FAILURE_WINDOW)
+            {
+                times.pop_front();
+            }
+            !times.is_empty()
+        });
+        let times = recent.entry(device).or_default();
+        if times.len() >= MAX_RELINKS_PER_DEVICE {
+            return false;
+        }
+        times.push_back(now);
+        true
     }
 }
 

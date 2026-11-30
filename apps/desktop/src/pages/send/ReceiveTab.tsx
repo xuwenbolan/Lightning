@@ -65,7 +65,7 @@ function previewLine(t: Dictionary, preview: TicketPreview): string {
     preview.kind === "p2p"
       ? [t.methodDirect, preview.requiresPassword ? t.limitsSummaryPassword : null]
       : [
-          t.methodOpenList,
+          t.methodCloud,
           preview.totalBytes ? formatBytes(preview.totalBytes) : null,
           preview.kind === "open_list_e2ee" ? t.factEncrypted : null,
         ];

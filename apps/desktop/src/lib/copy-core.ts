@@ -1,4 +1,5 @@
 // The decision behind `copyText`, without the browser and the shell, so it can be tested.
+import type { CopyKind } from "./tauri/index.ts";
 
 /** What the native write answered: done, not offered here (browser preview), or it failed. */
 export type NativeOutcome = "done" | "absent" | "failed";
@@ -19,6 +20,12 @@ export interface CopyOptions {
    * itself) passes false.
    */
   sensitive?: boolean;
+  /**
+   * Pass `"own_share_link"` only for a link to one of this device's own shares: it then also
+   * reaches the clipboards of the user's other desktops (never a history). Anything else is
+   * `"private"`, the default.
+   */
+  kind?: CopyKind;
 }
 
 /** Resolves with whether `text` is on the clipboard now; never rejects. */

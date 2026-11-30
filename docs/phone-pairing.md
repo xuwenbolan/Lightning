@@ -24,7 +24,7 @@ https://<IP>:<端口>/#pair=<配对码>&id=<桌面 id>&fp=<公钥指纹>[&relink
 | `fp` | 仅 HTTPS：桌面证书公钥（SubjectPublicKeyInfo）SHA-256 的 base64url（无填充，43 字符）。证书重新签发时密钥不变，所以它一直不变。 |
 | `relink` | 这是给某台已配对手机的重新连接码。 |
 
-`#` 之后的部分只留在浏览器里，不会发给服务器；网页在使用配对码之前就会把它从地址栏（也就是历史记录）里清掉。每个局域网地址各有一条链接，最后一条是 `https://<电脑名>.local:<端口>`（手机能否解析 `.local` 取决于系统）。
+`#` 之后的部分只留在浏览器里，不会发给服务器；网页在使用配对码之前就会把它从地址栏（也就是历史记录）里清掉。第一条链接是 `https://<电脑名>.local:<端口>`，桌面端默认显示它：网页的配对按来源保存，iPhone 主屏幕图标（设置向导的描述文件）和快捷指令用的都是这个来源，装了根证书后也没有证书警告。之后每个局域网地址各有一条链接，只用于手机解析不了 `.local` 名字的网络（能否解析取决于手机系统和网络）；按 IP 地址连接时服务器给的是自签名证书，每次都会有证书警告。
 
 ## 2. 接口
 
@@ -71,10 +71,20 @@ https://<IP>:<端口>/#pair=<配对码>&id=<桌面 id>&fp=<公钥指纹>[&relink
 ### `GET /api/v1/session`（需认证）
 
 ```json
-{ "desktop_name": "...", "desktop_id": "...", "device_id": "...", "device_name": "...", "sync_clipboard": true }
+{ "desktop_name": "...", "desktop_id": "...", "device_id": "...", "device_name": "...", "sync_clipboard": true, "local_host": "<label>.local" }
 ```
 
-原生客户端可以用它确认自己连上的是配对时那台桌面（`desktop_id` 一致）。
+原生客户端可以用它确认自己连上的是配对时那台桌面（`desktop_id` 一致）。`local_host` 是桌面当前的 `.local` 名字。
+
+### `POST /api/v1/session/relink`（需认证，仅 HTTPS 或明确允许明文 Bearer 时）
+
+已配对的网页从 IP 地址的来源换到 `.local` 来源用：桌面端为**发起请求的这台设备自己**发一个一次性重新连接码（和桌面端「重新显示二维码」同一套：只存哈希、10 分钟、只能用一次，并替换这台手机之前的码），不读请求体，每台设备每分钟最多 5 次（超过回答 429 `too_many_attempts`）。响应：
+
+```json
+{ "url": "https://<label>.local:<端口>/#pair=<码>&id=<桌面 id>&fp=<公钥指纹>&relink=1" }
+```
+
+网页随即打开这个链接，`.local` 来源上的页面照常用 `POST /api/v1/pair` 领取：同一台设备在一次 `update_device` 中换 token 和密钥，id、待取队列和设置都保留。链接里只有一次性码，没有长期 token。领取后 IP 地址来源上的旧 token 失效，那个页面显示「未配对」。下载链接（`?t=`）不能调用它。
 
 ### mDNS
 
@@ -112,7 +122,9 @@ https://<IP>:<端口>/#pair=<配对码>&id=<桌面 id>&fp=<公钥指纹>[&relink
 
 网页把 token 存在 `localStorage` 里，而 `localStorage` 按「协议 + 地址 + 端口」隔离：桌面端换了地址，旧书签打开的就是另一个来源，没有 token。处理办法是在桌面端对这台手机「重新显示二维码」，扫一次就回到同一台设备。
 
-地址没变、只是网页关掉了或书签找不到了：桌面端可以显示一个不含任何秘密的网页地址二维码（`LightningService::phone_page_links`），扫开就是原来的来源，手机里的 token 还在。
+地址没变、只是网页关掉了或书签找不到了：桌面端可以显示一个不含任何秘密的网页地址二维码（`LightningService::phone_page_links`，`.local` 在前），扫开就是原来的来源，手机里的 token 还在。
+
+按 IP 地址打开并已配对的网页，如果桌面有 `.local` 名字（`GET /api/v1/session` 的 `local_host`）且当前是 HTTPS，会显示「改用 <label>.local 打开」：点一下经 `POST /api/v1/session/relink` 取一次性重新连接码并跳到 `.local` 来源完成重新连接（同一台设备）。此时不再提示把 IP 地址的页面添加到主屏幕。
 
 用户只输入了 `192.168.x.x:53318`（没有 `https://`）时，浏览器发来的是明文 HTTP。HTTPS 端口会识别出来，对页面请求回答 307 跳到同一地址的 `https://`（浏览器保留 `#` 片段，所以手动输入的配对链接也能用；查询串不带过去），其他请求回答 426 `tls_required`。
 

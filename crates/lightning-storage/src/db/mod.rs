@@ -15,6 +15,7 @@ mod peer_addresses;
 mod private;
 mod recover;
 mod retention;
+mod route_cache;
 mod shares;
 mod transfers;
 
@@ -183,6 +184,19 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE clipboard_history ADD COLUMN payload_bytes INTEGER NOT NULL DEFAULT 0;
     UPDATE clipboard_history SET payload_bytes = length(CAST(payload_json AS BLOB));
+    "#,
+    // 9: measured proxy-or-direct choices per network (db/route_cache.rs).
+    r#"
+    CREATE TABLE route_cache (
+        destination TEXT NOT NULL,
+        network TEXT NOT NULL,
+        choice TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (destination, network)
+    );
+    CREATE INDEX idx_route_cache_expiry ON route_cache(expires_at);
     "#,
 ];
 
@@ -393,7 +407,8 @@ mod tests {
             origin: Default::default(),
             audience_node_id: None,
             skipped_entries: 0,
-            openlist: None,
+            storage_id: None,
+            cloud: None,
         };
         db.upsert_share(&share).unwrap();
         let expired = db.list_expired_active_shares(Utc::now()).unwrap();

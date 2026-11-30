@@ -5,6 +5,7 @@ import type { Problem } from "@/lib/errors";
 import { useAction } from "@/lib/hooks";
 import { fmt, type Dictionary, type SupportedLocale } from "@/lib/i18n";
 import { relativeTime } from "@/lib/present";
+import { formatBytes } from "@/lib/utils";
 import { api, type UpdateErrorKind, type UpdateStatus } from "@/lib/tauri";
 
 const FAILED: Record<UpdateErrorKind, (t: Dictionary) => string> = {
@@ -71,7 +72,7 @@ export function UpdateRow({
                 v,
                 pct: Math.min(100, Math.floor((update.downloaded_bytes / total) * 100)),
               })
-            : fmt(t.updaterDownloading, { v })}
+            : fmt(t.updaterDownloadedBytes, { v, size: formatBytes(update.downloaded_bytes) })}
         </StatusText>
       );
       break;
@@ -82,7 +83,7 @@ export function UpdateRow({
         actions = (
           <>
             <PushButton disabled={busy} onClick={() => cancel.run()}>
-              {t.cancel}
+              {t.updaterNotNow}
             </PushButton>
             <PushButton disabled={busy} onClick={() => install.run(true)}>
               {t.updaterRestartAnyway}
@@ -103,19 +104,22 @@ export function UpdateRow({
       break;
     case "idle":
       // Idle after an answer from the endpoint means there was nothing newer.
-      if (!lastError && update.last_checked_at) {
+      if (!lastError) {
         description = (
           <StatusText live={false}>
-            {fmt(t.updaterUpToDateChecked, {
-              time: relativeTime(locale, update.last_checked_at),
-            })}
+            {update.last_checked_at
+              ? fmt(t.updaterUpToDateChecked, {
+                  v: version,
+                  time: relativeTime(locale, update.last_checked_at),
+                })
+              : t.updaterNotChecked}
           </StatusText>
         );
       }
       actions = (
         <PushButton disabled={busy} onClick={() => check.run()}>
           <RefreshCw className="h-3.5 w-3.5" aria-hidden />
-          {t.updaterCheckBtn}
+          {lastError ? t.tryAgain : t.updaterCheckBtn}
         </PushButton>
       );
       break;
@@ -136,7 +140,8 @@ export function UpdateRow({
       <ErrorText t={t} problem={commandProblem} />
     ) : null;
 
-  return (
+  const notes = update.phase === "ready" && update.notes?.trim() ? update.notes.trim() : null;
+  const row = (
     <Row
       label={fmt(t.currentVersion, { v: version })}
       description={
@@ -150,5 +155,17 @@ export function UpdateRow({
     >
       {actions}
     </Row>
+  );
+  if (!notes) return row;
+  return (
+    <>
+      {row}
+      <details className="lt-disclosure">
+        <summary className="lt-row">
+          <div className="lt-row-main">{t.updaterWhatsNew}</div>
+        </summary>
+        <p className="lt-update-notes lt-selectable">{notes}</p>
+      </details>
+    </>
   );
 }

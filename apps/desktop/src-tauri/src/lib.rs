@@ -114,6 +114,7 @@ pub fn run() {
             commands::update_device_options,
             commands::send_to_device,
             commands::list_device_presence,
+            commands::list_contact_presence,
             commands::refresh_device_presence,
             commands::create_invite,
             commands::cancel_invite,
@@ -133,6 +134,7 @@ pub fn run() {
             commands::accept_offer,
             commands::ignore_offer,
             commands::block_offer_sender,
+            commands::show_main_window,
             commands::get_bridge_status,
             commands::restart_bridge,
             commands::start_phone_pairing,
@@ -142,8 +144,17 @@ pub fn run() {
             commands::start_ios_setup,
             commands::cancel_ios_setup,
             commands::phone_page_links,
-            commands::test_openlist,
-            commands::check_openlist,
+            commands::get_storage_settings,
+            commands::save_storage_backend,
+            commands::delete_storage_backend,
+            commands::set_storage_password,
+            commands::test_storage,
+            commands::get_network_status,
+            commands::test_network,
+            commands::get_proxy_credentials,
+            commands::set_proxy_password,
+            commands::list_relay_tokens,
+            commands::set_relay_token,
             commands::export_diagnostics,
             commands::register_win11_context_menu,
             commands::reveal_transfer,
@@ -285,6 +296,8 @@ async fn finish_startup(app: &AppHandle, service: Arc<LightningService>, launch:
     // read, so a transfer that completes in between is seen by one of the two.
     let rx = service.subscribe();
     state.files.reload(&service);
+    // What is waiting now is the baseline for request notifications, and the tray's count.
+    state.receipts.seed_offers(app, &service);
     let (event_handle, event_service) = (app.clone(), service.clone());
     tauri::async_runtime::spawn(events::relay(rx, move |item| {
         let state = event_handle.state::<DesktopState>();
@@ -302,6 +315,9 @@ async fn finish_startup(app: &AppHandle, service: Arc<LightningService>, launch:
             }
             Relayed::Resync(resync) => {
                 state.files.reload(&event_service);
+                // The skipped events may have changed the requests: the tray and the Dock
+                // count catch up as the windows do.
+                state.receipts.reload_offers(&event_handle, &event_service);
                 event_handle.emit(events::RESYNC, resync)
             }
         };

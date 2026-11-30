@@ -48,7 +48,7 @@ async fn a_share_that_could_never_be_downloaded_is_not_created() {
     // The OpenList path checks what it keeps of the policy (its expiry), before it needs
     // a server.
     let err = svc
-        .create_openlist_archive(
+        .create_cloud_archive(
             vec![file.clone()],
             ArchiveEncryption::E2ee,
             SharePolicy {

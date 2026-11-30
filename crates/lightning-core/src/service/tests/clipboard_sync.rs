@@ -158,12 +158,13 @@ async fn both_inbound_paths_obey_the_same_switches() {
     let dir = tempdir().unwrap();
     let (svc, peer, phone) = desktop_with_peer_and_phone(&lookup, dir.path()).await;
     let state = &svc.state;
-    let from_peer = |text: &str| state.accept_peer_clipboard("peer-node", remote_item(text), true);
+    let from_peer =
+        |text: &str| state.accept_peer_clipboard("peer-node", remote_item(text), false, true);
     let from_phone = |text: &str| state.accept_bridge_clipboard(&phone, remote_item(text));
 
     // Everything on, but the push did not come over the local network: refused, even from
     // a trusted device with every switch on.
-    assert!(!state.accept_peer_clipboard("peer-node", remote_item("relayed"), false));
+    assert!(!state.accept_peer_clipboard("peer-node", remote_item("relayed"), false, false));
     assert!(state.latest_clipboard().is_none());
 
     // Everything on: both are taken, written to the clipboard and recorded.
@@ -208,7 +209,7 @@ async fn both_inbound_paths_obey_the_same_switches() {
         Err("device_clipboard_off".to_string())
     );
     // A node that is not a trusted device at all.
-    assert!(!state.accept_peer_clipboard("stranger-node", remote_item("stranger"), true));
+    assert!(!state.accept_peer_clipboard("stranger-node", remote_item("stranger"), false, true));
 
     assert_eq!(history(&svc), ["phone 3", "phone 1", "peer 1"]);
     assert_eq!(
@@ -586,6 +587,347 @@ async fn a_copied_link_to_an_own_share_is_not_recorded() {
     pc.shutdown().await;
 }
 
+/// Two paired desktops with clipboard sync on for each other, and a share made on the Mac.
+async fn desktops_with_a_share(
+    lookup: &MemoryLookup,
+    d1: &std::path::Path,
+    d2: &std::path::Path,
+) -> (Arc<LightningService>, Arc<LightningService>, String) {
+    let mac = start_desktop(lookup, d1, "Mac").await;
+    let pc = start_desktop(lookup, d2, "PC").await;
+    let (pc_on_mac, mac_on_pc) = pair_devices(&mac, &pc).await;
+    mac.update_device_options(pc_on_mac.id, false, true)
+        .unwrap();
+    pc.update_device_options(mac_on_pc.id, false, true).unwrap();
+    let link = own_share_link(&mac, d1, "notes.txt").await;
+    (mac, pc, link)
+}
+
+/// The link to a new share of `svc`'s, as the user would paste it into a chat.
+async fn own_share_link(svc: &LightningService, dir: &std::path::Path, name: &str) -> String {
+    let file = dir.join(name);
+    std::fs::write(&file, name.as_bytes()).unwrap();
+    let share = svc
+        .create_p2p_share(
+            vec![file],
+            lightning_proto::ShareMode::P2pSeeding,
+            lightning_proto::SharePolicy::default(),
+        )
+        .await
+        .unwrap();
+    format!("here you go: {}", share.share_uri)
+}
+
+/// A copied link to one of this device's own shares stays out of every history, but lands on
+/// the clipboards of the user's other desktops: on the local network only, only on those that
+/// keep it out of their history, and it does not come back.
+#[tokio::test]
+async fn an_own_share_link_reaches_the_other_desktops_clipboard_only() {
+    let lookup = MemoryLookup::new();
+    let (d1, d2) = (tempdir().unwrap(), tempdir().unwrap());
+    let (mac, pc, link) = desktops_with_a_share(&lookup, d1.path(), d2.path()).await;
+    let on_clipboard = |svc: &LightningService| svc.state.clipboard.system.detached_text();
+
+    assert!(mac
+        .share_local_clipboard_text(link.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(history(&mac).is_empty());
+    // On the PC's clipboard (a stand-in, never the real one), and nowhere else there.
+    assert_eq!(on_clipboard(&pc).as_deref(), Some(link.as_str()));
+    assert!(history(&pc).is_empty());
+    assert!(
+        pc.state.latest_clipboard().is_none(),
+        "nor handed to a phone"
+    );
+    // Written as the PC's own, so its watcher will not take it for a copy of the user's.
+    let hash = lightning_crypto::blake3_hex(link.as_bytes());
+    assert!(pc.state.clipboard.system.own_write_pending(&hash));
+    // Seen again on the PC right away (a watcher that missed the mark): not sent back.
+    assert!(pc
+        .share_local_clipboard_text(link.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(on_clipboard(&mac), None);
+    assert!(history(&mac).is_empty() && history(&pc).is_empty());
+
+    // Not on the local network: nothing is sent.
+    let second = own_share_link(&mac, d1.path(), "second.txt").await;
+    mac.p2p().treat_paths_as_off_lan(true);
+    mac.share_local_clipboard_text(second.clone())
+        .await
+        .unwrap();
+    assert_eq!(on_clipboard(&pc).as_deref(), Some(link.as_str()));
+    mac.p2p().treat_paths_as_off_lan(false);
+
+    // A desktop whose answer to a ping does not say it keeps such items out of its history
+    // (one that would record it) gets no ephemeral item, but still ordinary copies.
+    let pc_node = pc.node_id();
+    let old_pong = lightning_net::PingReply {
+        channel: lightning_proto::ChannelKind::LanDirect,
+        rtt_ms: Some(1),
+        as_device: true,
+        ephemeral_clipboard: false,
+        on_lan: true,
+    };
+    mac.state
+        .devices
+        .note_ping_reply(&pc_node, &old_pong, Instant::now());
+    mac.share_local_clipboard_text(second.clone())
+        .await
+        .unwrap();
+    assert_eq!(on_clipboard(&pc).as_deref(), Some(link.as_str()));
+    assert!(mac
+        .share_local_clipboard_text("an ordinary copy".into())
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(on_clipboard(&pc).as_deref(), Some("an ordinary copy"));
+    assert_eq!(history(&pc), ["an ordinary copy"]);
+
+    // Told again that it does: the link goes.
+    let new_pong = lightning_net::PingReply {
+        ephemeral_clipboard: true,
+        ..old_pong
+    };
+    mac.state
+        .devices
+        .note_ping_reply(&pc_node, &new_pong, Instant::now());
+    mac.share_local_clipboard_text(second.clone())
+        .await
+        .unwrap();
+    assert_eq!(on_clipboard(&pc).as_deref(), Some(second.as_str()));
+    assert_eq!(history(&pc), ["an ordinary copy"]);
+
+    // The sender's switches apply as to any copy: sync with computers off, nothing goes.
+    let third = own_share_link(&mac, d1.path(), "third.txt").await;
+    set_clipboard_switches(&mac, true, false);
+    mac.share_local_clipboard_text(third.clone()).await.unwrap();
+    assert_eq!(on_clipboard(&pc).as_deref(), Some(second.as_str()));
+    // A link Lightning copies for the user goes nowhere either.
+    set_clipboard_switches(&mac, true, true);
+    mac.copy_for_user(&third);
+    assert_eq!(on_clipboard(&pc).as_deref(), Some(second.as_str()));
+    assert_eq!(history(&mac), ["an ordinary copy"]);
+
+    for svc in [mac, pc] {
+        svc.shutdown().await;
+    }
+}
+
+/// An ephemeral item from another desktop goes through the same switches and limits as any,
+/// and when taken changes the clipboard and nothing else.
+#[tokio::test]
+async fn an_ephemeral_item_obeys_the_switches_and_skips_the_history() {
+    let lookup = MemoryLookup::new();
+    let dir = tempdir().unwrap();
+    let (svc, peer, _phone) = desktop_with_peer_and_phone(&lookup, dir.path()).await;
+    let state = &svc.state;
+    let mut events = svc.subscribe();
+    let ephemeral =
+        |item: ClipboardItem| state.accept_peer_clipboard("peer-node", item, true, true);
+    svc.record_local_clipboard_text("mine".into())
+        .unwrap()
+        .unwrap();
+
+    // Not over the local network: refused.
+    assert!(!state.accept_peer_clipboard("peer-node", remote_item("relayed"), true, false));
+    // From a node that is not a device.
+    assert!(!state.accept_peer_clipboard("stranger-node", remote_item("stranger"), true, true));
+    // Switches.
+    set_clipboard_switches(&svc, false, true);
+    assert!(!ephemeral(remote_item("history off")));
+    set_clipboard_switches(&svc, true, false);
+    assert!(!ephemeral(remote_item("sync off")));
+    set_clipboard_switches(&svc, true, true);
+    state
+        .db
+        .update_device(peer.id, |d| d.sync_clipboard = false)
+        .unwrap();
+    assert!(!ephemeral(remote_item("device off")));
+    state
+        .db
+        .update_device(peer.id, |d| d.sync_clipboard = true)
+        .unwrap();
+    // Size and kind.
+    assert!(!ephemeral(remote_item(
+        &"x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1)
+    )));
+    assert!(!ephemeral(remote_item(" ")));
+    assert!(!ephemeral(ClipboardItem {
+        kind: ClipboardKind::ImagePng,
+        ..remote_item("image")
+    }));
+    assert_eq!(state.clipboard.system.detached_text(), None);
+    assert_eq!(
+        state.latest_clipboard().and_then(|i| i.text).as_deref(),
+        Some("mine")
+    );
+
+    // Taken: on the clipboard, not in the history, no event, and the phone is not handed
+    // the older entry as the latest copy.
+    let link = remote_item("lightning://v3/link");
+    assert!(ephemeral(link.clone()));
+    assert_eq!(
+        state.clipboard.system.detached_text().as_deref(),
+        Some("lightning://v3/link")
+    );
+    assert_eq!(history(&svc), ["mine"]);
+    assert!(state.latest_clipboard().is_none());
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, AppEvent::ClipboardReceived(_)),
+            "no history event"
+        );
+    }
+    // Delivered twice: taken once (acknowledged, but not written again).
+    state.clipboard.system.copy_from_another_app("copied since");
+    assert_eq!(
+        state.accept_ephemeral_clipboard(ClipboardSender::Desktop(&peer), link),
+        Ok(false)
+    );
+    assert_eq!(
+        state.clipboard.system.detached_text().as_deref(),
+        Some("copied since")
+    );
+    svc.shutdown().await;
+}
+
+/// The whole loop with two watchers: an own-share link copied on the Mac lands on the PC's
+/// clipboard, neither watcher records it, and the PC does not send it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn watched_own_share_links_reach_the_other_clipboard_once() {
+    let lookup = MemoryLookup::new();
+    let (d1, d2) = (tempdir().unwrap(), tempdir().unwrap());
+    let (mac, pc, link) = desktops_with_a_share(&lookup, d1.path(), d2.path()).await;
+    watch_detached(&mac);
+    watch_detached(&pc);
+    let unrecorded = |svc: &LightningService| {
+        svc.state
+            .clipboard
+            .unrecorded
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    until("the first look", || unrecorded(&mac) && unrecorded(&pc)).await;
+
+    mac.state.clipboard.system.copy_from_another_app(&link);
+    until("the link on the PC's clipboard", || {
+        pc.state.clipboard.system.detached_text().as_deref() == Some(link.as_str())
+    })
+    .await;
+    let hash = lightning_crypto::blake3_hex(link.as_bytes());
+    until("the PC's watcher to see it", || {
+        !pc.state.clipboard.system.own_write_pending(&hash)
+    })
+    .await;
+
+    // A later copy arrives normally: everything before it has been handled.
+    mac.state.clipboard.system.copy_from_another_app("later");
+    until("the later copy on the PC", || history(&pc) == ["later"]).await;
+    assert_eq!(history(&mac), ["later"]);
+    // The link never went back to the Mac.
+    assert!(pc
+        .list_clipboard(10)
+        .unwrap()
+        .iter()
+        .all(|i| i.source_device_name == "Mac"));
+    for svc in [mac, pc] {
+        svc.shutdown().await;
+    }
+}
+
+/// Lightning's own "copy link" for one of this device's shares reaches the other desktops'
+/// clipboards, never a history; everything else Lightning copies for the user (tokens,
+/// invites, a link to somebody else's share, a link with text around it) goes nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_link_copied_for_the_user_reaches_the_other_desktops_only_if_it_is_one() {
+    use crate::clipboard::CopyKind;
+    let lookup = MemoryLookup::new();
+    let (d1, d2) = (tempdir().unwrap(), tempdir().unwrap());
+    let (mac, pc, _) = desktops_with_a_share(&lookup, d1.path(), d2.path()).await;
+    let on_clipboard = |svc: &LightningService| svc.state.clipboard.system.detached_text();
+    let file = d1.path().join("copied.txt");
+    std::fs::write(&file, b"copied").unwrap();
+    let share = mac
+        .create_p2p_share(
+            vec![file],
+            lightning_proto::ShareMode::P2pSeeding,
+            lightning_proto::SharePolicy::default(),
+        )
+        .await
+        .unwrap();
+    let link = share.share_uri.clone();
+
+    // Copied as a share link: on the Mac's clipboard and, in the background, on the PC's.
+    mac.copy_for_user_as(&link, CopyKind::OwnShareLink);
+    assert_eq!(on_clipboard(&mac).as_deref(), Some(link.as_str()));
+    until("the link on the PC's clipboard", || {
+        on_clipboard(&pc).as_deref() == Some(link.as_str())
+    })
+    .await;
+    assert!(history(&mac).is_empty() && history(&pc).is_empty());
+    assert!(mac.state.latest_clipboard().is_none() && pc.state.latest_clipboard().is_none());
+
+    // Nothing else goes, whatever kind it is copied as.
+    pc.state.clipboard.system.copy_from_another_app("untouched");
+    let invite = mac
+        .create_invite(lightning_proto::PairKind::Device)
+        .unwrap()
+        .uri;
+    let theirs = own_share_link(&pc, d2.path(), "theirs.txt").await;
+    let theirs = theirs.trim_start_matches("here you go: ").to_owned();
+    for (text, kind) in [
+        (link.as_str(), CopyKind::Private),
+        ("bearer-token", CopyKind::Private),
+        ("bearer-token", CopyKind::OwnShareLink),
+        (invite.as_str(), CopyKind::OwnShareLink),
+        (theirs.as_str(), CopyKind::OwnShareLink),
+        (&format!("{link} my password"), CopyKind::OwnShareLink),
+        (
+            &format!("password: hunter2\n{link}"),
+            CopyKind::OwnShareLink,
+        ),
+    ] {
+        assert_eq!(mac.sync_copied_for_user(text, kind).await, 0, "{kind:?}");
+        mac.copy_for_user_as(text, kind);
+    }
+    // The real link once more, after the others: when it has arrived, so would they have.
+    let second = mac
+        .create_p2p_share(
+            vec![d1.path().join("notes.txt")],
+            lightning_proto::ShareMode::P2pSeeding,
+            lightning_proto::SharePolicy::default(),
+        )
+        .await
+        .unwrap()
+        .share_uri;
+    assert_eq!(
+        mac.sync_copied_for_user(&second, CopyKind::OwnShareLink)
+            .await,
+        1
+    );
+    assert_eq!(on_clipboard(&pc).as_deref(), Some(second.as_str()));
+    assert!(history(&mac).is_empty() && history(&pc).is_empty());
+
+    // The switches apply as to any copy.
+    set_clipboard_switches(&mac, true, false);
+    assert_eq!(
+        mac.sync_copied_for_user(&link, CopyKind::OwnShareLink)
+            .await,
+        0
+    );
+    set_clipboard_switches(&mac, false, true);
+    assert_eq!(
+        mac.sync_copied_for_user(&link, CopyKind::OwnShareLink)
+            .await,
+        0
+    );
+    for svc in [mac, pc] {
+        svc.shutdown().await;
+    }
+}
 /// Clearing the history deletes what is not pinned and leaves the system clipboard alone; the
 /// text that was the latest copy is recorded again when it is copied again.
 #[tokio::test]

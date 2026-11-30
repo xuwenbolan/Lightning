@@ -145,7 +145,9 @@ def _check_cask(root: Path, report: Report) -> None:
         )
 
 
-# Homebrew names macOS releases; tauri.conf.json gives the minimum as a version number.
+# Homebrew names macOS releases; tauri.conf.json gives the minimum as a version number. A
+# minor version (13.3) has no name of its own: the cask names its release and macOS enforces
+# the rest from the app's LSMinimumSystemVersion.
 _MACOS_RELEASE_NAMES = {
     "11": "big_sur",
     "12": "monterey",

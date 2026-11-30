@@ -145,6 +145,8 @@ impl Drop for SendingGuard<'_> {
 pub(crate) struct ReceiveOptions {
     pub(crate) limits: ContentLimits,
     pub(crate) peer: Option<TransferPeer>,
+    /// The incoming offer being downloaded, for the transfer row to name.
+    pub(crate) offer_id: Option<Uuid>,
 }
 
 /// One of the user's devices or People.
@@ -744,6 +746,7 @@ impl LightningService {
         let options = ReceiveOptions {
             limits,
             peer: peer.as_ref().map(Peer::transfer_peer),
+            offer_id: Some(offer.id),
         };
         let out_dir = self.config().download_dir;
         let outcome = self
@@ -1241,6 +1244,19 @@ impl CoreState {
         {
             self.emit_offers();
         }
+    }
+
+    /// The direct send to `node` that one of `scopes` (the shares a served download runs
+    /// under) belongs to: its outgoing offer's id.
+    pub(crate) fn outgoing_offer_for(&self, scopes: &[Uuid], node: &str) -> Option<Uuid> {
+        scopes.iter().find_map(|share_id| {
+            self.db
+                .find_outgoing_offer_for_share(*share_id)
+                .ok()
+                .flatten()
+                .filter(|offer| offer.node_id == node)
+                .map(|offer| offer.id)
+        })
     }
 
     /// The audience of a direct send authorised for it: the receiver is fetching it.

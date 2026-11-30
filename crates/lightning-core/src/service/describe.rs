@@ -23,7 +23,7 @@ impl LightningService {
         let ticket = LightningTicket::find_in_text(text)?;
         let share_id = ticket.share_id();
         let mut described = from_link(&ticket);
-        if described.kind == LinkKind::OpenList {
+        if described.kind == LinkKind::Cloud {
             described.own = self.state.db.get_share(share_id)?.is_some();
             return Ok(described);
         }
@@ -144,8 +144,13 @@ fn from_link(ticket: &LightningTicket) -> LinkDescription {
             file_name,
             total_bytes,
             ..
+        }
+        | LightningTicket::Cloud {
+            file_name,
+            total_bytes,
+            ..
         } => {
-            described.kind = LinkKind::OpenList;
+            described.kind = LinkKind::Cloud;
             described.name = named(file_name);
             described.total_bytes = (*total_bytes > 0).then_some(*total_bytes);
         }

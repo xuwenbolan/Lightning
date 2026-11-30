@@ -93,7 +93,7 @@ error_codes! {
     /// The share is still being shared, or someone it counted may still download it: it has
     /// to end before its record can be removed.
     ShareActive => "share_active",
-    /// The share's OpenList copy is still being deleted; its record stays until that is done.
+    /// The share's cloud storage copy is still being deleted; its record stays until that is done.
     ShareCleanupPending => "share_cleanup_pending",
 
     // --- Trusted devices ---
@@ -131,12 +131,12 @@ error_codes! {
     BridgeTlsRequired => "bridge_tls_required",
 
     // --- OpenList ---
-    OpenListNotConfigured => "openlist_not_configured",
-    OpenListAuthFailed => "openlist_auth_failed",
+    StorageNotConfigured => "openlist_not_configured",
+    StorageAuthFailed => "openlist_auth_failed",
     /// The OpenList server could not be reached.
-    OpenListUnreachable => "openlist_unreachable",
+    StorageUnreachable => "openlist_unreachable",
     /// The OpenList server answered with an error.
-    OpenListError => "openlist_error",
+    StorageServerError => "openlist_error",
     /// Wrong key, or the encrypted archive is damaged or incomplete.
     DecryptFailed => "decrypt_failed",
     /// A received archive was refused: damaged, with entry paths that leave the download
@@ -154,6 +154,9 @@ error_codes! {
 
     // --- This machine ---
     NoSpace => "no_space",
+    /// The system's secret store (keychain, Credential Manager) refused or is locked, so a
+    /// stored password (storage account, proxy) could not be read or written.
+    SecretStoreUnavailable => "secret_store_unavailable",
     /// A file or folder that was to be sent or read does not exist.
     FileNotFound => "file_not_found",
     PermissionDenied => "permission_denied",
@@ -166,6 +169,21 @@ error_codes! {
     AlreadyRunning => "already_running",
     /// The file holding this device's identity is damaged.
     IdentityDamaged => "identity_damaged",
+
+    // --- Proxies and the connection test ---
+    /// The proxy could not be reached.
+    ProxyUnreachable => "proxy_unreachable",
+    /// The proxy answered but would not connect (it wants other credentials, or does not
+    /// allow the destination).
+    ProxyRefused => "proxy_refused",
+    /// Nothing was sent: the account's password would have crossed a proxy on another
+    /// computer unencrypted (an `http://` server). Use `https://` for the server.
+    ProxyCleartextRefused => "proxy_cleartext_refused",
+    /// A server could not be reached (from the connection test).
+    NetworkUnreachable => "network_unreachable",
+    /// Nothing was sent: a `proxy_only` rule applies to the destination and no proxy is
+    /// available.
+    ProxyBlocked => "proxy_blocked",
 
     /// Anything else, and what a code from a newer version decodes to.
     #[serde(other)]
@@ -370,21 +388,24 @@ fn classify(err: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
 
 fn storage_code(err: &StorageError) -> Option<ErrorCode> {
     Some(match err {
-        StorageError::NotConfigured => ErrorCode::OpenListNotConfigured,
+        StorageError::NotConfigured => ErrorCode::StorageNotConfigured,
         StorageError::InvalidUrl(_) => ErrorCode::InvalidConfig,
-        StorageError::Unauthorized => ErrorCode::OpenListAuthFailed,
+        StorageError::Unauthorized => ErrorCode::StorageAuthFailed,
         // The only remote objects are share archives: gone means deleted, revoked or expired.
         StorageError::NotFound(_) => ErrorCode::ShareNotFound,
         StorageError::HttpStatus { status: 507, .. } => ErrorCode::NoSpace,
-        StorageError::HttpStatus { .. } => ErrorCode::OpenListError,
+        StorageError::HttpStatus { .. } => ErrorCode::StorageServerError,
         StorageError::Network(err) if err.is_timeout() => ErrorCode::Timeout,
-        StorageError::Network(_) => ErrorCode::OpenListUnreachable,
+        StorageError::Network(_) => ErrorCode::StorageUnreachable,
         StorageError::Io(err) => return io_code(err),
         StorageError::Crypto(err) => return cipher_code(err),
         StorageError::ArchiveRejected(_) => ErrorCode::ArchiveRejected,
         StorageError::UnsafeUrl(_) => ErrorCode::UnsafeLink,
         StorageError::LinkExpired => ErrorCode::LinkExpired,
-        StorageError::Remote(_) => ErrorCode::OpenListError,
+        StorageError::Remote(_) => ErrorCode::StorageServerError,
+        // Settings or UI offered a plain link on storage that cannot issue one.
+        StorageError::LinksUnsupported => ErrorCode::InvalidInput,
+        StorageError::CleartextThroughProxy(_) => ErrorCode::ProxyCleartextRefused,
         StorageError::Database(_) | StorageError::Json(_) | StorageError::Zip(_) => return None,
     })
 }
@@ -532,7 +553,7 @@ mod tests {
         let kept = not_configured()
             .or_code(ErrorCode::PeerUnreachable)
             .unwrap_err();
-        assert_eq!(ErrorCode::of(&kept), ErrorCode::OpenListNotConfigured);
+        assert_eq!(ErrorCode::of(&kept), ErrorCode::StorageNotConfigured);
 
         let overridden = not_configured()
             .with_code(ErrorCode::InvalidConfig)
@@ -552,11 +573,11 @@ mod tests {
 
         assert_eq!(
             code(StorageError::NotConfigured.into()),
-            ErrorCode::OpenListNotConfigured
+            ErrorCode::StorageNotConfigured
         );
         assert_eq!(
             code(StorageError::Unauthorized.into()),
-            ErrorCode::OpenListAuthFailed
+            ErrorCode::StorageAuthFailed
         );
         assert_eq!(
             code(StorageError::NotFound("drop/x".into()).into()),
@@ -570,7 +591,7 @@ mod tests {
                 }
                 .into()
             ),
-            ErrorCode::OpenListError
+            ErrorCode::StorageServerError
         );
         assert_eq!(
             code(
@@ -608,7 +629,7 @@ mod tests {
         );
         assert_eq!(
             code(StorageError::Remote("short upload".into()).into()),
-            ErrorCode::OpenListError
+            ErrorCode::StorageServerError
         );
 
         assert_eq!(

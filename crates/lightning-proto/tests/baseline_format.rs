@@ -56,7 +56,7 @@ fn share_rows() {
 
     // 0.1.0 left `password_hash` out of the JSON when there was none.
     let archive: ShareRecord = roundtrip(fixture!("share_record_openlist.json"));
-    assert_eq!(archive.mode, ShareMode::OpenListArchive);
+    assert_eq!(archive.mode, ShareMode::CloudArchive);
     assert_eq!(archive.status, ShareStatus::Expired);
     assert!(!archive.policy.requires_password());
     assert!(archive.remote_path.is_some());

@@ -193,6 +193,10 @@ fn present(app: &AppHandle, win: &WebviewWindow) {
     }
     let _ = win.set_focus();
     let label = win.label();
+    #[cfg(target_os = "windows")]
+    if label == MAIN {
+        crate::notify::reapply_overlay(app, win);
+    }
     let _ = app.emit_to(label, events::WINDOW_SHOWN, WindowPayload { label });
 }
 

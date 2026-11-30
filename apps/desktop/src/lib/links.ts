@@ -2,9 +2,9 @@
 // them, dropped into the wrong field, copied out of a chat bubble. One place decides what a
 // piece of text contains, so every field and every page treats it the same way.
 
-/** Mirrors `lightning_proto::TICKET_URI_PREFIX` (links of 0.1.0 and OpenList links). */
+/** Mirrors `lightning_proto::TICKET_URI_PREFIX` (links of 0.1.0). */
 export const SHARE_LINK_PREFIX = "lightning://v2/";
-/** Mirrors `lightning_proto::COMPACT_TICKET_URI_PREFIX` (P2P links made now). */
+/** Mirrors `lightning_proto::COMPACT_TICKET_URI_PREFIX` (P2P and cloud links made now). */
 export const COMPACT_LINK_PREFIX = "lightning://v3/";
 /** Mirrors `lightning_proto::DEVICE_CODE_PREFIX`: 0.1.0 only, refused by the core now. */
 export const DEVICE_CODE_PREFIX = "lightning://device/v1/";
@@ -40,12 +40,16 @@ export function extractPairingCode(text: string): string | null {
 
 /** What a share link says about itself, for showing before the download starts. */
 export interface TicketPreview {
-  /** Mirrors the `kind` tag of `lightning_proto::LightningTicket`. */
+  /**
+   * How the link delivers: `p2p`, or from cloud storage encrypted (`open_list_e2ee`) or plain
+   * (`open_list_direct`). The names are the `kind` tags of the 0.1.0 cloud tickets; a `cloud`
+   * ticket of this version maps onto them by whether it carries a key.
+   */
   kind: "p2p" | "open_list_e2ee" | "open_list_direct";
   /** File or folder name; empty when the link does not carry one. */
   name: string;
   folder: boolean;
-  /** Only OpenList links carry a size. */
+  /** Only cloud links carry a size. */
   totalBytes: number | null;
   /** Only P2P links can ask for a password. */
   requiresPassword: boolean;
@@ -67,10 +71,20 @@ export function inspectTicket(link: string): TicketPreview | null {
     return inspectCompact(link.slice(COMPACT_LINK_PREFIX.length));
   }
   if (!link.startsWith(SHARE_LINK_PREFIX)) return null;
+  let bytes: Uint8Array;
+  try {
+    bytes = decodeBase64Url(link.slice(SHARE_LINK_PREFIX.length));
+  } catch {
+    return null;
+  }
+  return inspectJson(bytes);
+}
+
+/** The preview of a ticket written as JSON: a v2 link, or a v3 cloud link after its format. */
+function inspectJson(bytes: Uint8Array): TicketPreview | null {
   let ticket: unknown;
   try {
     // Names are UTF-8, which `atob` alone would mangle.
-    const bytes = decodeBase64Url(link.slice(SHARE_LINK_PREFIX.length));
     ticket = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     return null;
@@ -98,6 +112,14 @@ export function inspectTicket(link: string): TicketPreview | null {
         totalBytes: size(fields.total_bytes),
         requiresPassword: false,
       };
+    case "cloud":
+      return {
+        kind: typeof fields.key_b64 === "string" ? "open_list_e2ee" : "open_list_direct",
+        name: text(fields.file_name),
+        folder: false,
+        totalBytes: size(fields.total_bytes),
+        requiresPassword: false,
+      };
     default:
       return null;
   }
@@ -105,6 +127,8 @@ export function inspectTicket(link: string): TicketPreview | null {
 
 /** Mirrors the flags of `lightning_proto::CompactShareTicket` (share_link.rs). */
 const COMPACT_FORMAT_P2P = 1;
+/** A cloud ticket: this format byte, then the ticket as JSON (`share_link.rs` FORMAT_CLOUD). */
+const COMPACT_FORMAT_CLOUD = 2;
 const COMPACT_FLAG_DIR = 0b01;
 const COMPACT_FLAG_PASSWORD = 0b10;
 /** Format, flags, share id, node id, root hash. */
@@ -129,11 +153,16 @@ function decodeBase32(payload: string): Uint8Array | null {
 }
 
 /**
- * A v3 link names no file: only whether it is a folder and needs a password. The core decides
- * whether the link is good; this only reads what it can show beforehand.
+ * A v3 P2P link names no file: only whether it is a folder and needs a password; a v3 cloud
+ * link carries its ticket as JSON. The core decides whether the link is good; this only reads
+ * what it can show beforehand.
  */
 function inspectCompact(payload: string): TicketPreview | null {
   const bytes = decodeBase32(payload);
+  if (bytes && bytes[0] === COMPACT_FORMAT_CLOUD) {
+    const preview = inspectJson(bytes.subarray(1));
+    return preview && preview.kind !== "p2p" ? preview : null;
+  }
   if (!bytes || bytes.length < COMPACT_FIXED_LEN || bytes[0] !== COMPACT_FORMAT_P2P) return null;
   const flags = bytes[1];
   return {

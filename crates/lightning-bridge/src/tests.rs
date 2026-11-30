@@ -45,6 +45,8 @@ struct MockDelegate {
     /// The one-time setup download on offer: its token and the file.
     setup: Mutex<Option<(String, SetupDownload)>>,
     claims: Mutex<Vec<PairingClaim>>,
+    /// The devices a relink code was asked for (`/api/v1/session/relink`), in order.
+    relinks: Mutex<Vec<Uuid>>,
     lan: Mutex<Vec<IpAddr>>,
     /// The cancel signal of every session begun, by label (the latest one for a label).
     cancels: Mutex<std::collections::HashMap<String, CancellationToken>>,
@@ -186,6 +188,10 @@ impl BridgeDelegate for MockDelegate {
             relinked: false,
         })
     }
+    async fn relink_code(&self, device: &TrustedDevice) -> Option<String> {
+        self.relinks.lock().unwrap().push(device.id);
+        Some("relink-code".into())
+    }
     async fn verify_token(&self, token: &str) -> Option<TrustedDevice> {
         let device = self.device.lock().unwrap().clone()?;
         (token == self.token).then_some(device)
@@ -305,6 +311,7 @@ impl Fixture {
             pairing_code: Mutex::new(None),
             setup: Mutex::new(None),
             claims: Mutex::default(),
+            relinks: Mutex::default(),
             lan: Mutex::default(),
             cancels: Mutex::default(),
         });
@@ -346,6 +353,9 @@ impl Fixture {
         let addr = handle.local_addr;
         // No pooled connections: the tests' short idle timeouts would close them under
         // the client.
+        // reqwest has no crypto provider of its own (`rustls-no-provider`); a plain-HTTP
+        // bridge never installs one, and which test ran first must not matter.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut client = reqwest::Client::builder().pool_max_idle_per_host(0);
         // By address (no SNI): the self-signed certificate, trusted as itself.
         let base = match &handle.certificate_der() {
@@ -2703,6 +2713,92 @@ async fn a_code_is_traded_once_for_the_credentials() {
     assert_eq!(session["desktop_id"], DESKTOP_ID);
 }
 
+/// A page opened by address moves to the `.local` name: it learns the name from its session
+/// and asks, signed in, for a one-time code that re-links its own device. No long-lived
+/// credential goes into the link.
+#[tokio::test]
+async fn a_signed_in_page_gets_a_relink_code_for_itself_on_the_local_name() {
+    let fx = Fixture::start(Mode::Tls).await;
+    let label = crate::mdns::host_label(DESKTOP_NAME, DESKTOP_ID);
+    let session: serde_json::Value = fx
+        .get("/api/v1/session")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session["local_host"], format!("{label}.local"));
+
+    // Not without credentials, and the desktop is never asked.
+    let anonymous = fx
+        .client
+        .post(fx.url("/api/v1/session/relink"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    let wrong = fx
+        .client
+        .post(fx.url("/api/v1/session/relink"))
+        .bearer_auth("not-the-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    assert!(fx.delegate.relinks.lock().unwrap().is_empty());
+
+    let response = fx.post("/api/v1/session/relink").send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body: serde_json::Value = response.json().await.unwrap();
+    let pin = fx.handle.as_ref().unwrap().tls_pin.clone().unwrap();
+    assert_eq!(
+        body["url"],
+        format!(
+            "https://{label}.local:{}/#pair=relink-code&id={DESKTOP_ID}&fp={pin}&relink=1",
+            fx.addr.port()
+        )
+    );
+    assert!(!body["url"].as_str().unwrap().contains(&fx.token));
+    // Always for the device that asked: the request has no way to name another one.
+    assert_eq!(*fx.delegate.relinks.lock().unwrap(), vec![fx.device_id]);
+
+    // A few are plenty; past that, refused without asking the desktop.
+    for _ in 1..5 {
+        assert_eq!(
+            fx.post("/api/v1/session/relink")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    assert_eq!(
+        error_of(fx.post("/api/v1/session/relink").send().await.unwrap()).await,
+        (429, "too_many_attempts".into())
+    );
+    assert_eq!(fx.delegate.relinks.lock().unwrap().len(), 5);
+}
+
+/// Over plain HTTP without the opt-in the page cannot work on any origin, and the code would
+/// travel in the clear: refused even on the signed channel.
+#[tokio::test]
+async fn no_relink_code_over_plain_http() {
+    let fx = Fixture::start(Mode::PlainSignedOnly).await;
+    let request = fx
+        .signer()
+        .await
+        .request("POST", "/api/v1/session/relink", None)
+        .await;
+    let response = fx
+        .send_signed("POST", "/api/v1/session/relink", &request)
+        .await;
+    assert_eq!(response.status(), 426);
+    assert!(fx.delegate.relinks.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn wrong_codes_lock_the_route_even_for_the_right_one() {
     let fx = Fixture::start(Mode::Tls).await;
@@ -3032,8 +3128,7 @@ async fn by_name_the_root_vouches_for_the_bridge_and_by_address_it_does_not() {
     assert_eq!(response.status(), 200);
 
     let by_address = reqwest::Client::builder()
-        .add_root_certificate(root)
-        .tls_built_in_root_certs(false)
+        .tls_certs_only([root])
         .build()
         .unwrap();
     assert!(by_address

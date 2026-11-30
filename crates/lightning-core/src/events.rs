@@ -1,7 +1,7 @@
 use crate::config::ConfigRecovery;
 use lightning_proto::{
-    ChannelKind, ClipboardItem, Contact, DevicePresence, IncomingOffer, OutboxItem, OutgoingOffer,
-    PairedPeer, ShareRecord, TransferProgressEvent,
+    ChannelKind, ClipboardItem, Contact, ContactPresence, DevicePresence, IncomingOffer,
+    OutboxItem, OutgoingOffer, PairedPeer, ShareRecord, TransferProgressEvent,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -51,7 +51,9 @@ pub enum AppEvent {
         task_id: Uuid,
         channel: ChannelKind,
         rtt_ms: Option<u32>,
-        suggest_openlist: bool,
+        /// Sent as `suggest_openlist`, the name the frontend has known it by.
+        #[serde(rename = "suggest_openlist")]
+        suggest_cloud: bool,
     },
     UpdateReady {
         version: String,
@@ -89,6 +91,17 @@ pub enum AppEvent {
         pairing_id: Uuid,
         outcome: crate::service::PhonePairingOutcome,
     },
+    /// The proxy situation changed: Lightning's settings, the system's proxy settings, or
+    /// what the relay connection found when it used the proxy. As `network_status` returns it.
+    NetworkStatus {
+        status: lightning_netenv::NetworkStatus,
+    },
+    /// A presence round for the user's People ended: whether each accepted contact is
+    /// online, as `contact_presence` returns it. Empty while this device does not share its
+    /// presence (`privacy.share_presence` off). At most about once a minute.
+    ContactPresence {
+        contacts: Vec<ContactPresence>,
+    },
     /// A phone used its bearer token for the first time (made by
     /// `create_shortcut_credentials`, so never seen before): the iPhone setup guide shows it
     /// as connected.
@@ -124,6 +137,29 @@ mod tests {
         assert_eq!(json["devices"][0]["channel"], "lan_direct");
         assert_eq!(json["devices"][0]["on_lan"], true);
         assert!(json["devices"][0].get("not_trusted_back").is_none());
+    }
+
+    #[test]
+    fn contact_presence_event_serializes_for_the_frontend() {
+        let ev = AppEvent::ContactPresence {
+            contacts: vec![ContactPresence {
+                contact_id: Uuid::nil(),
+                online: true,
+                channel: ChannelKind::Relay,
+                rtt_ms: Some(140),
+                checked_at: Utc::now(),
+            }],
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["event"], "contact_presence");
+        let row = &json["contacts"][0];
+        assert_eq!(row["contact_id"], Uuid::nil().to_string());
+        assert_eq!(row["online"], true);
+        assert_eq!(row["channel"], "relay");
+        assert_eq!(row["rtt_ms"], 140);
+        assert!(row["checked_at"].is_string());
+        let back: AppEvent = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), json);
     }
 
     #[test]

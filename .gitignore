@@ -55,7 +55,6 @@ Thumbs.db
 # Claude Code（项目本地技能、代理与钩子）
 .claude/
 
+
 # 本地设计草稿，不提交
-docs/proxy-and-routes.md
 docs/relay-and-speed.md
-docs/storage-backends.md

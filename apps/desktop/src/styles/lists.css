@@ -1,0 +1,113 @@
+@layer components {
+  /* ---------- Search-first lists (Clipboard, quick popup) ---------- */
+
+  .lt-search {
+    display: flex;
+    height: var(--ctl-h-lg);
+    min-width: 0;
+    flex: 1;
+    align-items: center;
+    gap: 7px;
+    padding: 0 9px;
+    border-radius: var(--r-ctl);
+    background: var(--fill-1);
+  }
+  /* The field takes focus the moment its page opens, so it shows focus the way a native search
+     field does: a lit field, a hairline and the caret, not a full-width accent ring. */
+  .lt-search:focus-within {
+    background: var(--control);
+    box-shadow: 0 0 0 var(--hl) rgb(var(--ink) / 0.25);
+  }
+  html[data-platform="windows"] .lt-search {
+    background: var(--control);
+    box-shadow: var(--textbox-edge);
+  }
+  html[data-platform="windows"] .lt-search:focus-within {
+    box-shadow: var(--textbox-edge-focus);
+  }
+  .lt-search svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    color: var(--label-2);
+  }
+  .lt-search input {
+    min-width: 0;
+    flex: 1;
+    background: transparent;
+    color: var(--label);
+    outline: none;
+  }
+  .lt-search input::placeholder {
+    color: var(--label-2);
+  }
+
+  .lt-actionbar {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 8px 16px;
+    border-top: var(--hl) solid var(--hair);
+    font-size: var(--fs-small);
+    color: var(--label-2);
+  }
+  .lt-actionbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .lt-action {
+    display: inline-flex;
+    /* The bar's question wraps before an action's name does (the narrow popup). */
+    flex-shrink: 0;
+    white-space: nowrap;
+    height: var(--ctl-h);
+    align-items: center;
+    gap: 6px;
+    padding: 0 6px;
+    border-radius: var(--r-ctl);
+    color: var(--label);
+  }
+  .lt-action:hover:not(:disabled) {
+    background: var(--fill-1);
+  }
+  .lt-action[data-tone="danger"] {
+    color: var(--danger);
+  }
+  .lt-action:disabled,
+  .lt-action:disabled .lt-kbd {
+    color: var(--label-3);
+  }
+
+  .lt-preview {
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.55;
+  }
+  .lt-preview-image {
+    max-width: 100%;
+    max-height: 288px;
+    align-self: flex-start;
+    border: var(--hl) solid var(--hair);
+    border-radius: var(--r-ctl);
+  }
+  .lt-meta {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 6px 16px;
+    padding-top: 12px;
+    border-top: var(--hl) solid var(--hair);
+    font-size: var(--fs-small);
+  }
+  .lt-meta dt {
+    color: var(--label-2);
+  }
+  .lt-meta dd {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

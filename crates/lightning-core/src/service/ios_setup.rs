@@ -6,7 +6,12 @@
 //!    `lightning_bridge::tls`, constrained to local names) and a Home Screen icon to the phone
 //!    page on `https://<label>.local:<port>/`. Once the user enables full trust for the root,
 //!    the iPhone trusts the bridge's certificate, re-issued or not, without warnings, which
-//!    Shortcuts needs (it cannot click through a certificate warning).
+//!    Shortcuts needs (it cannot click through a certificate warning). The web page keeps its
+//!    pairing per origin, so the icon's page on the `.local` name is paired there once: the
+//!    guide shows an ordinary new-phone code ([`LightningService::start_phone_pairing`],
+//!    whose first link is the `.local` one), and the page becomes a phone device of its own.
+//!    Not the Shortcuts' device re-linked: claiming a re-link swaps the token, which would
+//!    cut off the Shortcuts.
 //! 2. The pre-made Shortcuts: QR codes of the owner's iCloud links ([`shortcut_links`]), or
 //!    one-time downloads of the signed files built into this app when there is no link.
 //! 3. The Shortcuts' credentials, as a QR the Shortcuts scan on their first run

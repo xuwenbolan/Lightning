@@ -69,6 +69,7 @@ fn record(outcome: Protection) {
 /// Files in the data directory that hold secrets or personal data.
 const PRIVATE_FILES: &[&str] = &[
     "config.toml",
+    crate::config::PRE_MIGRATION_BACKUP,
     "lightning.db",
     "lightning.db-wal",
     "lightning.db-shm",
@@ -90,12 +91,14 @@ fn is_lightning_name(name: &str) -> bool {
     const NAMES: &[&str] = &[
         OWNED_MARK,
         "config.toml",
+        crate::config::PRE_MIGRATION_BACKUP,
         "lightning.db",
         "lightning.db-wal",
         "lightning.db-shm",
         "lightning.lock",
         "node.key",
         "desktop.json",
+        lightning_secrets::FALLBACK_FILE_NAME,
         "acl-pushed",
         "relaunch-after-update",
         "logs",
@@ -111,6 +114,7 @@ fn is_lightning_name(name: &str) -> bool {
             "node.key.",
             "blobs.",
             "desktop.json.",
+            "secrets.json.",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -512,6 +516,7 @@ mod guard_tests {
             "lightning.db",
             "lightning.db-wal",
             "config.toml.bad-1",
+            crate::config::PRE_MIGRATION_BACKUP,
         ] {
             std::fs::write(ours.join(name), b"x").unwrap();
         }

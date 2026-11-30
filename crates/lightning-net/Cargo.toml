@@ -10,12 +10,14 @@ publish.workspace = true
 lightning-proto.workspace = true
 lightning-crypto.workspace = true
 lightning-storage.workspace = true
+lightning-netenv.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
 iroh.workspace = true
 iroh-blobs.workspace = true
 iroh-tickets.workspace = true
+noq-proto.workspace = true
 mdns-sd.workspace = true
 if-addrs.workspace = true
 serde.workspace = true
@@ -29,3 +31,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The in-process CONNECT proxy.
+lightning-netenv = { workspace = true, features = ["testing"] }

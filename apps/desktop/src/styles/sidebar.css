@@ -1,0 +1,34 @@
+@layer components {
+  /* ---------- Sidebar footer ---------- */
+
+  .lt-sidebar-foot {
+    display: flex;
+    margin-top: auto;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 8px 2px;
+    border-top: var(--hl) solid var(--hair);
+    font-size: var(--fs-small);
+    color: var(--label-2);
+  }
+  .lt-sidebar-foot > div {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  /* Line the button's text up with the footer text; its own padding is the hover area. */
+  .lt-sidebar-foot .lt-link {
+    align-self: flex-start;
+    margin-left: -6px;
+    font-weight: 500;
+  }
+
+  .lt-spin {
+    animation: lt-spin 0.9s linear infinite;
+  }
+  @keyframes lt-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}

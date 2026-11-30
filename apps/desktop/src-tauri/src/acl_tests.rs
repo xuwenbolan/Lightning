@@ -132,9 +132,19 @@ fn the_quick_windows_cannot_change_settings_pair_or_open_files() {
         "receive_ticket",
         "describe_link",
         "revoke_share",
+        "get_storage_settings",
+        "save_storage_backend",
+        "delete_storage_backend",
+        "set_storage_password",
+        "test_storage",
+        "get_network_status",
+        "test_network",
+        "get_proxy_credentials",
+        "set_proxy_password",
+        "list_relay_tokens",
+        "set_relay_token",
         "delete_share_record",
         "clear_ended_shares",
-        "test_openlist",
         "apply_pending_update",
         "check_for_updates",
         "open_transfer",
@@ -152,6 +162,9 @@ fn the_quick_windows_cannot_change_settings_pair_or_open_files() {
         assert!(allowed.contains("hide_current_window"));
         // Copying a link or key works the same from every window.
         assert!(allowed.contains("copy_text"));
+        // "Show" on a request and "Open Lightning" bring the main window up; accepting stays there.
+        assert!(allowed.contains("show_main_window"));
+        assert!(!allowed.contains("ignore_offer") && !allowed.contains("block_offer_sender"));
     }
     // The popup works with the clipboard and cannot send files; Quick Send is the reverse.
     let popup = commands_of(QUICK_POPUP);

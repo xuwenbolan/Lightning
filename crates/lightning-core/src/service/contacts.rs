@@ -43,6 +43,7 @@ const MAX_REQUESTERS: usize = 4096;
 #[derive(Default)]
 pub(crate) struct PeopleState {
     pub(crate) invites: super::invites::InvitesState,
+    pub(crate) presence: super::contact_presence::ContactPresenceState,
     /// Who each node that was allowed to download a share said it was, until its download
     /// is delivered: that is when a suggestion is made from it, not when it merely asked.
     requesters: Mutex<HashMap<(Uuid, String), (PeerInfo, Instant)>>,
@@ -93,48 +94,6 @@ pub(crate) fn contact_not_found() -> AppError {
 }
 
 impl LightningService {
-    /// Ping every accepted contact; those that answer (they have this user as a contact
-    /// too, or as a device) get `last_seen_at` now, and the UI hears of it once. Returns
-    /// their node ids, so that what is queued for them can be offered at once. Run with the
-    /// device presence round.
-    pub async fn refresh_contact_presence(&self) -> std::collections::HashSet<String> {
-        let Ok(contacts) = self.state.db.list_contacts() else {
-            return Default::default();
-        };
-        let pings = contacts
-            .into_iter()
-            .filter(|c| c.state == ContactState::Accepted)
-            .map(|contact| async move {
-                let answered = self
-                    .p2p
-                    .ping_node(&contact.node_id, super::devices::PRESENCE_PING_TIMEOUT)
-                    .await
-                    .is_ok();
-                (contact, answered)
-            });
-        let now = Utc::now();
-        let mut online = std::collections::HashSet::new();
-        for (contact, answered) in crate::util::join_all(pings).await {
-            if !answered {
-                continue;
-            }
-            // Removed or blocked meanwhile: `update_contact` writes nothing for a removed one,
-            // and a blocked one is not shown as seen.
-            let seen = self.state.db.update_contact(contact.id, |c| {
-                if c.state == ContactState::Accepted {
-                    c.last_seen_at = Some(now);
-                }
-            });
-            if matches!(seen, Ok(Some(ref c)) if c.state == ContactState::Accepted) {
-                online.insert(contact.node_id);
-            }
-        }
-        if !online.is_empty() {
-            self.state.emit_contacts();
-        }
-        online
-    }
-
     /// Everyone in People, suggestions and blocked ones included, most recently active first.
     pub fn list_contacts(&self) -> anyhow::Result<Vec<Contact>> {
         Ok(self.state.db.list_contacts()?)
@@ -168,6 +127,7 @@ impl LightningService {
         })?;
         self.state.authorizer.revoke_node(&contact.node_id);
         self.state.forget_offers_with(&contact.node_id);
+        self.forget_contact_presence(id);
         Ok(contact)
     }
 
@@ -177,6 +137,7 @@ impl LightningService {
         let removed = self.state.db.remove_contact(id)?;
         if removed {
             self.state.emit_contacts();
+            self.forget_contact_presence(id);
         }
         if let Some(node) = node {
             self.state.forget_offers_with(&node);
@@ -249,14 +210,16 @@ impl CoreState {
         self.db.find_contact_by_node_id(node_id).ok().flatten()
     }
 
-    /// Whether a ping from `node_id` is answered: the user's own devices and the people the
-    /// user has accepted. Strangers holding an old link learn nothing about when this device
-    /// is online.
+    /// Whether a ping from `node_id` is answered: the user's own devices, and the people the
+    /// user has accepted while the user shares presence with them
+    /// (`privacy.share_presence`). Strangers holding an old link learn nothing about when
+    /// this device is online.
     pub(crate) fn answers_ping(&self, node_id: &str) -> bool {
         self.is_trusted_node(node_id)
-            || self
-                .contact_for(node_id)
-                .is_some_and(|c| c.state == ContactState::Accepted)
+            || (self.config.read().expect("cfg lock").privacy.share_presence
+                && self
+                    .contact_for(node_id)
+                    .is_some_and(|c| c.state == ContactState::Accepted))
     }
 
     pub(crate) fn is_blocked_node(&self, node_id: &str) -> bool {

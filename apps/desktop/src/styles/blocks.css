@@ -1,0 +1,197 @@
+@layer components {
+  /* ---------- Shared building blocks for every page ---------- */
+
+  .lt-page {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+  }
+
+  .lt-section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 2px 8px;
+  }
+  .lt-section-head h3 {
+    font-weight: 600;
+  }
+  .lt-section-head .lt-secondary {
+    font-size: var(--fs-small);
+  }
+
+  /* List section caption (macOS source-list header style). */
+  .lt-caption {
+    padding: 14px 2px 6px;
+    font-size: var(--fs-small);
+    font-weight: 600;
+    color: var(--label-2);
+  }
+  .lt-caption:first-child {
+    padding-top: 0;
+  }
+
+  /* Status dot: online / idle / offline / problem. */
+  .lt-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--label-3);
+  }
+  .lt-dot[data-tone="ok"] {
+    background: var(--ok);
+  }
+  .lt-dot[data-tone="danger"] {
+    background: var(--danger);
+  }
+
+  /* Square icon well used at the start of list rows. */
+  .lt-icon-tile {
+    display: flex;
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--r-ctl);
+    background: var(--fill-1);
+    color: var(--label-2);
+  }
+  .lt-icon-tile svg {
+    width: 16px;
+    height: 16px;
+  }
+  .lt-icon-tile[data-size="md"] {
+    width: 36px;
+    height: 36px;
+    border-radius: var(--r-group);
+  }
+  .lt-icon-tile[data-size="md"] svg {
+    width: 18px;
+    height: 18px;
+  }
+  /* Real file preview: drawn at its own aspect ratio like a Finder icon, a little "print" with a
+     hairline edge and soft shadow, sitting on no tile once it has loaded. */
+  .lt-thumb {
+    position: relative;
+    transition: background-color var(--dur) var(--ease-out);
+  }
+  .lt-thumb[data-loaded="true"] {
+    background: transparent;
+  }
+  .lt-thumb > svg {
+    position: absolute;
+  }
+  .lt-thumb > img {
+    max-width: 100%;
+    max-height: 100%;
+    border-radius: 3px;
+    box-shadow:
+      0 0 0 0.5px var(--hair),
+      0 1px 2px rgb(0 0 0 / 0.16);
+    opacity: 0;
+    transition: opacity var(--dur) var(--ease-out);
+    user-select: none;
+  }
+  .lt-thumb[data-loaded="true"] > img {
+    opacity: 1;
+  }
+  .lt-icon-tile[data-size="lg"] {
+    width: 56px;
+    height: 56px;
+    border-radius: 14px;
+  }
+  .lt-icon-tile[data-size="lg"] svg {
+    width: 28px;
+    height: 28px;
+  }
+
+  .lt-progress {
+    height: 4px;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--fill-2);
+  }
+  /* Determinate: the full-width fill scaled from the left (transform only). Linear, so the
+     bar moves at the transfer's real speed between the ~5 reports a second. */
+  .lt-progress > span {
+    display: block;
+    height: 100%;
+    background: var(--tint);
+    transform-origin: left center;
+    transition: transform var(--dur) linear;
+  }
+  .lt-progress[data-paused="true"] > span {
+    background: var(--label-3);
+  }
+  /* Size unknown: the bar sweeps from one end of the track to the other and back, so some of
+     it is on the track at every moment and "connecting" never looks like an empty, stalled bar. */
+  .lt-progress[data-indeterminate="true"] > span {
+    width: 30%;
+    border-radius: inherit;
+    animation: lt-indeterminate 1.1s ease-in-out infinite alternate;
+  }
+  @keyframes lt-indeterminate {
+    from {
+      transform: translateX(0);
+    }
+    to {
+      /* (100% - 30%) / 30%: the right end of the track, in units of the bar's own width. */
+      transform: translateX(233.34%);
+    }
+  }
+  /* Sent / received on a transfer's detail line. */
+  .lt-direction {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    vertical-align: bottom;
+  }
+  .lt-direction svg {
+    width: 12px;
+    height: 12px;
+  }
+  /* A result that belongs to one row, on its own line under the row's detail text. */
+  .lt-row-status {
+    display: block;
+    margin-top: 2px;
+  }
+  .lt-progress-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 3px;
+  }
+
+  .lt-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 40px 24px;
+    text-align: center;
+  }
+  .lt-empty > svg {
+    width: 26px;
+    height: 26px;
+    margin-bottom: 8px;
+    color: var(--label-3);
+  }
+  .lt-empty-title {
+    font-weight: 600;
+  }
+  .lt-empty .lt-secondary {
+    max-width: 340px;
+    font-size: var(--fs-small);
+    line-height: 1.5;
+  }
+  .lt-empty .lt-btn,
+  .lt-empty .lt-link {
+    margin-top: 10px;
+  }
+}

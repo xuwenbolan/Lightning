@@ -1,0 +1,10 @@
+{
+ "start": {
+  "connected": [],
+  "version": "iperf 3.18",
+  "system_info": "Linux bench-host 6.12.0 x86_64"
+ },
+ "intervals": [],
+ "end": {},
+ "error": "the server is busy running a test. try again later"
+}

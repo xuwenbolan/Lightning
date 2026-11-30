@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { ErrorText } from "@/components/ErrorText";
+import { NoticeBar } from "@/components/NoticeBar";
+import { Fingerprint } from "@/components/ui/Fingerprint";
 import {
   ConfirmButton,
   Group,
@@ -11,45 +13,76 @@ import {
   Toggle,
 } from "@/components/ui/primitives";
 import { toProblem, type Problem } from "@/lib/errors";
-import type { Dictionary, SupportedLocale } from "@/lib/i18n";
+import { fmt, type Dictionary, type SupportedLocale } from "@/lib/i18n";
+import { clipboardLanReason, type StatusLine } from "@/lib/people";
 import {
   canPushTo,
   channelLabel,
-  deviceStatus,
   isPhone,
   platformIcon,
   platformLabel,
   relativeTime,
 } from "@/lib/present";
-import { api, type DevicePresence, type OutboxItem, type TrustedDevice } from "@/lib/tauri";
+import {
+  api,
+  type DevicePresence,
+  type OutboxItem,
+  type OutgoingOffer,
+  type TransferProgressEvent,
+  type TrustedDevice,
+} from "@/lib/tauri";
+import { formatBytes } from "@/lib/utils";
 import type { CoreData } from "@/state/core-data";
+import { PeerSends } from "../people/PeerSends";
+import { SendZone } from "../people/SendZone";
 import { PhoneOutbox } from "./PhoneOutbox";
 
 export function DeviceDetail({
   t,
   locale,
   device,
+  label,
+  status,
   presence,
   outbox,
+  sends,
+  transfers,
+  limitBytes,
   dropHover,
   data,
   onRemoved,
   onRelink,
+  onPick,
+  onAddDevice,
 }: {
   t: Dictionary;
   locale: SupportedLocale;
   device: TrustedDevice;
+  /** The name as the list shows it (with the platform when two devices share a name). */
+  label: string;
+  status: StatusLine;
   presence: DevicePresence | undefined;
   outbox: OutboxItem[];
+  /** Sends to this desktop under way or just ended. */
+  sends: OutgoingOffer[];
+  transfers: TransferProgressEvent[];
+  /** `receive.auto_accept_max_bytes`. */
+  limitBytes: number;
   dropHover: boolean;
   data: Pick<CoreData, "deviceChanged" | "deviceRemoved" | "refreshDevices">;
   onRemoved: () => void;
   /** Show a new pairing QR for this phone (its page no longer reaches this computer). */
   onRelink: (device: TrustedDevice) => Promise<void>;
+  /** Pick files (or a folder) and send them to this desktop. */
+  onPick: (folder: boolean) => void;
+  /** Open the device invite sheet (to pair again after the other side removed this one). */
+  onAddDevice: () => void;
 }) {
   const Icon = platformIcon(device.platform);
-  const st = deviceStatus(t, locale, device, presence);
   const desktop = canPushTo(device);
+  const removedThere = !!presence?.not_trusted_back;
+  const channel = (kind: DevicePresence["channel"]) => channelLabel(t, kind);
+  const lanReason = desktop ? clipboardLanReason(t, device.name, presence, channel) : null;
   // A switch shows the new position while it is being saved, and what is really stored once
   // the answer is in: a failed save puts it back instead of leaving a state nobody saved.
   const [saving, setSaving] = useState<{ accept: boolean; sync: boolean } | null>(null);
@@ -76,31 +109,63 @@ export function DeviceDetail({
     }
   }
 
-  const statusLine = presence?.online
-    ? [
-        t.deviceOnline,
-        channelLabel(t, presence.channel),
-        presence.rtt_ms != null ? `${presence.rtt_ms} ms` : null,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : st.text;
+  // Online: how it is reached and how fast, unless a send to it says more.
+  const statusLine =
+    presence?.online && !removedThere && status.tone === "ok"
+      ? [
+          t.deviceOnline,
+          channelLabel(t, presence.channel),
+          presence.rtt_ms != null ? `${presence.rtt_ms} ms` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : status.text;
 
   return (
     <>
       <div className="lt-detail-head">
         <IconTile icon={Icon} size="lg" />
         <div className="min-w-0">
-          <h3 className="lt-detail-title lt-truncate">{device.name}</h3>
+          <h3 className="lt-detail-title lt-truncate" title={device.name}>
+            {label}
+          </h3>
           <div className="lt-list-item-sub">
-            <StatusDot tone={st.tone} />
-            {statusLine}
+            {status.tone !== "none" && <StatusDot tone={status.tone} />}
+            <span className="lt-truncate" data-emphasis={status.emphasis}>
+              {statusLine}
+            </span>
           </div>
         </div>
       </div>
 
+      {removedThere && (
+        <div className="lt-people-notice">
+          <NoticeBar action={t.addDeviceEllipsis} onAction={onAddDevice}>
+            {fmt(t.peopleRemovedThereNotice, { name: device.name })}
+          </NoticeBar>
+        </div>
+      )}
+
       {isPhone(device) && (
         <PhoneOutbox t={t} device={device} items={outbox} dropHover={dropHover} />
+      )}
+      {desktop && !removedThere && (
+        <>
+          <SendZone
+            t={t}
+            name={device.name}
+            target={`device:${device.id}`}
+            dropHover={dropHover}
+            onPick={onPick}
+          />
+          <PeerSends
+            t={t}
+            locale={locale}
+            peer={{ kind: "device", name: device.name, platform: device.platform }}
+            sends={sends}
+            transfers={transfers}
+          />
+        </>
       )}
 
       <Section
@@ -109,7 +174,10 @@ export function DeviceDetail({
       >
         <Group>
           {desktop && (
-            <Row label={t.trustAutoAccept} description={t.trustAutoAcceptDesc}>
+            <Row
+              label={t.trustAutoAccept}
+              description={fmt(t.trustAutoAcceptLimit, { size: formatBytes(limitBytes) })}
+            >
               <Toggle
                 label={t.trustAutoAccept}
                 checked={accept}
@@ -120,8 +188,17 @@ export function DeviceDetail({
           )}
           <Row
             label={t.trustClipboard}
-            // A desktop only pushes to a desktop that trusts it back.
-            description={desktop ? t.trustClipboardDescDesktop : t.trustClipboardDesc}
+            // A desktop only pushes to a desktop that trusts it back, and only on the same
+            // local network; say which applies right now.
+            description={
+              <>
+                {desktop ? t.trustClipboardDescDesktop : t.trustClipboardDesc}
+                <span className="lt-people-lan">
+                  {t.clipLanOnly}
+                  {lanReason && sync && `${t.sentenceGap}${lanReason}`}
+                </span>
+              </>
+            }
           >
             <Toggle
               label={t.trustClipboard}
@@ -135,14 +212,17 @@ export function DeviceDetail({
 
       <Section title={t.deviceInfoTitle}>
         <Group>
+          {/* What it is, not how it connects: the header says that (online · relay). */}
           <Row label={t.deviceKind}>
-            <span className="lt-secondary">{platformLabel(t, device.platform)}</span>
-          </Row>
-          <Row label={t.deviceConnection}>
             <span className="lt-secondary">
-              {desktop ? t.deviceConnP2p : t.deviceConnShortcuts}
+              {platformLabel(t, device.platform)} · {desktop ? t.deviceConnP2p : t.deviceConnShortcuts}
             </span>
           </Row>
+          {device.iroh_node_id && (
+            <Row label={t.peopleDeviceId}>
+              <Fingerprint nodeId={device.iroh_node_id} copy />
+            </Row>
+          )}
           <Row label={t.deviceLastSeenLabel}>
             <span className="lt-secondary">
               {presence?.online
@@ -208,6 +288,7 @@ export function DeviceDetail({
             }
           >
             <ConfirmButton
+              danger
               label={t.removeDeviceBtn}
               cancelLabel={t.cancel}
               confirmLabel={t.confirmRemove}

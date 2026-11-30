@@ -373,29 +373,34 @@ async fn a_person_invite_makes_a_contact_and_never_a_trusted_device() {
         .authorizer
         .is_hash_authorized_str(&bob_node, share.blob_hash.as_deref().unwrap()));
 
-    // No clipboard: a push from a contact is refused and lands nowhere.
-    let push = ControlMessage::ClipboardPush(ClipboardItem {
-        id: Uuid::new_v4(),
-        kind: ClipboardKind::Text,
-        content_hash: "h".into(),
-        text: Some("from a contact".into()),
-        image_b64: None,
-        file_name: None,
-        size_bytes: 14,
-        source_device_id: "bob".into(),
-        source_device_name: "Bob".into(),
-        pinned: false,
-        created_at: chrono::Utc::now(),
-    });
-    let reply = bob
-        .p2p()
-        .send_control_to_node(&anna.node_id(), &push)
-        .await
-        .unwrap();
-    assert!(matches!(
-        reply,
-        ControlMessage::AuthorizeResponse { allowed: false, .. }
-    ));
+    // No clipboard: a push from a contact is refused and lands nowhere, ephemeral or not.
+    for ephemeral in [false, true] {
+        let push = ControlMessage::ClipboardPush {
+            item: ClipboardItem {
+                id: Uuid::new_v4(),
+                kind: ClipboardKind::Text,
+                content_hash: "h".into(),
+                text: Some("from a contact".into()),
+                image_b64: None,
+                file_name: None,
+                size_bytes: 14,
+                source_device_id: "bob".into(),
+                source_device_name: "Bob".into(),
+                pinned: false,
+                created_at: chrono::Utc::now(),
+            },
+            ephemeral,
+        };
+        let reply = bob
+            .p2p()
+            .send_control_to_node(&anna.node_id(), &push)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            ControlMessage::AuthorizeResponse { allowed: false, .. }
+        ));
+    }
     assert!(anna.list_clipboard(10).unwrap().is_empty());
     assert_eq!(anna.state.clipboard.system.detached_text(), None);
 

@@ -49,17 +49,20 @@ pub struct PhonePairing {
     /// SHA-256 of the bridge's TLS public key, colon hex (desktop Chrome's viewer shows it
     /// as the public key fingerprint). Stays the same when the certificate is re-issued.
     pub tls_fingerprint: Option<String>,
-    /// SHA-256 of the certificate the links lead to, colon hex: what the certificate viewers
-    /// of Android and iOS show as its fingerprint, for the user to compare before trusting
-    /// it. A later re-issue (the desktop moved again) changes it.
+    /// SHA-256 of the certificate the address links (not the `.local` one) lead to, colon
+    /// hex: what the certificate viewers of Android and iOS show as its fingerprint, for the
+    /// user to compare before trusting it. A later re-issue (the desktop moved again) changes
+    /// it.
     #[serde(default)]
     pub tls_certificate_sha256: Option<String>,
     /// The short id of this desktop that the links carry.
     pub desktop_id: String,
     /// `<label>.local`, the name the desktop also answers to over mDNS.
     pub local_host_hint: String,
-    /// One link (and QR) per address the phone may reach this desktop at, most likely
-    /// first. Never empty.
+    /// One link (and QR) per address the phone may reach this desktop at: the `.local` name
+    /// first (the origin the iPhone's Home Screen icon opens, and with the root installed no
+    /// certificate warning), then the LAN addresses for networks where the phone cannot
+    /// resolve `.local` names. Never empty.
     pub pair_links: Vec<PairLink>,
 }
 
@@ -112,7 +115,8 @@ pub struct ShortcutCredentials {
     pub tls_certificate_sha256: Option<String>,
     pub desktop_id: String,
     pub local_host_hint: String,
-    /// The addresses the Shortcut can use, with scheme and port, most likely first.
+    /// The addresses the Shortcut can use, with scheme and port: the `.local` name first,
+    /// then the LAN addresses.
     pub addresses: Vec<String>,
     /// What the pre-made Shortcuts scan on their first run: compact JSON with the `.local`
     /// address, the bearer token and the device id. A secret, like the token.
@@ -121,6 +125,19 @@ pub struct ShortcutCredentials {
     /// QR code of `setup_code`, as an SVG document.
     #[serde(default)]
     pub setup_qr_svg: String,
+}
+
+/// The hosts a phone is offered, in order: `<label>.local` first, then the LAN addresses.
+///
+/// The browser keeps the page's pairing per origin, and the iPhone's Home Screen icon (from
+/// the setup guide's profile) and the Shortcuts open the `.local` name, which is also the only
+/// name the root certificate vouches for (no warning once it is trusted). An address is a
+/// different origin, and it is answered with the self-signed certificate (a warning every
+/// time): the addresses are only for networks where the phone cannot resolve `.local` names.
+fn link_hosts(host_hint: &str, addresses: &[std::net::Ipv4Addr]) -> Vec<String> {
+    std::iter::once(host_hint.to_owned())
+        .chain(addresses.iter().map(ToString::to_string))
+        .collect()
 }
 
 /// The codes waiting to be claimed.
@@ -294,8 +311,7 @@ impl LightningService {
             &self.desktop_id(),
         );
         let setup_qr_svg = crate::lan::qr_svg(&setup_code)?;
-        let mut hosts: Vec<String> = addresses.iter().map(ToString::to_string).collect();
-        hosts.push(host_hint.clone());
+        let hosts = link_hosts(&host_hint, &addresses);
         Ok(ShortcutCredentials {
             setup_code,
             setup_qr_svg,
@@ -316,9 +332,9 @@ impl LightningService {
     }
 
     /// Links to the bridge page with no secret in them ("open on phone"): for a paired phone
-    /// whose page is closed or lost from its bookmarks. A phone that reaches the desktop at
-    /// the same address and port as before still holds its token there; one that does not
-    /// needs [`relink_phone`](Self::relink_phone). Empty while the bridge is not listening
+    /// whose page is closed or lost from its bookmarks, the `.local` name first. A phone that
+    /// opens the same origin (name or address, and port) as it paired on still holds its
+    /// token there; one that does not needs [`relink_phone`](Self::relink_phone). Empty while the bridge is not listening
     /// because no phone is paired; a `bridge_*` error when it is off or failed.
     pub async fn phone_page_links(&self) -> anyhow::Result<Vec<PairLink>> {
         let slot = self.bridge.lock().await;
@@ -345,9 +361,7 @@ impl LightningService {
         cover_addresses(&self.state, slot.as_ref(), &addresses).await;
         drop(slot);
         let scheme = if tls_enabled { "https" } else { "http" };
-        let mut hosts: Vec<String> = addresses.iter().map(ToString::to_string).collect();
-        hosts.push(self.local_host_hint());
-        hosts
+        link_hosts(&self.local_host_hint(), &addresses)
             .into_iter()
             .map(|host| {
                 let address = format!("{scheme}://{host}:{port}");
@@ -395,10 +409,7 @@ impl LightningService {
         let relink = matches!(target, Target::Relink(_));
         let desktop_id = self.desktop_id();
         let host_hint = self.local_host_hint();
-        let mut hosts: Vec<String> = addresses.iter().map(ToString::to_string).collect();
-        // Last: whether a phone resolves `.local` names depends on the phone.
-        hosts.push(host_hint.clone());
-        let links = hosts
+        let links = link_hosts(&host_hint, &addresses)
             .into_iter()
             .map(|host| {
                 let address = format!("{}://{host}:{}", bridge.scheme(), bridge.port);
@@ -426,31 +437,8 @@ impl LightningService {
         };
 
         let device_id = target.slot();
-        let replaced = {
-            let mut pending = self.state.pairing.lock();
-            let mut replaced = Vec::new();
-            pending.retain(|p| {
-                let same = p.target.slot() == device_id;
-                if same {
-                    replaced.push(p.id);
-                }
-                !same
-            });
-            while pending.len() >= MAX_PENDING {
-                replaced.push(pending.remove(0).id);
-            }
-            pending.push(Pending {
-                id,
-                code_hash: lightning_crypto::hash_token(&code),
-                target,
-                expires: Instant::now() + PAIRING_CODE_TTL,
-            });
-            replaced
-        };
+        self.state.hold_pairing_code(id, &code, target);
         drop(slot);
-        for old in replaced {
-            self.state.emit_pairing(old, PhonePairingOutcome::Replaced);
-        }
 
         Ok(PhonePairing {
             pairing_id: id,
@@ -654,6 +642,53 @@ impl CoreState {
         }
         self.pairing.request_bridge_check();
         dropped.len()
+    }
+
+    /// Keep the hash of `code` for [`PAIRING_CODE_TTL`] as pairing `id`, in place of the
+    /// previous code for the same phone (or for "a new phone"), and of the oldest when too
+    /// many are waiting. Those it replaces are announced as such.
+    fn hold_pairing_code(&self, id: Uuid, code: &str, target: Target) {
+        let device_id = target.slot();
+        let replaced = {
+            let mut pending = self.pairing.lock();
+            let mut replaced = Vec::new();
+            pending.retain(|p| {
+                let same = p.target.slot() == device_id;
+                if same {
+                    replaced.push(p.id);
+                }
+                !same
+            });
+            while pending.len() >= MAX_PENDING {
+                replaced.push(pending.remove(0).id);
+            }
+            pending.push(Pending {
+                id,
+                code_hash: lightning_crypto::hash_token(code),
+                target,
+                expires: Instant::now() + PAIRING_CODE_TTL,
+            });
+            replaced
+        };
+        for old in replaced {
+            self.emit_pairing(old, PhonePairingOutcome::Replaced);
+        }
+    }
+
+    /// The phone page of `device` asks, signed in, for a code that re-links that same
+    /// device, to move to another origin (from an address to the `.local` name). The same
+    /// one-time code as [`LightningService::relink_phone`] (hash only, ten minutes, it
+    /// replaces the previous code for this phone); claiming it swaps the token and key in one
+    /// write and keeps the id, queue and settings. `None` when `device` is not (or no longer)
+    /// a phone paired over the bridge. Only ever for the device that asks: the bridge passes
+    /// the authenticated device, there is no way to name another one.
+    pub(crate) fn relink_code_for(&self, device: &TrustedDevice) -> Option<String> {
+        let stored = self.db.find_device_by_id(device.id).ok().flatten()?;
+        stored.bridge_token_hash.as_ref()?;
+        let code = lightning_crypto::generate_pairing_token();
+        self.hold_pairing_code(Uuid::new_v4(), &code, Target::Relink(stored.id));
+        info!("a paired phone asked for a code to move to the desktop's local name");
+        Some(code)
     }
 
     fn emit_pairing(&self, pairing_id: Uuid, outcome: PhonePairingOutcome) {

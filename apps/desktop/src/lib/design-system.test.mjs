@@ -7,7 +7,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const SRC = fileURLToPath(new URL("..", import.meta.url));
-const css = readFileSync(join(SRC, "index.css"), "utf8");
+// index.css imports the stylesheet in parts (src/styles/); read them in its order.
+const css = [...readFileSync(join(SRC, "index.css"), "utf8").matchAll(/@import "\.\/(styles\/[\w-]+\.css)";/g)]
+  .map((m) => readFileSync(join(SRC, m[1]), "utf8"))
+  .join("\n");
 const components = readdirSync(SRC, { recursive: true })
   .filter((file) => file.endsWith(".tsx"))
   .map((file) => [file, readFileSync(join(SRC, file), "utf8")]);

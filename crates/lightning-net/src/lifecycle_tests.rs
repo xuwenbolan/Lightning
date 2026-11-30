@@ -196,6 +196,7 @@ impl ControlDelegate for CountingDelegate {
         &'a self,
         _remote_node_id: String,
         _item: ClipboardItem,
+        _ephemeral: bool,
         _on_lan: bool,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async { false })

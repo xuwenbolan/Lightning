@@ -106,7 +106,7 @@ impl UpdateError {
     }
 }
 
-/// Everything the frontend knows about updates. Mirrored by hand in `tauri.ts`.
+/// Everything the frontend knows about updates. Mirrored by hand in `lib/tauri/types.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpdateStatus {
     pub phase: Phase,
@@ -241,6 +241,15 @@ impl Updater {
                 status.unavailable_reason = Some(reason);
             });
         }
+    }
+
+    /// The manifest address a connection test should reach: `None` when this build does
+    /// not update itself.
+    pub fn manifest_to_test(&self, settings: &UpdaterConfig) -> Option<String> {
+        if self.unavailable().is_some() {
+            return None;
+        }
+        Some(settings.resolve_manifest_url(DEFAULT_UPDATE_MANIFEST))
     }
 
     fn unavailable(&self) -> Option<UnavailableReason> {
@@ -390,11 +399,21 @@ impl Updater {
         let mut builder = app
             .updater_builder()
             .timeout(CHECK_TIMEOUT)
-            .endpoints(vec![manifest])
+            .endpoints(vec![manifest.clone()])
             .map_err(|err| UpdateError::new(ErrorKind::Settings, err))?;
-        if let Some(proxy) = proxy_url(settings)? {
-            builder = builder.proxy(proxy);
+        // An unusable `updater.proxy_url` is reported as before; the route itself comes from
+        // the core, like every other request's: the manual or system proxy, this setting as
+        // the updater's own override, or direct. Never the plugin's own reading of the
+        // environment, hence `no_proxy`.
+        proxy_url(settings)?;
+        let route = service.updater_route(manifest.as_str());
+        if route.socks_unsupported {
+            info!("the proxy is SOCKS, which the updater cannot use; checking directly");
         }
+        builder = match route.proxy {
+            Some(proxy) => builder.proxy(proxy),
+            None => builder.no_proxy(),
+        };
         // Windows: the plugin ends the process itself once the installer is started, so the
         // graceful shutdown that normally follows `RunEvent::Exit` has to happen in this hook.
         // It replaces the plugin's own hook, which only removes the tray icon.

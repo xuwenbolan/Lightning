@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   ERROR_CODES,
+  errorAction,
   fileGoneError,
+  isNeutralFailure,
   localProblem,
   problemText,
   showsDetailByDefault,
@@ -11,7 +13,7 @@ import {
   toProblem,
   transferProblem,
 } from "./errors.ts";
-import { dictionaries } from "./i18n.ts";
+import { dictionaries } from "./i18n/index.ts";
 
 test("a rejection with a code keeps the code and its message as the detail", () => {
   assert.deepEqual(toProblem({ code: "wrong_password", message: "invalid password" }), {
@@ -112,4 +114,65 @@ test("the codes are exactly the core's, in its order", async () => {
   const core = [...block.matchAll(/=> "(\w+)",/g)].map((m) => m[1]);
   assert.ok(core.length > 40, "the core's list was not read");
   assert.deepEqual([...ERROR_CODES], core);
+});
+
+test("the sentences about the other side name them when the caller knows who", () => {
+  const en = dictionaries["en-US"];
+  const zh = dictionaries["zh-CN"];
+  const p = (code) => localProblem(code);
+  assert.equal(
+    problemText(en, p("peer_unreachable"), "Anna"),
+    "Can't reach Anna. Make sure it's on and Lightning is open, then try again.",
+  );
+  assert.equal(problemText(zh, p("peer_refused"), "Anna"), "Anna 拒绝了这个请求。");
+  // Without a name, the generic wording; a name never changes a sentence that has none.
+  assert.equal(problemText(en, p("peer_unreachable")), en.errPeerUnreachable);
+  assert.equal(problemText(en, p("peer_unreachable"), ""), en.errPeerUnreachable);
+  assert.equal(problemText(en, p("timeout"), "Anna"), en.errTimeout);
+  // A name is inserted literally.
+  assert.equal(problemText(en, p("peer_refused"), "$& $1"), "$& $1 declined.");
+  for (const t of [en, zh]) {
+    for (const code of ERROR_CODES) {
+      const text = problemText(t, p(code), "Anna");
+      assert.ok(!/\{\w+\}/.test(text), `${code}: a placeholder left in "${text}"`);
+    }
+  }
+});
+
+test("every action names something the UI can do, and retry only where trying again helps", () => {
+  const kinds = new Set([
+    "retry",
+    "check_updates",
+    "open_settings",
+    "change_folder",
+    "add_device",
+    "copy_link_instead",
+    "show_request",
+    "focus_password",
+  ]);
+  for (const code of ERROR_CODES) {
+    const action = errorAction(code);
+    if (action) assert.ok(kinds.has(action.kind), `${code}: ${action.kind}`);
+  }
+  const retried = ERROR_CODES.filter((code) => errorAction(code)?.kind === "retry");
+  assert.deepEqual(retried.sort(), [
+    "interrupted",
+    "network_unreachable",
+    "openlist_unreachable",
+    "peer_unreachable",
+    "timeout",
+  ]);
+  assert.deepEqual(errorAction("no_space"), { kind: "change_folder" });
+  assert.deepEqual(errorAction("openlist_auth_failed"), { kind: "open_settings", target: "storage" });
+  assert.deepEqual(errorAction("proxy_unreachable"), { kind: "open_settings", target: "network" });
+  assert.deepEqual(errorAction("unsupported_ticket"), { kind: "check_updates" });
+  assert.equal(errorAction("transfer_running"), null);
+  assert.equal(errorAction("internal"), null);
+});
+
+test("cancelled and interrupted are not shown as failures of the product", () => {
+  assert.deepEqual(
+    ERROR_CODES.filter(isNeutralFailure),
+    ["cancelled", "interrupted"],
+  );
 });

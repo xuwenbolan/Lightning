@@ -1,0 +1,181 @@
+@layer components {
+  /* ---------- Keyboard hints, status, disclosure ---------- */
+
+  /* Shortcut hint, Raycast-style: quiet glyphs next to the command they trigger. */
+  .lt-kbd {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    font-size: var(--fs-small);
+    font-weight: 400;
+    letter-spacing: 0.02em;
+    color: var(--label-2);
+    white-space: nowrap;
+  }
+  /* On the accent fill the hint keeps the label's colour (a dimmed white misses 4.5:1); its
+     smaller size and regular weight set it apart. */
+  .lt-btn-primary .lt-kbd {
+    margin-left: 4px;
+    color: inherit;
+  }
+  /* Fluent shows accelerators in tooltips, not inline on buttons. */
+  html[data-platform="windows"] .lt-btn .lt-kbd,
+  html[data-platform="windows"] .lt-link .lt-kbd {
+    display: none;
+  }
+
+  /* Borderless push button: low-emphasis inline actions ("Add Files…"). */
+  .lt-link {
+    display: inline-flex;
+    height: var(--ctl-h);
+    align-items: center;
+    gap: 4px;
+    padding: 0 6px;
+    border-radius: var(--r-ctl);
+    /* Tinted: a borderless button has to read as something that can be clicked. */
+    color: var(--tint);
+  }
+  .lt-link:hover {
+    background: var(--fill-1);
+  }
+  .lt-link svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .lt-link:disabled {
+    color: var(--label-3);
+  }
+  /* The same action inside a sentence: no box of its own; the tint says it is one. */
+  .lt-link-inline {
+    display: inline;
+    height: auto;
+    margin: 0 -2px;
+    padding: 0 2px;
+    border-radius: 3px;
+  }
+
+  /* Something to know that belongs to no control: sits above the page. */
+  .lt-notice {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 16px 8px 28px;
+    border-bottom: var(--hl) solid var(--hair);
+    background: var(--fill-1);
+    font-size: var(--fs-small);
+  }
+  .lt-notice-text {
+    min-width: 0;
+    flex: 1;
+    line-height: 1.4;
+    color: var(--label);
+    overflow-wrap: anywhere;
+  }
+  /* Something was lost or replaced: it must not read like a tip. */
+  .lt-notice[data-tone="danger"] {
+    padding-left: 22px;
+    background: color-mix(in srgb, var(--danger) 8%, var(--paper));
+  }
+  .lt-notice-icon {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    align-self: flex-start;
+    margin-top: 1px;
+    color: var(--danger);
+  }
+  html[data-platform="macos"] .lt-notice:first-child {
+    /* Clear of the window's drag strip; the toolbar below keeps its own height. */
+    padding-top: 10px;
+  }
+
+  /* The window after a render error (ErrorBoundary). Opaque: nothing else is on screen. */
+  .lt-crash {
+    display: flex;
+    height: 100%;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 32px;
+    background: var(--paper);
+    font-size: var(--fs);
+    text-align: center;
+  }
+
+  /* Security / sharing state, always visible next to the thing it describes. */
+  .lt-facts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    font-size: var(--fs-small);
+    color: var(--label-2);
+  }
+  .lt-fact {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .lt-fact svg {
+    width: 12px;
+    height: 12px;
+    color: var(--label-2);
+  }
+  /* A protection that is in force is a status, so it takes the status colour, not the accent. */
+  .lt-fact[data-tone="ok"] svg {
+    color: var(--ok);
+  }
+  .lt-link-field + .lt-facts {
+    padding-top: 8px;
+  }
+
+  /* Disclosure row: a summary on the right while collapsed, details below when open. */
+  .lt-disclosure:hover {
+    background: var(--fill-1);
+  }
+  .lt-chevron {
+    width: 13px;
+    height: 13px;
+    color: var(--label-2);
+    transition: transform var(--dur) var(--ease-out);
+  }
+  [aria-expanded="true"] .lt-chevron {
+    transform: rotate(90deg);
+  }
+
+  .lt-ok-badge {
+    display: flex;
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: var(--ok);
+    color: var(--on-ok);
+  }
+
+  .lt-link-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 6px 8px;
+    border-radius: var(--r-ctl);
+    background: var(--fill-1);
+  }
+
+  .lt-appear {
+    animation: lt-appear var(--dur) var(--ease-out);
+  }
+  @keyframes lt-appear {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+}
