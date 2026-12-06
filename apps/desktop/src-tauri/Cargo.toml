@@ -42,7 +42,7 @@ base64 = "0.23"
 window-vibrancy = "0.8"
 # Native message box for startup failures, when no webview may exist yet. Already in the tree
 # through tauri-plugin-dialog, which also picks its Linux backend; no features of our own.
-rfd = { version = "0.17", default-features = false }
+rfd = { version = "0.18", default-features = false }
 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
