@@ -2398,7 +2398,7 @@ dependencies = [
  "core-foundation",
  "core-foundation-sys",
  "n0-watcher",
- "netdev",
+ "netdev 0.48.1",
  "netwatch",
  "reqwest",
  "rustls",
@@ -2780,6 +2780,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "netdev"
+version = "0.48.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5d2d03a8549713c9017d647eeb25c7e472c3fdb5ee35da3c2060c1b604b8ae8"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "dlopen2",
+ "ipnet",
+ "jni 0.21.1",
+ "libc",
+ "mac-addr",
+ "ndk-context",
+ "netlink-packet-core",
+ "netlink-packet-route",
+ "netlink-sys",
+ "objc2-core-foundation",
+ "objc2-system-configuration",
+ "once_cell",
+ "plist",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "netlink-packet-core"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2843,7 +2867,7 @@ dependencies = [
  "n0-error",
  "n0-future",
  "n0-watcher",
- "netdev",
+ "netdev 0.47.0",
  "netlink-packet-core",
  "netlink-packet-route",
  "netlink-proto",

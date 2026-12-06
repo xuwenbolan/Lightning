@@ -30,7 +30,7 @@ netwatch = "0.20"
 n0-watcher = "1"
 # Interface names, kinds, gateways and DNS servers for the TUN checks (Windows names its
 # adapters by GUID in netwatch; this has the friendly name). Already linked by netwatch.
-netdev = "0.47"
+netdev = "0.48"
 # The connector layer on every HTTP client (observes connections for the measured routes).
 tower.workspace = true
 
